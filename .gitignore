@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Generated icon (run make_icon.py)
+omnipixel.ico
+
+# Editor settings
+.vscode/
+.idea/

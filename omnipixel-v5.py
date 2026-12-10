@@ -1,0 +1,11428 @@
+import sys
+import os
+import glob
+import io
+import json
+import copy
+import struct
+import time
+import shutil
+import subprocess
+import tempfile
+import traceback
+
+# Global crash catcher so double-clicking on Windows never closes the console silently
+def handle_exception(exc_type, exc_value, exc_traceback):
+    if issubclass(exc_type, KeyboardInterrupt):
+        sys.__excepthook__(exc_type, exc_value, exc_traceback)
+        return
+    print("\n" + "=" * 60)
+    print("OMNIPIXEL STUDIO STARTUP / RUNTIME ERROR:")
+    print("=" * 60)
+    traceback.print_exception(exc_type, exc_value, exc_traceback)
+    print("=" * 60)
+    input("\nPress Enter to close this window...")
+
+sys.excepthook = handle_exception
+
+try:
+    import numpy as np
+    import cv2
+    from PIL import Image, ImageDraw, ImageFont
+    from PIL import ImageCms
+    from PyQt6.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+        QLabel, QSlider, QPushButton, QFileDialog, QComboBox, QGroupBox,
+        QScrollArea, QMessageBox, QCheckBox, QSizePolicy, QListWidget,
+        QListWidgetItem, QColorDialog, QInputDialog, QButtonGroup, QTabWidget,
+        QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox, QLineEdit,
+        QFormLayout, QMenu, QGridLayout, QSplitter, QProgressBar, QDockWidget,
+        QTimeEdit, QTabBar
+    )
+    from PyQt6.QtCore import (Qt, QPoint, QRect, QRectF, QPointF, QSize, QTimer,
+                              QThread, pyqtSignal, QEvent, QTime, QObject)
+    from PyQt6.QtGui import (
+        QImage, QPixmap, QPainter, QPen, QColor, QFont, QBrush,         QAction, QActionGroup,
+        QKeySequence, QPolygonF, QPainterPath, QIcon, QLinearGradient,
+        QRadialGradient, QCursor, QTransform, QShortcut, QFontMetrics
+    )
+except ImportError as e:
+    print(f"\nMissing required library: {e}")
+    print("Please install dependencies by running:")
+    print("pip install PyQt6 Pillow numpy opencv-python")
+    input("\nPress Enter to exit...")
+    sys.exit(1)
+
+# Make rawpy optional so missing RAW DLLs never prevent the app from opening
+try:
+    import rawpy
+    HAS_RAWPY = True
+except ImportError:
+    HAS_RAWPY = False
+
+
+RAW_EXTS = {'.cr2', '.cr3', '.nef', '.arw', '.raf', '.orf', '.rw2', '.dng', '.srw', '.pef', '.tif'}
+
+BLEND_MODES = [
+    "Normal", "Darken", "Multiply", "Color Burn", "Linear Burn", "Darker Color",
+    "Lighten", "Screen", "Color Dodge", "Linear Dodge (Add)", "Lighter Color",
+    "Overlay", "Soft Light", "Hard Light", "Vivid Light", "Linear Light",
+    "Pin Light", "Hard Mix", "Difference", "Exclusion", "Subtract", "Divide",
+    "Hue", "Saturation", "Color", "Luminosity",
+]
+
+BRUSH_MODES = list(BLEND_MODES) + ["Erase"]
+
+# name, size, hardness, opacity, spacing %, scatter %, paint mode,
+# roundness %, angle degrees, taper %, dual size %, dual opacity %, dual distance %
+BRUSH_PRESETS = [
+    ("Soft Round 25", 25, 0.8, 1.0, 10, 0, "Normal", 100, 0, 0, 0, 60, 55),
+    ("Hard Round 20", 20, 1.0, 1.0, 10, 0, "Normal", 100, 0, 0, 0, 60, 55),
+    ("Pencil 3", 3, 1.0, 1.0, 5, 0, "Normal", 100, 0, 0, 0, 60, 55),
+    ("Airbrush 80", 80, 0.0, 0.25, 6, 0, "Normal", 100, 0, 0, 0, 60, 55),
+    ("Marker 30", 30, 0.9, 0.85, 10, 0, "Multiply", 100, 0, 0, 0, 60, 55),
+    ("Calligraphy 18", 18, 1.0, 1.0, 5, 0, "Normal", 28, 45, 20, 0, 60, 55),
+    ("Spray 60", 60, 0.1, 0.5, 8, 60, "Normal", 100, 0, 0, 0, 60, 55),
+    ("Chalk 40", 40, 0.6, 0.9, 20, 40, "Normal", 100, 0, 0, 55, 65, 70),
+    ("Watercolor 90", 90, 0.05, 0.4, 6, 15, "Multiply", 100, 0, 25, 0, 60, 55),
+    ("Soft Light 50", 50, 0.3, 0.6, 12, 0, "Soft Light", 100, 0, 0, 0, 60, 55),
+    ("Eraser 40", 40, 0.7, 1.0, 10, 0, "Erase", 100, 0, 0, 0, 60, 55),
+]
+
+DEFAULT_PARAMS = {
+    "exposure": 0.0, "contrast": 1.0, "highlights": 0.0, "shadows": 0.0,
+    "whites": 0.0, "blacks": 0.0, "gamma": 1.0, "temperature": 0.0,
+    "tint": 0.0, "saturation": 1.0, "vibrance": 0.0, "hue": 0.0,
+    "lightness": 0.0, "clarity": 0.0, "dehaze": 0.0, "sharpness": 0.0,
+    "noise_reduction": 0.0, "vignette": 0.0, "grain": 0.0,
+    "posterize_levels": 0.0, "relight_x": 0.5, "relight_y": 0.5,
+    "relight_intensity": 0.0, "style_dna_strength": 0.0, "deblur_strength": 0.0,
+    "grayscale": False, "invert": False, "sepia": False,
+}
+
+TOOL_TIPS = {
+    "move": "Move Tool (V): Drag to shift the active layer.",
+    "marquee": "Rectangular Marquee (M): Drag a rectangular selection. Click to clear it. Ctrl+X cuts it to a new layer.",
+    "ellipse": "Elliptical Marquee (Shift+M): Drag an elliptical selection. Click to clear it. Ctrl+X cuts it to a new layer.",
+    "lasso": "Lasso (L): Drag freehand to select a shape. Ctrl+X cuts it to a new layer.",
+    "wand": "Magic Wand (W): Click to select a similar colored area.",
+    "crop": "Crop Tool (C): Drag a box, then press Enter or Apply Crop.",
+    "brush": "Brush (B): Paint on the active layer. [ and ] change size.",
+    "eraser": "Eraser (E): Erase pixels to transparency.",
+    "clone": "Clone Stamp (S): Alt+Click to sample, then drag to clone.",
+    "heal": "Healing Brush (J): Alt+Click to sample, then drag to blend-heal.",
+    "dodge": "Dodge (O): Lighten painted areas.",
+    "burn": "Burn (Shift+O): Darken painted areas.",
+    "text": "Text (T): Click the canvas to add a text layer.",
+    "eyedropper": "Eyedropper (I): Click to pick a color as foreground.",
+    "bucket": "Paint Bucket (G): Click to flood fill similar colors.",
+    "gradient": "Gradient (Shift+G): Drag to fill with foreground to background.",
+    "line": "Line (N): Drag to draw a straight line on the active layer.",
+    "shape": "Rectangle (U): Drag to draw a filled rectangle.",
+    "zoom": "Zoom (Z): Click to zoom in, Alt+Click to zoom out.",
+    "pan": "Hand (H): Drag to move the view.",
+    "pen": "Pen (P): Click to add points. Drag to curve. Click the first point to close.",
+    "freeform_pen": "Freeform Pen (Shift+P): Drag a freehand path. Its points stay editable.",
+    "path_select": "Path Select (A): Click a pen point to select it. Drag to move it. Drag a handle to change the curve. Press Delete to remove it.",
+    "magic_eraser": "Magic Eraser: Click to erase a similar colored area.",
+    "smudge": "Smudge: Drag to pull pixels along.",
+    "blur": "Blur: Drag to soften pixels.",
+    "sharpen": "Sharpen: Drag to sharpen pixels.",
+    "sponge": "Sponge: Drag to boost color saturation.",
+}
+
+
+# ----------------------------------------------------------------------------
+# Blend mode helpers (module level so both engine and merge work use them)
+# ----------------------------------------------------------------------------
+def _seg_dist(p, a, b):
+    """Distance from point p to the line piece a-b."""
+    ax, ay = a
+    bx, by = b
+    px, py = p
+    dx, dy = bx - ax, by - ay
+    span = dx * dx + dy * dy
+    if span <= 1e-9:
+        return float(np.hypot(px - ax, py - ay))
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / span))
+    return float(np.hypot(px - (ax + dx * t), py - (ay + dy * t)))
+
+
+def _lum(c):
+    return 0.299 * c[..., 0:1] + 0.587 * c[..., 1:2] + 0.114 * c[..., 2:3]
+
+
+def _sat(c):
+    return c.max(-1, keepdims=True) - c.min(-1, keepdims=True)
+
+
+def _set_sat(c, s):
+    mean = c.mean(-1, keepdims=True)
+    return np.clip(mean + (c - mean) * (s / np.maximum(_sat(c), 1e-6)), 0.0, 1.0)
+
+
+def _set_lum(c, lum_val):
+    return np.clip(c + (lum_val - _lum(c)), 0.0, 1.0)
+
+
+def blend_rgb(base, top, mode):
+    """Photoshop style RGB blend. Inputs and outputs are float32 in [0, 1]."""
+    # Normal is the mode used most often: take the short path and skip the base.
+    t = np.clip(top, 0.0, 1.0).astype(np.float32)
+    if mode == "Normal":
+        return t
+    b = np.clip(base, 0.0, 1.0).astype(np.float32)
+
+    if mode == "Darken":
+        return np.minimum(b, t)
+    if mode == "Multiply":
+        return b * t
+    if mode == "Color Burn":
+        return np.clip(1.0 - np.minimum(1.0, (1.0 - b) / np.maximum(t, 1e-6)), 0.0, 1.0)
+    if mode == "Linear Burn":
+        return np.clip(b + t - 1.0, 0.0, 1.0)
+    if mode == "Darker Color":
+        return np.where(_lum(b) <= _lum(t), b, t)
+    if mode == "Lighten":
+        return np.maximum(b, t)
+    if mode == "Screen":
+        return 1.0 - (1.0 - b) * (1.0 - t)
+    if mode == "Color Dodge":
+        return np.clip(b / np.maximum(1.0 - t, 1e-6), 0.0, 1.0)
+    if mode in ("Linear Dodge (Add)", "Add"):
+        return np.clip(b + t, 0.0, 1.0)
+    if mode == "Lighter Color":
+        return np.where(_lum(b) >= _lum(t), b, t)
+    if mode == "Overlay":
+        return np.where(b < 0.5, 2.0 * b * t, 1.0 - 2.0 * (1.0 - b) * (1.0 - t))
+    if mode == "Soft Light":
+        d = np.where(b <= 0.25, ((16.0 * b - 12.0) * b + 4.0) * b, np.sqrt(np.maximum(b, 0.0)))
+        return np.where(t <= 0.5, b - (1.0 - 2.0 * t) * b * (1.0 - b), b + (2.0 * t - 1.0) * (d - b))
+    if mode == "Hard Light":
+        return np.where(t < 0.5, 2.0 * b * t, 1.0 - 2.0 * (1.0 - b) * (1.0 - t))
+    if mode == "Vivid Light":
+        lo = np.clip(1.0 - np.minimum(1.0, (1.0 - b) / np.maximum(2.0 * t, 1e-6)), 0.0, 1.0)
+        hi = np.clip(b / np.maximum(2.0 * (1.0 - t), 1e-6), 0.0, 1.0)
+        return np.where(t <= 0.5, lo, hi)
+    if mode == "Linear Light":
+        return np.clip(b + 2.0 * t - 1.0, 0.0, 1.0)
+    if mode == "Pin Light":
+        return np.where(t <= 0.5, np.minimum(b, 2.0 * t), np.maximum(b, 2.0 * t - 1.0))
+    if mode == "Hard Mix":
+        return np.where(b + t >= 1.0, 1.0, 0.0)
+    if mode == "Difference":
+        return np.abs(b - t)
+    if mode == "Exclusion":
+        return b + t - 2.0 * b * t
+    if mode == "Subtract":
+        return np.clip(b - t, 0.0, 1.0)
+    if mode == "Divide":
+        return np.clip(b / np.maximum(t, 1e-6), 0.0, 1.0)
+    if mode == "Hue":
+        return _set_lum(_set_sat(t, _sat(b)), _lum(b))
+    if mode == "Saturation":
+        return _set_lum(_set_sat(b, _sat(t)), _lum(b))
+    if mode == "Color":
+        return _set_lum(t, _lum(b))
+    if mode == "Luminosity":
+        return _set_lum(b, _lum(t))
+    return t
+
+
+def default_effects():
+    """Fresh layer style values: shadow, glow and stroke, all off."""
+    return {
+        "shadow": {"on": False, "color": [0, 0, 0], "opacity": 0.7,
+                   "size": 12.0, "distance": 10.0, "angle": 120.0},
+        "glow": {"on": False, "color": [255, 240, 120], "opacity": 0.8, "size": 14.0},
+        "stroke": {"on": False, "color": [255, 255, 255], "opacity": 1.0, "width": 3},
+    }
+
+
+def layer_has_effects(layer):
+    eff = getattr(layer, "effects", None)
+    if not eff:
+        return False
+    return any(bool(v.get("on")) for v in eff.values() if isinstance(v, dict))
+
+
+def render_layer_effects(l_rgba, effects):
+    """Build one RGBA plate with the drop shadow, outer glow and stroke of a layer."""
+    h, w = l_rgba.shape[:2]
+    alpha = l_rgba[:, :, 3].astype(np.float32)
+    rgb = np.zeros((h, w, 3), np.float32)
+    acc = np.zeros((h, w, 1), np.float32)
+
+    def add(color, part):
+        nonlocal rgb, acc
+        a = np.clip(part, 0.0, 1.0)[:, :, None].astype(np.float32)
+        col = np.array(color, np.float32).reshape(1, 1, 3) / 255.0
+        rgb = col * a + rgb * (1.0 - a)
+        acc = a + acc * (1.0 - a)
+
+    sh = effects.get("shadow") or {}
+    if sh.get("on"):
+        size = max(0.5, float(sh.get("size", 12.0)))
+        a = cv2.GaussianBlur(alpha, (0, 0), size) * float(sh.get("opacity", 0.7))
+        ang = np.deg2rad(float(sh.get("angle", 120.0)))
+        dist = float(sh.get("distance", 10.0))
+        dx = int(round(np.cos(ang) * dist))
+        dy = int(round(-np.sin(ang) * dist))
+        add(sh.get("color", [0, 0, 0]), np.roll(a, (dy, dx), axis=(0, 1)))
+
+    gl = effects.get("glow") or {}
+    if gl.get("on"):
+        size = max(0.5, float(gl.get("size", 14.0)))
+        a = cv2.GaussianBlur(alpha, (0, 0), size) * float(gl.get("opacity", 0.8))
+        add(gl.get("color", [255, 240, 120]), np.clip((a - alpha) * 1.8, 0.0, 1.0))
+
+    st = effects.get("stroke") or {}
+    if st.get("on"):
+        width = max(1, int(st.get("width", 3)))
+        kern = np.ones((2 * width + 1, 2 * width + 1), np.uint8)
+        dil = cv2.dilate((alpha > 0.02).astype(np.uint8), kern).astype(np.float32)
+        band = np.clip(dil - alpha, 0.0, 1.0) * float(st.get("opacity", 1.0))
+        add(st.get("color", [255, 255, 255]), band)
+
+    if float(acc.max()) <= 0.0:
+        return None
+    return rgb, acc
+
+
+class Layer:
+    """A Photoshop-style RGBA layer with blend mode, opacity and an optional mask."""
+
+    def __init__(self, name, rgba_float, visible=True, opacity=1.0,
+                 blend_mode="Normal", mask=None, locked=False, effects=None):
+        self.name = name
+        # Stored as float32 RGBA in [0.0, 1.0], shape (H, W, 4)
+        self.rgba = rgba_float
+        self.visible = visible
+        self.opacity = opacity
+        self.blend_mode = blend_mode
+        self.mask = mask       # float32 (H, W) in [0, 1] or None
+        self.locked = locked
+        self.effects = effects  # dict from default_effects(), or None
+        self.group = None      # group name, or None
+        self.clipped = False   # clip to the layer below
+        self.text_info = None  # dict for editable text layers
+        self._paint_version = 0  # bumped by every brush dab
+
+    def clone(self, share_rgba=None, share_mask=None):
+        """Copy the layer. Pass an array to share it instead of copying it."""
+        new = Layer(self.name, self.rgba.copy() if share_rgba is None else share_rgba,
+                    self.visible, self.opacity,
+                    self.blend_mode,
+                    (None if self.mask is None else self.mask.copy())
+                    if share_mask is None else share_mask,
+                    self.locked,
+                    None if self.effects is None else copy.deepcopy(self.effects))
+        new.group = self.group
+        new.clipped = self.clipped
+        new.text_info = None if self.text_info is None else copy.deepcopy(self.text_info)
+        new._paint_version = getattr(self, "_paint_version", 0)
+        return new
+
+
+PSD_BLEND_KEYS = {
+    "Normal": "norm", "Darken": "dark", "Multiply": "mul ", "Color Burn": "idiv",
+    "Linear Burn": "lbrn", "Darker Color": "dkCl", "Lighten": "lite", "Screen": "scrn",
+    "Color Dodge": "div ", "Linear Dodge (Add)": "lddg", "Lighter Color": "lgCl",
+    "Overlay": "over", "Soft Light": "sLit", "Hard Light": "hLit", "Vivid Light": "vLit",
+    "Linear Light": "lLit", "Pin Light": "pLit", "Hard Mix": "hMix",
+    "Difference": "diff", "Exclusion": "smud", "Subtract": "fsub", "Divide": "fdiv",
+    "Hue": "hue ", "Saturation": "sat ", "Color": "colr", "Luminosity": "lum ",
+}
+
+
+PSD_KEY_TO_BLEND = {v.strip(): k for k, v in PSD_BLEND_KEYS.items()}
+
+PROJECT_VERSION = 3
+
+
+def _unpack_bits(raw):
+    """Decode one PackBits row that PSD files use for RLE channels."""
+    out = bytearray()
+    i, n = 0, len(raw)
+    while i < n:
+        b = raw[i]
+        i += 1
+        if b < 128:
+            out += raw[i:i + b + 1]
+            i += b + 1
+        elif b > 128:
+            if i < n:
+                out += bytes([raw[i]]) * (257 - b)
+                i += 1
+    return np.frombuffer(bytes(out), np.uint8)
+
+
+def read_psd_layers(path):
+    """Read the layers of a PSD file. Returns (width, height, layers) or None."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except Exception:
+        return None
+    if len(data) < 40 or data[:4] != b"8BPS":
+        return None
+    if int.from_bytes(data[4:6], "big") != 1:
+        return None
+    channels = int.from_bytes(data[12:14], "big")
+    height = int.from_bytes(data[14:18], "big")
+    width = int.from_bytes(data[18:22], "big")
+    depth = int.from_bytes(data[22:24], "big")
+    mode = int.from_bytes(data[24:26], "big")
+    if depth != 8 or mode != 3 or channels < 3 or width <= 0 or height <= 0:
+        return None
+    try:
+        pos = 26
+        color_len = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4 + color_len
+        res_len = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4 + res_len
+        layer_len = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4
+        if layer_len <= 0:
+            return None
+        info_len = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4
+        count = int.from_bytes(data[pos:pos + 2], "big", signed=True)
+        pos += 2
+        count = abs(count)
+        records = []
+        for _ in range(count):
+            top = int.from_bytes(data[pos:pos + 4], "big", signed=True)
+            left = int.from_bytes(data[pos + 4:pos + 8], "big", signed=True)
+            bottom = int.from_bytes(data[pos + 8:pos + 12], "big", signed=True)
+            right = int.from_bytes(data[pos + 12:pos + 16], "big", signed=True)
+            pos += 16
+            nch = int.from_bytes(data[pos:pos + 2], "big")
+            pos += 2
+            chans = []
+            for _c in range(nch):
+                cid = int.from_bytes(data[pos:pos + 2], "big", signed=True)
+                clen = int.from_bytes(data[pos + 2:pos + 6], "big")
+                pos += 6
+                chans.append((cid, clen))
+            pos += 4  # blend mode signature
+            key = data[pos:pos + 4].decode("latin-1", "replace")
+            pos += 4
+            opacity = data[pos] / 255.0
+            flags = data[pos + 2]
+            pos += 4
+            extra_len = int.from_bytes(data[pos:pos + 4], "big")
+            pos += 4
+            extra_end = pos + extra_len
+            mask_len = int.from_bytes(data[pos:pos + 4], "big")
+            pos += 4 + mask_len
+            ranges_len = int.from_bytes(data[pos:pos + 4], "big")
+            pos += 4 + ranges_len
+            name_len = data[pos]
+            pos += 1
+            name = data[pos:pos + name_len].decode("latin-1", "replace")
+            pos = extra_end
+            records.append({"rect": (left, top, right, bottom), "chans": chans,
+                            "key": key, "opacity": opacity, "flags": flags, "name": name})
+
+        layers = []
+        for rec in records:
+            left, top, right, bottom = rec["rect"]
+            lw, lh = max(0, right - left), max(0, bottom - top)
+            rgba = np.zeros((height, width, 4), np.float32)
+            planes = {}
+            for cid, _clen in rec["chans"]:
+                comp = int.from_bytes(data[pos:pos + 2], "big")
+                pos += 2
+                if lw <= 0 or lh <= 0:
+                    continue
+                if comp == 0:
+                    raw = data[pos:pos + lw * lh]
+                    pos += lw * lh
+                    if len(raw) < lw * lh:
+                        break
+                    planes[cid] = np.frombuffer(raw, np.uint8).reshape(lh, lw)
+                elif comp == 1:
+                    counts = np.frombuffer(data[pos:pos + lh * 2], np.int16).astype(np.int64)
+                    pos += lh * 2
+                    rows = []
+                    for cnt in counts:
+                        row = _unpack_bits(data[pos:pos + cnt])
+                        pos += int(cnt)
+                        if len(row) < lw:
+                            row = np.pad(row, (0, lw - len(row)))
+                        rows.append(row[:lw])
+                    planes[cid] = np.stack(rows)
+                else:
+                    continue
+            if not planes:
+                continue
+            x0, y0 = max(0, left), max(0, top)
+            x1, y1 = min(width, right), min(height, bottom)
+            for cid, slot in ((0, 0), (1, 1), (2, 2), (-1, 3)):
+                if cid not in planes or x1 <= x0 or y1 <= y0:
+                    continue
+                rgba[y0:y1, x0:x1, slot] = \
+                    planes[cid][y0 - top:y1 - top, x0 - left:x1 - left].astype(np.float32) / 255.0
+            if -1 not in planes:
+                rgba[:, :, 3] = 1.0
+            blend = PSD_KEY_TO_BLEND.get(rec["key"].strip(), "Normal")
+            layer = Layer(rec["name"] or "Layer", rgba,
+                          visible=not bool(rec["flags"] & 2),
+                          opacity=float(rec["opacity"]), blend_mode=blend)
+            layers.append(layer)
+        if not layers:
+            return None
+        return width, height, layers
+    except Exception:
+        return None
+
+
+def srgb_profile_bytes():
+    try:
+        return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    except Exception:
+        return None
+
+
+def save_image_pil(img, path, quality=95):
+    """Save with the right options for each file type, and tag sRGB."""
+    ext = os.path.splitext(path)[1].lower()
+    icc = srgb_profile_bytes()
+    tagged = {"icc_profile": icc} if icc else {}
+    if ext in (".jpg", ".jpeg"):
+        img.convert("RGB").save(path, "JPEG", quality=quality, **tagged)
+    elif ext == ".webp":
+        keep = img if img.mode in ("RGBA", "LA") else img.convert("RGB")
+        keep.save(path, "WEBP", quality=quality, **tagged)
+    elif ext == ".png":
+        img.save(path, "PNG", **tagged)
+    elif ext in (".tif", ".tiff"):
+        img.save(path, "TIFF", **tagged)
+    elif ext == ".bmp":
+        img.convert("RGB").save(path, "BMP")
+    elif ext == ".pdf":
+        img.convert("RGB").save(path, "PDF")
+    elif ext == ".ico":
+        img.convert("RGB").save(path, "ICO")
+    elif ext == ".gif":
+        img.convert("P").save(path, "GIF")
+    elif ext in (".tga", ".ppm"):
+        img.save(path)
+    else:
+        img.save(path)
+    return path
+
+
+def batch_process_file(src, dst, settings):
+    """Resize, filter, adjust and save one file."""
+    img = load_any_image(src)
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGBA")
+    percent = float(settings.get("percent") or 0)
+    max_w = int(settings.get("max_w") or 0)
+    max_h = int(settings.get("max_h") or 0)
+    if percent > 0:
+        w, h = img.size
+        img = img.resize((max(1, int(w * percent / 100.0)),
+                          max(1, int(h * percent / 100.0))), Image.LANCZOS)
+    elif max_w > 0 or max_h > 0:
+        img = img.copy()
+        img.thumbnail((max_w or img.width, max_h or img.height), Image.LANCZOS)
+    arr = np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
+    eng = PhotoshopEngine()
+    eng.canvas_size = (arr.shape[1], arr.shape[0])
+    eng.layers = [Layer("Image", arr)]
+    eng.params = dict(DEFAULT_PARAMS)
+    for key in ("exposure", "contrast", "saturation", "sharpness", "vibrance"):
+        if key in settings:
+            eng.params[key] = settings[key]
+    filter_key = settings.get("filter") or ""
+    if filter_key:
+        eng.layers[0].rgba[:, :, :3] = eng.filtered(eng.layers[0].rgba[:, :, :3], filter_key,
+                                                    float(settings.get("amount", 1.0)))
+    rgba = eng.render_rgba(1.0)
+    if rgba is None:
+        return dst
+    save_image_pil(Image.fromarray(rgba, "RGBA"), dst, int(settings.get("quality", 95)))
+    return dst
+
+
+def _psd_pascal(name):
+    raw = str(name).encode("latin-1", "replace")[:255]
+    out = bytes([len(raw)]) + raw
+    return out + b"\0" * ((4 - (len(out) % 4)) % 4)
+
+
+def write_psd(path, canvas_size, layers, composite_rgba):
+    """Write a layered PSD file (8 bit RGBA, no compression)."""
+    cw, ch = int(canvas_size[0]), int(canvas_size[1])
+
+    records = []
+    channel_data = []
+    for layer in layers:
+        rgba = layer.rgba
+        planes = [np.ascontiguousarray(
+            (np.clip(rgba[:, :, c], 0.0, 1.0) * 255.0).astype(np.uint8)) for c in range(4)]
+        rec = struct.pack(">4i", 0, 0, ch, cw)
+        rec += struct.pack(">H", 4)
+        for cid, plane in zip((0, 1, 2, -1), planes):
+            rec += struct.pack(">hI", cid, plane.nbytes + 2)
+        key = PSD_BLEND_KEYS.get(layer.blend_mode, "norm")
+        rec += b"8BIM" + key.encode("ascii")
+        rec += bytes([int(round(max(0.0, min(1.0, layer.opacity)) * 255))])
+        rec += bytes([0])
+        rec += bytes([0 if layer.visible else 2])
+        rec += bytes([0])
+        extra = struct.pack(">I", 0) + struct.pack(">I", 0) + _psd_pascal(layer.name)
+        rec += struct.pack(">I", len(extra)) + extra
+        records.append(rec)
+        for plane in planes:
+            channel_data.append(struct.pack(">H", 0) + plane.tobytes())
+
+    layer_info = struct.pack(">h", len(layers)) + b"".join(records) + b"".join(channel_data)
+    if len(layer_info) % 2:
+        layer_info += b"\0"
+    layer_and_mask = (struct.pack(">I", len(layer_info) + 8) +
+                      struct.pack(">I", len(layer_info)) + layer_info + struct.pack(">I", 0))
+
+    header = (b"8BPS" + struct.pack(">H", 1) + b"\0" * 6 +
+              struct.pack(">HIIHH", 4, ch, cw, 8, 3))
+    head = header + struct.pack(">I", 0) + struct.pack(">I", 0) + layer_and_mask
+
+    comp = composite_rgba
+    if comp.shape[0] != ch or comp.shape[1] != cw:
+        comp = cv2.resize(comp, (cw, ch), interpolation=cv2.INTER_AREA)
+    body = struct.pack(">H", 0)
+    for c in range(4):
+        plane = (np.clip(comp[:, :, c], 0.0, 1.0) * 255.0).astype(np.uint8)
+        body += np.ascontiguousarray(plane).tobytes()
+
+    with open(path, "wb") as fh:
+        fh.write(head + body)
+
+
+# ----------------------------------------------------------------------------
+# Engine
+# ----------------------------------------------------------------------------
+class PhotoshopEngine:
+    """Multi-layer compositing engine + non-destructive global adjustments."""
+
+    def __init__(self):
+        self.layers = []
+        self.active_layer_idx = 0
+        self.style_reference = None
+        self.canvas_size = None  # (W, H)
+        self.selection = None    # float32 (H, W) in [0, 1], None = everything
+        self.params = dict(DEFAULT_PARAMS)
+        self.groups = []         # [{"name": str, "visible": bool, "opacity": float}]
+        self.version = 0         # bumps on every document change
+
+    # ---------------- file input ----------------
+    def _read_file_to_rgba(self, path):
+        ext = os.path.splitext(path)[1].lower()
+
+        if ext in RAW_EXTS and ext != '.tif':
+            if not HAS_RAWPY:
+                raise RuntimeError("rawpy is not installed. Run: pip install rawpy")
+            with rawpy.imread(path) as raw:
+                rgb = raw.postprocess(use_camera_wb=True, output_bps=16)
+                rgb_f = rgb.astype(np.float32) / 65535.0
+                alpha = np.ones((rgb_f.shape[0], rgb_f.shape[1], 1), dtype=np.float32)
+                return np.concatenate([rgb_f, alpha], axis=2)
+        img = Image.open(path)
+        return self._pil_to_rgba_float(img)
+
+    @staticmethod
+    def _pil_to_rgba_float(img):
+        """Make float RGBA. Convert a camera profile to sRGB first."""
+        icc = None
+        try:
+            icc = img.info.get("icc_profile")
+        except Exception:
+            icc = None
+        if icc:
+            try:
+                src = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+                srgb = ImageCms.createProfile("sRGB")
+                # Keep the clear channel: a colour profile must not flatten it.
+                clear = None
+                if img.mode in ("RGBA", "LA", "PA", "RGBa", "La"):
+                    clear = img.getchannel("A").copy()
+                elif img.mode == "P" and "transparency" in img.info:
+                    clear = img.convert("RGBA").getchannel("A").copy()
+                img = ImageCms.profileToProfile(img.convert("RGB"), src, srgb,
+                                                outputMode="RGB")
+                if clear is not None:
+                    img = img.convert("RGBA")
+                    img.putalpha(clear)
+            except Exception:
+                pass
+        return np.asarray(img.convert("RGBA"), dtype=np.float32) / 255.0
+
+    def load_base_image(self, path):
+        if os.path.splitext(path)[1].lower() == ".psd":
+            parsed = read_psd_layers(path)
+            if parsed is not None:
+                w, h, layers = parsed
+                self.canvas_size = (w, h)
+                self.layers = layers
+                self.active_layer_idx = len(layers) - 1
+                self.selection = None
+                self.groups = []
+                return True
+        rgba = self._read_file_to_rgba(path)
+        h, w = rgba.shape[:2]
+        self.canvas_size = (w, h)
+        self.layers = [Layer("Background", rgba)]
+        self.active_layer_idx = 0
+        self.selection = None
+        self.groups = []
+        return True
+
+    def add_image_layer(self, path):
+        if self.canvas_size is None:
+            self.load_base_image(path)
+            return
+        rgba = self._read_file_to_rgba(path)
+        cw, ch = self.canvas_size
+        ih, iw = rgba.shape[:2]
+        if (iw, ih) != (cw, ch):
+            rgba = cv2.resize(rgba, (cw, ch), interpolation=cv2.INTER_AREA)
+        name = os.path.basename(path)
+        self.layers.append(Layer(name, rgba))
+        self.active_layer_idx = len(self.layers) - 1
+
+    def add_blank_layer(self, name=None):
+        if self.canvas_size is None:
+            self.canvas_size = (1280, 800)
+            bg = np.ones((800, 1280, 4), dtype=np.float32)
+            self.layers = [Layer("Background", bg)]
+            self.active_layer_idx = 0
+            return
+        cw, ch = self.canvas_size
+        blank = np.zeros((ch, cw, 4), dtype=np.float32)
+        layer_name = name or f"Layer {len(self.layers)}"
+        self.layers.append(Layer(layer_name, blank))
+        self.active_layer_idx = len(self.layers) - 1
+
+    def add_solid_layer(self, color, name="Solid Color"):
+        if self.canvas_size is None:
+            self.add_blank_layer()
+            return
+        cw, ch = self.canvas_size
+        arr = np.zeros((ch, cw, 4), dtype=np.float32)
+        arr[..., 0] = color[0] / 255.0
+        arr[..., 1] = color[1] / 255.0
+        arr[..., 2] = color[2] / 255.0
+        arr[..., 3] = 1.0
+        self.layers.append(Layer(name, arr))
+        self.active_layer_idx = len(self.layers) - 1
+
+    @staticmethod
+    def _load_font(font_name, size):
+        candidates = []
+        if font_name:
+            candidates.append(font_name)
+        candidates += ["arial.ttf", "segoeui.ttf", "times.ttf", "georgia.ttf",
+                       "impact.ttf", "consola.ttf", "Verdana.ttf", "DejaVuSans.ttf"]
+        for cand in candidates:
+            try:
+                return ImageFont.truetype(cand, int(size))
+            except Exception:
+                continue
+        return ImageFont.load_default()
+
+    def render_text_rgba(self, info):
+        if self.canvas_size is None:
+            return None
+        cw, ch = self.canvas_size
+        pil_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(pil_layer)
+        font = self._load_font(info.get("font"), info.get("size", 64))
+        color = info.get("color", [255, 255, 255])
+        pos = info.get("pos", [0, 0])
+        draw.text((int(pos[0]), int(pos[1])), str(info.get("text", "")),
+                  fill=(int(color[0]), int(color[1]), int(color[2]), 255), font=font)
+        return np.asarray(pil_layer, dtype=np.float32) / 255.0
+
+    def add_text_layer(self, text, color_rgb=(255, 255, 255), font_size=64,
+                       pos=(100, 100), font_name=None):
+        if self.canvas_size is None:
+            self.add_blank_layer()
+        info = {"text": str(text),
+                "color": [int(color_rgb[0]), int(color_rgb[1]), int(color_rgb[2])],
+                "size": int(font_size),
+                "pos": [int(pos[0]), int(pos[1])], "font": font_name}
+        rgba = self.render_text_rgba(info)
+        layer = Layer(f"Text: {str(text)[:15]}", rgba)
+        layer.text_info = info
+        self.layers.append(layer)
+        self.active_layer_idx = len(self.layers) - 1
+
+    def update_text_layer(self, layer, info=None):
+        """Draw a text layer again from its stored values."""
+        if layer is None or not layer.text_info:
+            return False
+        if info:
+            layer.text_info.update(info)
+        rgba = self.render_text_rgba(layer.text_info)
+        if rgba is None:
+            return False
+        layer.rgba = rgba
+        layer.name = f"Text: {str(layer.text_info.get('text', ''))[:15]}"
+        return True
+
+    def load_style_reference(self, path):
+        img = Image.open(path).convert("RGB")
+        self.style_reference = np.asarray(img, dtype=np.float32) / 255.0
+
+    # ---------------- layer stack ----------------
+    def active_layer(self):
+        if not self.layers:
+            return None
+        self.active_layer_idx = max(0, min(len(self.layers) - 1, self.active_layer_idx))
+        return self.layers[self.active_layer_idx]
+
+    def selection_at(self, w, h):
+        """Return a selection mask for the given size, or None."""
+        if self.selection is None:
+            return None
+        if self.selection.shape[:2] == (h, w):
+            return self.selection
+        return cv2.resize(self.selection, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    def group_info(self, name):
+        for grp in self.groups:
+            if grp.get("name") == name:
+                return grp
+        return None
+
+    def add_group(self, name=None):
+        name = (name or f"Group {len(self.groups) + 1}").strip() or "Group"
+        base, i = name, 1
+        while self.group_info(name) is not None:
+            i += 1
+            name = f"{base} {i}"
+        self.groups.append({"name": name, "visible": True, "opacity": 1.0,
+                            "blend": "Normal"})
+        return name
+
+    def rename_group(self, old, new):
+        new = (new or "").strip()
+        if not new or self.group_info(new) is not None:
+            return False
+        grp = self.group_info(old)
+        if grp is None:
+            return False
+        grp["name"] = new
+        for layer in self.layers:
+            if layer.group == old:
+                layer.group = new
+        return True
+
+    def delete_group(self, name):
+        grp = self.group_info(name)
+        if grp is None:
+            return False
+        self.groups.remove(grp)
+        for layer in self.layers:
+            if layer.group == name:
+                layer.group = None
+        return True
+
+    def group_names(self):
+        return [g["name"] for g in self.groups]
+
+    def _composite_stack(self, layers, tw, th, cw, ch, rgb=None, acc=None):
+        """Composite a list of layers. Returns premultiplied colour and alpha."""
+        if rgb is None:
+            rgb = np.zeros((th, tw, 3), dtype=np.float32)
+        if acc is None:
+            acc = np.zeros((th, tw, 1), dtype=np.float32)
+        prev_alpha = None
+        for layer in layers:
+            if not layer.visible or layer.opacity <= 0.0:
+                prev_alpha = None
+                continue
+
+            l_rgba = layer.rgba
+            l_mask = layer.mask
+            if (tw, th) != (cw, ch):
+                l_rgba = cv2.resize(l_rgba, (tw, th), interpolation=cv2.INTER_AREA)
+                if l_mask is not None:
+                    l_mask = cv2.resize(l_mask, (tw, th), interpolation=cv2.INTER_LINEAR)
+
+            if layer_has_effects(layer):
+                plate = render_layer_effects(l_rgba, layer.effects)
+                if plate is not None:
+                    e_rgb, e_a = plate
+                    rgb = e_rgb * e_a + rgb * (1.0 - e_a)
+                    acc = e_a + acc * (1.0 - e_a)
+
+            src_rgb = l_rgba[:, :, :3]
+            own_a = l_rgba[:, :, 3:4]
+            src_a = own_a * layer.opacity
+            if l_mask is not None:
+                src_a = src_a * l_mask[:, :, None]
+            if getattr(layer, "clipped", False) and prev_alpha is not None:
+                src_a = src_a * prev_alpha
+
+            if layer.blend_mode == "Normal":
+                blended_rgb = src_rgb
+            else:
+                blended_rgb = blend_rgb(rgb, src_rgb, layer.blend_mode)
+            rgb = blended_rgb * src_a + rgb * (1.0 - src_a)
+            acc = src_a + acc * (1.0 - src_a)
+            prev_alpha = own_a
+            if l_mask is not None:
+                prev_alpha = prev_alpha * l_mask[:, :, None]
+
+        return rgb, acc
+
+    def _composite(self, preview_scale=1.0):
+        if not self.layers or self.canvas_size is None:
+            return None, None
+
+        cw, ch = self.canvas_size
+        if preview_scale < 1.0:
+            tw, th = max(1, int(cw * preview_scale)), max(1, int(ch * preview_scale))
+        else:
+            tw, th = cw, ch
+
+        comp_rgb = np.zeros((th, tw, 3), dtype=np.float32)
+        comp_a = np.zeros((th, tw, 1), dtype=np.float32)
+
+        segments = []
+        for layer in self.layers:
+            g = getattr(layer, "group", None)
+            if segments and segments[-1][0] == g:
+                segments[-1][1].append(layer)
+            else:
+                segments.append((g, [layer]))
+
+        for gname, members in segments:
+            if not gname:
+                comp_rgb, comp_a = self._composite_stack(members, tw, th, cw, ch,
+                                                         comp_rgb, comp_a)
+                continue
+            info = self.group_info(gname)
+            if info is not None and not info.get("visible", True):
+                continue
+            opacity = 1.0 if info is None else float(info.get("opacity", 1.0))
+            blend = "Normal" if info is None else info.get("blend", "Normal")
+            if opacity >= 0.999 and blend == "Normal":
+                # Plain group: merge the run straight into the stack.
+                comp_rgb, comp_a = self._composite_stack(members, tw, th, cw, ch,
+                                                         comp_rgb, comp_a)
+                continue
+            r_rgb, r_a = self._composite_stack(members, tw, th, cw, ch)
+            straight = r_rgb / np.maximum(r_a, 1e-4)
+            a = r_a * opacity
+            comp_rgb = blend_rgb(comp_rgb, straight, blend) * a + comp_rgb * (1.0 - a)
+            comp_a = a + comp_a * (1.0 - a)
+
+        return comp_rgb, comp_a
+
+    def make_preview_engine(self, scale):
+        """Small copy of the document for a fast on-screen preview."""
+        return build_preview_engine(preview_snapshot(self, scale))
+
+    def layer_key(self):
+        """Cheap summary of the layers. Changes when the picture changes."""
+        parts = []
+        for layer in self.layers:
+            parts.append((id(layer.rgba), _small_signature(layer.rgba),
+                          getattr(layer, "_paint_version", 0),
+                          id(layer.mask), _small_signature(layer.mask),
+                          layer.visible, round(layer.opacity, 3), layer.blend_mode,
+                          bool(layer.clipped), layer.group,
+                          bool(layer_has_effects(layer))))
+        for g in self.groups:
+            parts.append(("group", g.get("name"), bool(g.get("visible", True)),
+                          round(float(g.get("opacity", 1.0)), 3), g.get("blend")))
+        return tuple(parts)
+
+    def composite_layers(self, preview_scale=1.0):
+        # The merge is reused while the layers stay the same, so a slider drag
+        # only runs the colour steps.
+        key = (round(float(preview_scale), 6), self.layer_key())
+        cached = getattr(self, "_cached_composite", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        rgb, _a = self._composite(preview_scale)
+        if rgb is not None:
+            self._cached_composite = (key, rgb)
+            self._cached_alpha = (key, _a)
+        return rgb
+
+    def flatten_to_layer(self):
+        rgb, a = self._composite(1.0)
+        if rgb is None:
+            return
+        rgba = np.concatenate([rgb, a], axis=2).astype(np.float32)
+        self.layers = [Layer("Flattened", rgba)]
+        self.active_layer_idx = 0
+
+    def merge_down(self):
+        i = self.active_layer_idx
+        if len(self.layers) < 2 or i == 0:
+            return False
+        top = self.layers[i]
+        bot = self.layers[i - 1]
+        a_top = top.rgba[:, :, 3:4] * top.opacity
+        if top.mask is not None:
+            a_top = a_top * top.mask[:, :, None]
+        blended = blend_rgb(bot.rgba[:, :, :3], top.rgba[:, :, :3], top.blend_mode)
+        a_bot = bot.rgba[:, :, 3:4] * bot.opacity
+        out_rgb = blended * a_top + bot.rgba[:, :, :3] * (1.0 - a_top)
+        out_a = a_top + a_bot * (1.0 - a_top)
+        new_rgba = np.concatenate([out_rgb, out_a], axis=2).astype(np.float32)
+        bot.rgba = new_rgba
+        bot.mask = None
+        bot.opacity = 1.0
+        bot.blend_mode = "Normal"
+        bot.name = f"{bot.name} + {top.name}"
+        self.layers.pop(i)
+        self.active_layer_idx = i - 1
+        return True
+
+    # ---------------- adjust with selection clipping ----------------
+    def _apply_to_active(self, new_rgb, new_alpha=None):
+        layer = self.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        sel = self.selection_at(w, h)
+        if sel is None:
+            layer.rgba[:, :, :3] = new_rgb
+            if new_alpha is not None:
+                layer.rgba[:, :, 3:4] = new_alpha
+        else:
+            m = sel[:, :, None]
+            layer.rgba[:, :, :3] = new_rgb * m + layer.rgba[:, :, :3] * (1.0 - m)
+            if new_alpha is not None:
+                layer.rgba[:, :, 3:4] = new_alpha * m + layer.rgba[:, :, 3:4] * (1.0 - m)
+
+    def apply_filter_to_active(self, key, amount=1.0):
+        layer = self.active_layer()
+        if layer is None or layer.locked:
+            return
+        self._apply_to_active(self.filtered(layer.rgba[:, :, :3], key, amount))
+
+    # ---------------- non-destructive render ----------------
+    def render_unadjusted(self, preview_scale=1.0):
+        comp = self.composite_layers(preview_scale)
+        if comp is None:
+            return None
+        return np.ascontiguousarray(np.clip(comp * 255.0, 0, 255).astype(np.uint8))
+
+    def _auto_levels(self, img):
+        lo = np.percentile(img, 1.0)
+        hi = np.percentile(img, 99.0)
+        if hi - lo < 1e-4:
+            return img
+        return np.clip((img - lo) / (hi - lo), 0.0, 1.0)
+
+    def render(self, preview_scale=1.0):
+        img = self.composite_layers(preview_scale)
+        if img is None:
+            return None
+        cached = getattr(self, "_cached_composite", None)
+        if cached is not None and img is cached[1]:
+            img = img.copy()   # keep the cached composite clean
+        img = np.asarray(img, dtype=np.float32)
+        p = self.params
+
+        # TONE
+        if p["exposure"] != 0.0:
+            img = img * (2.0 ** p["exposure"])
+        if p["contrast"] != 1.0:
+            img = (img - 0.5) * p["contrast"] + 0.5
+        if p["highlights"] != 0.0 or p["shadows"] != 0.0:
+            lum = _lum(np.clip(img, 0, 1))
+            if p["highlights"] != 0.0:
+                img = img + (lum ** 2) * p["highlights"] * 0.6
+            if p["shadows"] != 0.0:
+                img = img + ((1.0 - lum) ** 2) * p["shadows"] * 0.6
+        if p["blacks"] != 0.0:
+            bp = p["blacks"] * 0.2
+            img = (img - bp) / max(1e-3, 1.0 - bp)
+        if p["whites"] != 0.0:
+            img = img / max(1e-3, 1.0 - p["whites"] * 0.2)
+        if p["gamma"] != 1.0:
+            img = np.power(np.clip(img, 0.0, 1.0), 1.0 / max(0.05, p["gamma"]))
+
+        # COLOR
+        if p["temperature"] != 0.0:
+            w = p["temperature"] * 0.15
+            img[:, :, 0] += w
+            img[:, :, 2] -= w
+        if p["tint"] != 0.0:
+            img[:, :, 1] -= p["tint"] * 0.1
+        if p["hue"] != 0.0:
+            hsv = cv2.cvtColor(np.clip(img, 0, 1).astype(np.float32), cv2.COLOR_RGB2HSV)
+            hsv[..., 0] = (hsv[..., 0] + p["hue"]) % 360.0
+            img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        if p["saturation"] != 1.0:
+            gray = np.dot(img[..., :3], [0.299, 0.587, 0.114])[..., None]
+            img = gray + (img - gray) * p["saturation"]
+        if p["vibrance"] != 0.0:
+            gray = np.dot(img[..., :3], [0.299, 0.587, 0.114])[..., None]
+            sat = np.clip(img, 0, 1).max(-1, keepdims=True) - np.clip(img, 0, 1).min(-1, keepdims=True)
+            img = gray + (img - gray) * (1.0 + p["vibrance"] * (1.0 - sat))
+        if p["lightness"] != 0.0:
+            img = img + p["lightness"] * 0.3
+
+        # DETAIL
+        if p["clarity"] > 0.0:
+            blur = cv2.GaussianBlur(img, (0, 0), sigmaX=5.0)
+            img = cv2.addWeighted(img, 1.0 + p["clarity"], blur, -p["clarity"], 0)
+        if p["dehaze"] > 0.0:
+            maxc = np.clip(img, 0, 1).max(-1).astype(np.float32)
+            dark = cv2.erode(maxc, np.ones((15, 15), np.uint8))
+            air = float(np.clip(dark.mean(), 0.2, 1.0))
+            trans = np.clip(1.0 - 0.9 * (dark / max(air, 1e-3)), 0.1, 1.0)[..., None]
+            dehazed = np.clip((img - air) / trans + air, 0.0, 1.0)
+            img = img * (1.0 - p["dehaze"]) + dehazed * p["dehaze"]
+        if p["sharpness"] > 0.0:
+            blur = cv2.GaussianBlur(img, (0, 0), 1.5)
+            img = img + (img - blur) * p["sharpness"] * 2.0
+        if p["noise_reduction"] > 0.0:
+            img = cv2.bilateralFilter(np.clip(img, 0, 1).astype(np.float32), 5,
+                                      20.0 + p["noise_reduction"] * 60.0, 9.0)
+
+        # NEXT-GEN LABS
+        if p["relight_intensity"] > 0.0:
+            h, w = img.shape[:2]
+            lum = cv2.cvtColor(np.clip(img, 0, 1), cv2.COLOR_RGB2GRAY)
+            depth = cv2.GaussianBlur(lum, (0, 0), sigmaX=max(1.0, max(h, w) * 0.05))
+            y_grid, x_grid = np.ogrid[0:h, 0:w]
+            lx, ly = p["relight_x"] * w, p["relight_y"] * h
+            dist = np.sqrt((x_grid - lx) ** 2 + (y_grid - ly) ** 2) / max(1, max(h, w))
+            light_mask = (np.exp(-dist * 3.0) * (0.5 + depth)).astype(np.float32)
+            img = img + (light_mask[..., None] * p["relight_intensity"] * 0.6)
+
+        if self.style_reference is not None and p["style_dna_strength"] > 0.0:
+            src_lab = cv2.cvtColor(np.clip(img, 0, 1).astype(np.float32), cv2.COLOR_RGB2LAB)
+            ref_lab = cv2.cvtColor(np.clip(self.style_reference, 0, 1).astype(np.float32),
+                                   cv2.COLOR_RGB2LAB)
+            s_mean, s_std = cv2.meanStdDev(src_lab)
+            r_mean, r_std = cv2.meanStdDev(ref_lab)
+            s_mean, s_std = s_mean.flatten(), np.maximum(s_std.flatten(), 1e-5)
+            r_mean, r_std = r_mean.flatten(), r_std.flatten()
+            transferred = ((src_lab - s_mean) / s_std) * r_std + r_mean
+            blended_lab = cv2.addWeighted(
+                src_lab, 1.0 - p["style_dna_strength"],
+                transferred, p["style_dna_strength"], 0
+            )
+            img = cv2.cvtColor(blended_lab.astype(np.float32), cv2.COLOR_LAB2RGB)
+
+        if p["deblur_strength"] > 0.0:
+            kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
+            sharpened = cv2.filter2D(img, -1, kernel)
+            img = cv2.addWeighted(
+                img, 1.0 - p["deblur_strength"], sharpened, p["deblur_strength"], 0
+            )
+
+        # EFFECTS
+        if p["vignette"] != 0.0:
+            h, w = img.shape[:2]
+            yy, xx = np.ogrid[0:h, 0:w]
+            cx, cy = w / 2.0, h / 2.0
+            r = np.sqrt(((xx - cx) / max(cx, 1)) ** 2 + ((yy - cy) / max(cy, 1)) ** 2) / np.sqrt(2.0)
+            if p["vignette"] > 0:
+                factor = np.clip(1.0 - p["vignette"] * 1.3 * (r ** 2), 0.0, 1.0)
+            else:
+                factor = 1.0 + abs(p["vignette"]) * 1.3 * (r ** 2)
+            img = (img * factor[..., None].astype(np.float32)).astype(np.float32)
+        if p["grain"] > 0.0:
+            rng = np.random.default_rng(7)
+            noise = rng.normal(0.0, p["grain"] * 0.12, (img.shape[0], img.shape[1], 1)).astype(np.float32)
+            img = img + noise
+        if p["posterize_levels"] >= 2.0:
+            levels = max(2.0, round(p["posterize_levels"]))
+            img = np.round(np.clip(img, 0, 1) * (levels - 1.0)) / (levels - 1.0)
+        if p["sepia"]:
+            m = np.array([[0.393, 0.769, 0.189],
+                          [0.349, 0.686, 0.168],
+                          [0.272, 0.534, 0.131]], dtype=np.float32)
+            img = np.dot(np.clip(img, 0, 1), m.T)
+        if p["grayscale"]:
+            gray = np.dot(np.clip(img, 0, 1)[..., :3], [0.299, 0.587, 0.114])[..., None]
+            img = np.repeat(gray, 3, axis=2)
+        if p["invert"]:
+            img = 1.0 - np.clip(img, 0, 1)
+
+        return np.ascontiguousarray(np.clip(img * 255.0, 0, 255).astype(np.uint8))
+
+    def render_rgba(self, preview_scale=1.0):
+        """The finished picture with its clear parts kept (uint8 RGBA)."""
+        rgb = self.render(preview_scale)
+        if rgb is None:
+            return None
+        _, alpha = self._composite(preview_scale)
+        return straight_rgba(rgb, alpha)
+
+    # ---------------- destructive adjust / filters ----------------
+    def filtered(self, rgb, key, amount=1.0):
+        img = np.clip(rgb, 0.0, 1.0).astype(np.float32)
+        h, w = img.shape[:2]
+        u8 = (img * 255.0).astype(np.uint8)
+
+        if key == "gaussian":
+            out = cv2.GaussianBlur(img, (0, 0), max(0.3, amount * 8.0))
+        elif key == "box":
+            k = max(1, int(amount * 15)) | 1
+            out = cv2.blur(img, (k, k))
+        elif key == "motion":
+            k = max(3, int(amount * 40)) | 1
+            kernel = np.zeros((k, k), np.float32)
+            kernel[k // 2, :] = 1.0 / k
+            out = cv2.filter2D(img, -1, kernel)
+        elif key == "radial":
+            acc = img.copy()
+            n = 8
+            for i in range(1, n):
+                f = 1.0 + amount * 0.4 * i / (n - 1)
+                m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), 0.0, f)
+                acc += cv2.warpAffine(img, m, (w, h), borderMode=cv2.BORDER_REFLECT)
+            out = acc / float(n)
+        elif key == "unsharp":
+            blur = cv2.GaussianBlur(img, (0, 0), 1.5)
+            out = np.clip(img + (img - blur) * amount * 2.5, 0.0, 1.0)
+        elif key == "sharpen":
+            kernel = np.array([[0, -1, 0], [-1, 5, -1], [0, -1, 0]], dtype=np.float32)
+            out = cv2.filter2D(img, -1, kernel)
+        elif key == "noise":
+            rng = np.random.default_rng(3)
+            out = np.clip(img + rng.normal(0.0, amount * 0.15, img.shape).astype(np.float32), 0.0, 1.0)
+        elif key == "median":
+            k = max(3, int(amount * 9)) | 1
+            out = cv2.medianBlur(u8, k).astype(np.float32) / 255.0
+        elif key == "reduce_noise":
+            out = cv2.bilateralFilter(img, 7, amount * 75.0 + 5.0, 9.0)
+        elif key == "pixelate":
+            s = max(2, int(amount * 40))
+            small = cv2.resize(img, (max(1, w // s), max(1, h // s)), interpolation=cv2.INTER_AREA)
+            out = cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+        elif key == "ripple":
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            amp = amount * 20.0
+            map_x = xx + amp * np.sin(yy / 12.0)
+            map_y = yy + amp * np.cos(xx / 12.0)
+            out = cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        elif key == "twirl":
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            cx, cy = w / 2.0, h / 2.0
+            dx, dy = xx - cx, yy - cy
+            r = np.sqrt(dx * dx + dy * dy) + 1e-6
+            maxr = min(cx, cy) + 1e-6
+            theta = amount * 4.0 * np.clip(1.0 - r / maxr, 0.0, 1.0)
+            map_x = cx + dx * np.cos(theta) - dy * np.sin(theta)
+            map_y = cy + dx * np.sin(theta) + dy * np.cos(theta)
+            out = cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        elif key == "emboss":
+            kernel = np.array([[-2, -1, 0], [-1, 1, 1], [0, 1, 2]], dtype=np.float32)
+            gray = cv2.cvtColor(u8, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+            out = np.repeat(np.clip(cv2.filter2D(gray, -1, kernel) + 0.5, 0, 1)[..., None], 3, axis=2)
+        elif key == "find_edges":
+            gray = cv2.cvtColor(u8, cv2.COLOR_RGB2GRAY)
+            gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+            mag = np.clip(np.sqrt(gx * gx + gy * gy), 0, 255) / 255.0
+            out = np.repeat(1.0 - mag[..., None], 3, axis=2)
+        elif key == "edge_enhance":
+            blur = cv2.GaussianBlur(img, (0, 0), 1.2)
+            out = np.clip(img + (img - blur) * 1.8, 0.0, 1.0)
+        elif key == "high_pass":
+            gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+            hp = gray - cv2.GaussianBlur(gray, (0, 0), max(1.0, amount * 6.0)) + 0.5
+            out = np.repeat(np.clip(hp, 0, 1)[..., None], 3, axis=2)
+        elif key == "oil":
+            out = cv2.stylization(u8, sigma_s=max(1.0, amount * 80.0), sigma_r=0.3).astype(np.float32) / 255.0
+        elif key == "cartoon":
+            gray = cv2.cvtColor(u8, cv2.COLOR_RGB2GRAY)
+            gray = cv2.medianBlur(gray, 5)
+            edges = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                          cv2.THRESH_BINARY, 9, 9)
+            color = cv2.bilateralFilter(u8, 9, 250, 250)
+            cart = cv2.bitwise_and(color, cv2.cvtColor(edges, cv2.COLOR_GRAY2RGB))
+            out = cart.astype(np.float32) / 255.0
+        elif key == "sketch":
+            gray = cv2.cvtColor(u8, cv2.COLOR_RGB2GRAY)
+            inv = 255 - cv2.GaussianBlur(gray, (0, 0), max(1.0, amount * 10.0))
+            dodge = cv2.divide(gray, 255 - inv, scale=256)
+            out = np.repeat((dodge.astype(np.float32) / 255.0)[..., None], 3, axis=2)
+        elif key == "glow":
+            blur = cv2.GaussianBlur(img, (0, 0), max(2.0, amount * 18.0))
+            out = 1.0 - (1.0 - img) * (1.0 - blur * 0.8)
+        elif key == "vignette":
+            yy, xx = np.ogrid[0:h, 0:w]
+            cx, cy = w / 2.0, h / 2.0
+            r = np.sqrt(((xx - cx) / max(cx, 1)) ** 2 + ((yy - cy) / max(cy, 1)) ** 2) / np.sqrt(2.0)
+            out = img * np.clip(1.0 - amount * 1.3 * (r ** 2), 0, 1)[..., None]
+        elif key == "grain":
+            rng = np.random.default_rng(11)
+            out = np.clip(img + rng.normal(0.0, amount * 0.12, img.shape).astype(np.float32), 0, 1)
+        else:
+            out = img
+        return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+    def adjust_active_layer(self, kind, **kw):
+        layer = self.active_layer()
+        if layer is None or layer.locked:
+            return
+        img = np.clip(layer.rgba[:, :, :3], 0, 1).astype(np.float32)
+        if kind == "brightness_contrast":
+            b = kw.get("brightness", 0.0)
+            c = kw.get("contrast", 0.0)
+            img = img + b
+            img = (img - 0.5) * max(0.05, 1.0 + c) + 0.5
+        elif kind == "hue_sat":
+            hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+            hsv[..., 0] = (hsv[..., 0] + kw.get("hue", 0.0)) % 360.0
+            hsv[..., 1] = np.clip(hsv[..., 1] * max(0.0, 1.0 + kw.get("sat", 0.0)), 0, 1)
+            hsv[..., 2] = np.clip(hsv[..., 2] * max(0.0, 1.0 + kw.get("light", 0.0)), 0, 1)
+            img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        elif kind == "color_balance":
+            img = img.copy()
+            img[:, :, 0] = img[:, :, 0] + kw.get("cyan_red", 0.0) * 0.2
+            img[:, :, 1] = img[:, :, 1] + kw.get("magenta_green", 0.0) * 0.2
+            img[:, :, 2] = img[:, :, 2] + kw.get("yellow_blue", 0.0) * 0.2
+        elif kind == "posterize":
+            levels = max(2, int(kw.get("levels", 6)))
+            img = np.round(img * (levels - 1)) / (levels - 1)
+        elif kind == "threshold":
+            t = kw.get("level", 0.5)
+            gray = np.dot(img, [0.299, 0.587, 0.114])
+            img = np.repeat((gray >= t).astype(np.float32)[..., None], 3, axis=2)
+        elif kind == "auto_tone" or kind == "auto_contrast":
+            img = self._auto_levels(img)
+        elif kind == "auto_color":
+            for c in range(3):
+                ch = img[:, :, c]
+                lo, hi = np.percentile(ch, 1.0), np.percentile(ch, 99.0)
+                if hi - lo > 1e-4:
+                    img[:, :, c] = np.clip((ch - lo) / (hi - lo), 0, 1)
+        elif kind == "desaturate":
+            gray = np.dot(img, [0.299, 0.587, 0.114])[..., None]
+            img = np.repeat(gray, 3, axis=2)
+        elif kind == "invert":
+            img = 1.0 - img
+        elif kind == "sepia":
+            m = np.array([[0.393, 0.769, 0.189],
+                          [0.349, 0.686, 0.168],
+                          [0.272, 0.534, 0.131]], dtype=np.float32)
+            img = np.clip(np.dot(img, m.T), 0, 1)
+        elif kind == "levels":
+            black = kw.get("black", 0.0)
+            white = kw.get("white", 1.0)
+            if white - black > 1e-3:
+                img = np.clip((img - black) / (white - black), 0, 1)
+        self._apply_to_active(img)
+
+    # ---------------- image level operations ----------------
+    def resize_image(self, w, h):
+        for layer in self.layers:
+            layer.rgba = cv2.resize(layer.rgba, (w, h), interpolation=cv2.INTER_AREA)
+            if layer.mask is not None:
+                layer.mask = cv2.resize(layer.mask, (w, h), interpolation=cv2.INTER_LINEAR)
+        self.canvas_size = (w, h)
+        self.selection = None
+
+    def resize_canvas(self, w, h, anchor="center"):
+        cw, ch = self.canvas_size
+        if anchor == "top-left":
+            ox, oy = 0, 0
+        else:
+            ox, oy = (w - cw) // 2, (h - ch) // 2
+        for layer in self.layers:
+            new = np.zeros((h, w, 4), dtype=np.float32)
+            sx1, sy1 = max(0, -ox), max(0, -oy)
+            dx1, dy1 = max(0, ox), max(0, oy)
+            copy_w = min(cw - sx1, w - dx1)
+            copy_h = min(ch - sy1, h - dy1)
+            if copy_w > 0 and copy_h > 0:
+                new[dy1:dy1 + copy_h, dx1:dx1 + copy_w] = \
+                    layer.rgba[sy1:sy1 + copy_h, sx1:sx1 + copy_w]
+            layer.rgba = new
+            if layer.mask is not None:
+                nm = np.zeros((h, w), dtype=np.float32)
+                if copy_w > 0 and copy_h > 0:
+                    nm[dy1:dy1 + copy_h, dx1:dx1 + copy_w] = \
+                        layer.mask[sy1:sy1 + copy_h, sx1:sx1 + copy_w]
+                layer.mask = nm
+        self.canvas_size = (w, h)
+        self.selection = None
+
+    def rotate_canvas(self, k):
+        """Rotate the whole document by k * 90 degrees."""
+        k = k % 4
+        if k == 0:
+            return
+        for layer in self.layers:
+            layer.rgba = np.ascontiguousarray(np.rot90(layer.rgba, k))
+            if layer.mask is not None:
+                layer.mask = np.ascontiguousarray(np.rot90(layer.mask, k))
+        cw, ch = self.canvas_size
+        if k in (1, 3):
+            self.canvas_size = (ch, cw)
+        if self.selection is not None:
+            self.selection = np.ascontiguousarray(np.rot90(self.selection, k))
+
+    def flip_canvas(self, horizontal=True):
+        axis = 1 if horizontal else 0
+        for layer in self.layers:
+            layer.rgba = np.ascontiguousarray(np.flip(layer.rgba, axis))
+            if layer.mask is not None:
+                layer.mask = np.ascontiguousarray(np.flip(layer.mask, axis))
+        if self.selection is not None:
+            self.selection = np.ascontiguousarray(np.flip(self.selection, axis))
+
+    def trim(self):
+        rgb = self.composite_layers(1.0)
+        if rgb is None:
+            return
+        alpha = np.zeros(rgb.shape[:2], np.uint8)
+        for layer in self.layers:
+            if layer.visible:
+                a = layer.rgba[:, :, 3] * layer.opacity
+                alpha = np.maximum(alpha, (a > 0.02).astype(np.uint8))
+        if alpha.max() == 0:
+            return
+        ys, xs = np.where(alpha > 0)
+        x1, x2 = int(xs.min()), int(xs.max()) + 1
+        y1, y2 = int(ys.min()), int(ys.max()) + 1
+        for layer in self.layers:
+            layer.rgba = np.ascontiguousarray(layer.rgba[y1:y2, x1:x2])
+            if layer.mask is not None:
+                layer.mask = np.ascontiguousarray(layer.mask[y1:y2, x1:x2])
+        self.canvas_size = (x2 - x1, y2 - y1)
+        self.selection = None
+
+    def transform_layer(self, scale=1.0, angle=0.0, flip_h=False, flip_v=False):
+        layer = self.active_layer()
+        if layer is None:
+            return
+        img = layer.rgba
+        h, w = img.shape[:2]
+        if flip_h:
+            img = np.ascontiguousarray(np.flip(img, 1))
+        if flip_v:
+            img = np.ascontiguousarray(np.flip(img, 0))
+        if scale != 1.0 or angle != 0.0:
+            m = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), angle, max(0.01, scale))
+            img = cv2.warpAffine(img, m, (w, h), flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
+        layer.rgba = img.astype(np.float32)
+        if layer.mask is not None and scale == 1.0 and angle == 0.0:
+            if flip_h:
+                layer.mask = np.ascontiguousarray(np.flip(layer.mask, 1))
+            if flip_v:
+                layer.mask = np.ascontiguousarray(np.flip(layer.mask, 0))
+
+    # ---------------- selection ----------------
+    def _sel_canvas(self):
+        cw, ch = self.canvas_size
+        return np.zeros((ch, cw), dtype=np.float32), cw, ch
+
+    def select_all(self):
+        if self.canvas_size is None:
+            return
+        mask, cw, ch = self._sel_canvas()
+        mask[:] = 1.0
+        self.selection = mask
+
+    def clear_selection(self):
+        self.selection = None
+
+    def set_rect_selection(self, rect, ellipse=False):
+        if self.canvas_size is None:
+            return
+        mask, cw, ch = self._sel_canvas()
+        x1, y1, x2, y2 = rect
+        x1, x2 = sorted((max(0, min(cw, int(x1))), max(0, min(cw, int(x2)))))
+        y1, y2 = sorted((max(0, min(ch, int(y1))), max(0, min(ch, int(y2)))))
+        if x2 - x1 < 1 or y2 - y1 < 1:
+            self.selection = mask
+            return
+        if ellipse:
+            cv2.ellipse(mask, ((x1 + x2) // 2, (y1 + y2) // 2),
+                        ((x2 - x1) // 2, (y2 - y1) // 2), 0, 0, 360, 1.0, -1)
+        else:
+            mask[y1:y2, x1:x2] = 1.0
+        self.selection = mask
+
+    def set_polygon_selection(self, pts):
+        if self.canvas_size is None or len(pts) < 3:
+            return
+        mask, cw, ch = self._sel_canvas()
+        poly = np.array(pts, dtype=np.int32).reshape(-1, 1, 2)
+        cv2.fillPoly(mask, [poly], 1.0)
+        self.selection = mask
+
+    def set_selection_mask(self, mask):
+        self.selection = mask.astype(np.float32)
+
+    def invert_selection(self):
+        if self.canvas_size is None:
+            return
+        if self.selection is None:
+            self.selection = np.zeros((self.canvas_size[1], self.canvas_size[0]), np.float32)
+        else:
+            self.selection = 1.0 - self.selection
+
+    def feather_selection(self, radius):
+        if self.selection is None or radius <= 0:
+            return
+        k = int(radius) * 2 + 1
+        self.selection = cv2.GaussianBlur(self.selection, (k, k), 0)
+
+    def grow_selection(self, px):
+        if self.selection is None:
+            return
+        k = np.ones((max(1, int(px) * 2 + 1),) * 2, np.uint8)
+        self.selection = cv2.dilate(self.selection, k)
+
+    def magic_wand_selection(self, x, y, tolerance=24):
+        comp = self.composite_layers(1.0)
+        if comp is None:
+            return
+        u8 = np.ascontiguousarray((np.clip(comp, 0, 1) * 255).astype(np.uint8))
+        h, w = u8.shape[:2]
+        x = max(0, min(w - 1, int(x)))
+        y = max(0, min(h - 1, int(y)))
+        flood = np.zeros((h + 2, w + 2), np.uint8)
+        mask = np.zeros((h + 2, w + 2), np.uint8)
+        cv2.floodFill(u8, flood, (x, y), (0, 0, 0),
+                      loDiff=(tolerance,) * 3, upDiff=(tolerance,) * 3,
+                      flags=4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY)
+        sel = flood[1:-1, 1:-1].astype(np.float32)
+        self.selection = np.clip(sel, 0.0, 1.0)
+
+    def select_subject(self):
+        comp = self.composite_layers(1.0)
+        if comp is None:
+            return
+        u8 = np.ascontiguousarray((np.clip(comp, 0, 1) * 255).astype(np.uint8))
+        h, w = u8.shape[:2]
+        rect = (int(w * 0.05), int(h * 0.05), int(w * 0.9), int(h * 0.9))
+        mask = np.zeros((h, w), np.uint8)
+        bgd = np.zeros((1, 65), np.float64)
+        fgd = np.zeros((1, 65), np.float64)
+        try:
+            cv2.grabCut(u8, mask, rect, bgd, fgd, 3, cv2.GC_INIT_WITH_RECT)
+            fg = np.where((mask == 2) | (mask == 0), 0.0, 1.0).astype(np.float32)
+            self.selection = cv2.GaussianBlur(fg, (5, 5), 0)
+        except Exception:
+            self.selection = None
+            raise
+
+    def selection_bounds(self):
+        if self.selection is None:
+            return None
+        ys, xs = np.where(self.selection > 0.5)
+        if len(xs) == 0:
+            return None
+        return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+    # ---------------- clipboard, fill, stroke ----------------
+    def selection_patch(self):
+        """Copy the selected part of the active layer. Returns a dict or None."""
+        layer = self.active_layer()
+        if layer is None or self.selection is None:
+            return None
+        h, w = layer.rgba.shape[:2]
+        sel = self.selection_at(w, h)
+        if sel is None:
+            return None
+        # Include soft edges, so a feathered selection keeps its fade.
+        ys, xs = np.where(sel > 0.002)
+        if len(xs) == 0:
+            return None
+        x1, y1 = int(xs.min()), int(ys.min())
+        x2, y2 = int(xs.max()) + 1, int(ys.max()) + 1
+        patch = layer.rgba[y1:y2, x1:x2].copy()
+        mask = np.clip(sel[y1:y2, x1:x2], 0.0, 1.0)
+        if layer.mask is not None:
+            mask = mask * layer.mask[y1:y2, x1:x2]
+        patch[:, :, 3] *= mask
+        return {"rgba": patch.astype(np.float32), "x": x1, "y": y1,
+                "name": f"{layer.name} Selection"}
+
+    def clip_alpha_for(self, index):
+        """The alpha a clipped layer is limited to, or None when it is free."""
+        if index <= 0 or index >= len(self.layers):
+            return None
+        layer = self.layers[index]
+        if not layer.clipped:
+            return None
+        below = self.layers[index - 1]
+        if below.group != layer.group:
+            return None
+        start = index - 1
+        while start > 0 and self.layers[start - 1].group == layer.group:
+            start -= 1
+        if index == start:
+            return None
+        if not below.visible or below.opacity <= 0.0:
+            return None
+        h, w = layer.rgba.shape[:2]
+        alpha = below.rgba[:, :, 3]
+        if below.mask is not None:
+            alpha = alpha * below.mask
+        if alpha.shape[:2] != (h, w):
+            alpha = cv2.resize(alpha, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(alpha, 0.0, 1.0).astype(np.float32)
+
+    def fill_selection(self, color, opacity=1.0):
+        layer = self.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        sel = self.selection_at(w, h)
+        if sel is None:
+            sel = np.ones((h, w), np.float32)
+        m = (sel * opacity)[:, :, None]
+        col = np.array([color[0] / 255.0, color[1] / 255.0, color[2] / 255.0], np.float32)
+        layer.rgba[:, :, :3] = col * m + layer.rgba[:, :, :3] * (1.0 - m)
+        layer.rgba[:, :, 3:4] = np.maximum(layer.rgba[:, :, 3:4], m)
+
+    def stroke_selection(self, color, width=3):
+        layer = self.active_layer()
+        if layer is None or self.canvas_size is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        mask = np.zeros((h, w), np.uint8)
+        if self.selection is None:
+            mask[:] = 1
+        else:
+            mask = (self.selection_at(w, h) > 0.5).astype(np.uint8)
+        cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        col = (color[0] / 255.0, color[1] / 255.0, color[2] / 255.0, 1.0)
+        cv2.drawContours(layer.rgba, cnts, -1, col, max(1, int(width)), cv2.LINE_AA)
+
+    def clear_active_pixels(self):
+        layer = self.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        sel = self.selection_at(w, h)
+        if sel is None:
+            layer.rgba[:, :, 3] = 0.0
+        else:
+            layer.rgba[:, :, 3] *= (1.0 - np.clip(sel, 0, 1))
+
+    def content_aware_fill(self):
+        layer = self.active_layer()
+        if layer is None or self.selection is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        mask = (self.selection_at(w, h) > 0.5).astype(np.uint8) * 255
+        if mask.max() == 0:
+            return
+        u8 = (np.clip(layer.rgba[:, :, :3], 0, 1) * 255).astype(np.uint8)
+        fixed = cv2.inpaint(u8, mask, 5, cv2.INPAINT_TELEA)
+        new_rgb = fixed.astype(np.float32) / 255.0
+        m = (mask > 0)[..., None]
+        layer.rgba[:, :, :3] = np.where(m, new_rgb, layer.rgba[:, :, :3])
+        layer.rgba[:, :, 3] = np.where(m[..., 0], 1.0, layer.rgba[:, :, 3])
+
+    # ---------------- masks ----------------
+    def add_mask_from_selection(self):
+        layer = self.active_layer()
+        if layer is None or self.canvas_size is None:
+            return
+        h, w = layer.rgba.shape[:2]
+        sel = self.selection_at(w, h)
+        layer.mask = np.ones((h, w), np.float32) if sel is None else np.clip(sel, 0, 1)
+
+    def remove_mask(self):
+        layer = self.active_layer()
+        if layer is not None:
+            layer.mask = None
+
+    def apply_mask(self):
+        layer = self.active_layer()
+        if layer is None or layer.mask is None:
+            return
+        layer.rgba[:, :, 3] *= np.clip(layer.mask, 0, 1)
+        layer.mask = None
+
+    # ---------------- background removal ----------------
+    def _clean_alpha(self, alpha, feather=2, shrink=1):
+        """Erode the edge, then soften it."""
+        a = np.clip(alpha, 0.0, 1.0).astype(np.float32)
+        if shrink and shrink > 0:
+            s = int(shrink) * 2 + 1
+            a = cv2.erode(a, np.ones((s, s), np.uint8))
+        if feather and feather > 0:
+            k = int(feather) * 2 + 1
+            a = cv2.GaussianBlur(a, (k, k), 0)
+        return np.clip(a, 0.0, 1.0).astype(np.float32)
+
+    def _removal_source(self, max_side=1400):
+        """Small RGB picture (uint8) used to find the background.
+
+        The active layer is used when it covers the picture; else the merge.
+        """
+        layer = self.active_layer()
+        rgb = None
+        if layer is not None and layer.rgba is not None:
+            alpha = layer.rgba[:, :, 3]
+            if alpha.size and float(np.count_nonzero(alpha > 0.02)) / float(alpha.size) > 0.6:
+                rgb = layer.rgba[:, :, :3]
+        if rgb is None:
+            comp = self.composite_layers(1.0)
+            if comp is None:
+                return None
+            rgb = comp
+        h, w = rgb.shape[:2]
+        scale = min(1.0, float(max_side) / float(max(h, w)))
+        if scale < 1.0:
+            rgb = cv2.resize(rgb, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                             interpolation=cv2.INTER_AREA)
+        return np.ascontiguousarray(np.clip(rgb * 255.0, 0, 255).astype(np.uint8))
+
+    @staticmethod
+    def _border_colors(u8):
+        """Up to three colors taken from the border of the picture."""
+        h, w = u8.shape[:2]
+        b = max(1, int(min(h, w) * 0.02))
+        strips = (u8[:b, :].reshape(-1, 3), u8[-b:, :].reshape(-1, 3),
+                  u8[:, :b].reshape(-1, 3), u8[:, -b:].reshape(-1, 3))
+        px = np.concatenate(strips, axis=0).astype(np.float32)
+        if px.shape[0] > 4000:
+            px = px[::max(1, px.shape[0] // 4000)]
+        if px.shape[0] < 8:
+            return np.median(px, axis=0, keepdims=True)
+        crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
+        try:
+            _best, labels, centers = cv2.kmeans(px, 3, None, crit, 2, cv2.KMEANS_PP_CENTERS)
+            counts = np.bincount(labels.ravel(), minlength=len(centers))
+            refs = centers[counts >= max(3, int(len(px) * 0.05))]
+        except cv2.error:
+            refs = None
+        if refs is None or len(refs) == 0:
+            refs = np.median(px, axis=0, keepdims=True)
+        return np.asarray(refs, dtype=np.float32)
+
+    @staticmethod
+    def _border_parts(mask):
+        """Keep only the parts of a mask that touch the picture border."""
+        m = mask.astype(np.uint8)
+        if m.max() == 0:
+            return m
+        num, labels = cv2.connectedComponents(m, 8)
+        if num <= 1:
+            return m
+        edge = np.unique(np.concatenate([labels[0, :], labels[-1, :],
+                                         labels[:, 0], labels[:, -1]]))
+        edge = edge[edge != 0]
+        if edge.size == 0:
+            return np.zeros_like(m)
+        return np.isin(labels, edge).astype(np.uint8)
+
+    @classmethod
+    def _auto_background_mask(cls, u8):
+        """Find the plain background: colors near the border colors, joined to the border."""
+        h, w = u8.shape[:2]
+        smallest = min(h, w)
+        work = u8
+        if smallest > 700:
+            f = 700.0 / smallest
+            work = cv2.resize(u8, (max(1, int(w * f)), max(1, int(h * f))),
+                              interpolation=cv2.INTER_AREA)
+        refs = cls._border_colors(work)
+        f = work.astype(np.float32)
+        dist = None
+        for ref in refs:
+            d = np.sqrt(((f - ref) ** 2).sum(axis=2))
+            dist = d if dist is None else np.minimum(dist, d)
+        peak = float(dist.max())
+        if peak <= 1.0:
+            return np.zeros((h, w), np.uint8)
+        dn8 = np.ascontiguousarray(np.clip(dist / peak * 255.0, 0, 255).astype(np.uint8))
+        try:
+            thr, _ = cv2.threshold(dn8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        except cv2.error:
+            thr = 40.0
+        thr = float(np.clip(thr, 8.0, 150.0))
+        bg = (dn8 <= thr).astype(np.uint8)
+        if bg.mean() < 0.01 or bg.mean() > 0.99:
+            return np.zeros((h, w), np.uint8)
+        bg = cls._border_parts(bg)
+        if bg.mean() < 0.005:
+            return np.zeros((h, w), np.uint8)
+        if work is not u8:
+            bg = cv2.resize(bg, (w, h), interpolation=cv2.INTER_NEAREST)
+        return bg
+
+    def background_alpha_auto(self, feather=2, shrink=1):
+        """Find the subject on a plain background. Returns alpha (1 = keep)."""
+        u8 = self._removal_source()
+        if u8 is None:
+            return None
+        bg = self._auto_background_mask(u8)
+        if bg.max() == 0:
+            return None
+        return self._clean_alpha(1.0 - bg.astype(np.float32), feather, shrink)
+
+    def background_alpha_color(self, color, tolerance=32, feather=2, shrink=1,
+                               everywhere=False):
+        """Alpha (1 = keep) that clears every pixel near the given color.
+
+        With everywhere=True the colour goes from the whole picture, not only
+        from the parts that touch the border.
+        """
+        u8 = self._removal_source(1600)
+        if u8 is None:
+            return None
+        target = np.asarray([float(c) for c in color], dtype=np.float32)
+        diff = np.sqrt(((u8.astype(np.float32) - target) ** 2).sum(axis=2))
+        bg = (diff <= float(max(1, int(tolerance)))).astype(np.uint8)
+        if bg.max() == 0:
+            return None
+        if not everywhere:
+            bg = self._border_parts(bg)
+            if bg.max() == 0:
+                return None
+        return self._clean_alpha(1.0 - bg.astype(np.float32), feather, shrink)
+
+    def background_color_at_corner(self):
+        """The mean color of the four corners. Used as the color preset."""
+        comp = self.composite_layers(1.0)
+        if comp is None:
+            return None
+        h, w = comp.shape[:2]
+        patches = (comp[0, 0], comp[0, w - 1], comp[h - 1, 0], comp[h - 1, w - 1])
+        mean = np.mean(np.array(patches, dtype=np.float32), axis=0)
+        return (int(mean[0] * 255), int(mean[1] * 255), int(mean[2] * 255))
+
+    def apply_background_alpha(self, alpha, bg_color=None):
+        """Multiply the active layer alpha by the mask. Also clears color fringes."""
+        layer = self.active_layer()
+        if layer is None or alpha is None or layer.locked:
+            return False
+        h, w = layer.rgba.shape[:2]
+        a = alpha
+        if a.shape[:2] != (h, w):
+            interp = cv2.INTER_AREA if a.shape[0] > h else cv2.INTER_LINEAR
+            a = cv2.resize(a, (w, h), interpolation=interp)
+        a = np.clip(a, 0.0, 1.0).astype(np.float32)
+        layer.rgba[:, :, 3] *= a
+        if bg_color is not None:
+            self._remove_color_fringe(layer, a, bg_color)
+        layer._pv_cache = None
+        self._cached_composite = None
+        return True
+
+    @staticmethod
+    def _remove_color_fringe(layer, a, bg_color):
+        """Take the background color back out of the soft edge pixels."""
+        edge = (a > 0.02) & (a < 0.98)
+        if not edge.any():
+            return
+        c = np.asarray(bg_color, dtype=np.float32) / 255.0
+        px = layer.rgba[edge]
+        t = a[edge][:, None]
+        fixed = (px[:, :3] - (1.0 - t) * c) / np.maximum(t, 0.25)
+        px[:, :3] = np.clip(fixed, 0.0, 1.0)
+        layer.rgba[edge] = px
+
+    def export_psd(self, path):
+        """Save every layer to one PSD file."""
+        if not self.layers or self.canvas_size is None:
+            return False
+        rgb, a = self._composite(1.0)
+        if rgb is None:
+            return False
+        comp = np.dstack([rgb, np.clip(a, 0.0, 1.0)]).astype(np.float32)
+        write_psd(path, self.canvas_size, self.layers, comp)
+        return True
+
+    # ---------------- project files ----------------
+    def save_project(self, path):
+        meta = {
+            "version": PROJECT_VERSION,
+            "canvas": list(self.canvas_size) if self.canvas_size else None,
+            "groups": self.groups,
+            "layers": [
+                {"name": l.name, "visible": bool(l.visible), "opacity": float(l.opacity),
+                 "blend": l.blend_mode, "locked": bool(l.locked),
+                 "mask": l.mask is not None, "effects": l.effects,
+                 "group": l.group, "clipped": bool(l.clipped), "text": l.text_info}
+                for l in self.layers
+            ],
+            "params": self.params,
+        }
+        payload = {"__meta__": np.array(json.dumps(meta))}
+        for i, layer in enumerate(self.layers):
+            payload[f"rgba_{i}"] = layer.rgba
+            payload[f"mask_{i}"] = layer.mask if layer.mask is not None else np.zeros((1, 1), np.float32)
+        with open(path, "wb") as fh:
+            np.savez_compressed(fh, **payload)
+
+    def load_project(self, path):
+        data = np.load(path, allow_pickle=False)
+        meta = json.loads(str(data["__meta__"]))
+        version = int(meta.get("version", 1))
+        self.canvas_size = tuple(meta["canvas"]) if meta.get("canvas") else None
+        self.groups = []
+        for grp in meta.get("groups", []) or []:
+            if isinstance(grp, dict) and grp.get("name"):
+                self.groups.append({"name": str(grp["name"]),
+                                    "visible": bool(grp.get("visible", True)),
+                                    "opacity": float(grp.get("opacity", 1.0)),
+                                    "blend": str(grp.get("blend", "Normal"))})
+        self.layers = []
+        for i, lm in enumerate(meta["layers"]):
+            rgba = data[f"rgba_{i}"].astype(np.float32)
+            mask = None
+            if lm.get("mask"):
+                m = data[f"mask_{i}"].astype(np.float32)
+                if m.ndim == 2 and m.shape == rgba.shape[:2]:
+                    mask = m
+            layer = Layer(lm["name"], rgba, lm.get("visible", True),
+                          lm.get("opacity", 1.0), lm.get("blend", "Normal"),
+                          mask, lm.get("locked", False), lm.get("effects"))
+            if version >= 3:
+                gname = lm.get("group")
+                layer.group = gname if self.group_info(gname) is not None else None
+                layer.clipped = bool(lm.get("clipped", False))
+                layer.text_info = lm.get("text")
+            self.layers.append(layer)
+        for layer in self.layers:
+            if layer.effects:
+                base = default_effects()
+                for key, val in layer.effects.items():
+                    if key in base and isinstance(val, dict):
+                        base[key].update(val)
+                layer.effects = base
+        p = dict(DEFAULT_PARAMS)
+        p.update({k: v for k, v in meta.get("params", {}).items() if k in DEFAULT_PARAMS})
+        self.params = p
+        self.active_layer_idx = 0
+        self.selection = None
+
+
+# ----------------------------------------------------------------------------
+# Canvas
+# ----------------------------------------------------------------------------
+class PhotoshopCanvas(QWidget):
+    """Interactive canvas: painting, selecting, cropping, zoom, pan and split view."""
+
+    def __init__(self, app_ref):
+        super().__init__()
+        self.app_ref = app_ref
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self.setMinimumSize(400, 300)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+        self.before_pixmap = None
+        self.after_pixmap = None
+        self.split_mode = False
+        self.split_ratio = 0.5
+        self.dragging_split = False
+        self.show_checker = True
+        self.onion_pixmaps = []
+
+        # Quick marks drawn on top of the picture while the next preview renders
+        self.stroke_overlay = None
+        self._overlay_canvas = (0, 0)
+        self._ruler_font = QFont("Segoe UI", 7)
+        self._badge_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
+
+        # View
+        self.zoom = 1.0
+        self.fit_mode = True
+        self.pan = QPointF(0.0, 0.0)
+        self.panning = False
+        self.space_down = False
+        self.last_pan_pos = None
+        self.view_scale = 1.0
+
+        # Tools
+        self.active_tool = "brush"
+        self.brush_size = 25
+        self.brush_hardness = 0.8
+        self.brush_opacity = 1.0
+        self.brush_roundness = 1.0
+        self.brush_angle = 0.0
+        self.taper = 0
+        self.use_pressure = False
+        self.pressure = 1.0
+        self.dual_enabled = False
+        self.dual_size = 50
+        self.dual_opacity = 60
+        self.dual_distance = 55
+        self.stroke_traveled = 0.0
+        self.brush_color = (59, 130, 246)
+        self.bg_color = (255, 255, 255)
+        self.spacing = 10
+        self.scatter = 0
+        self.brush_mode = "Normal"
+        self.is_drawing = False
+        self.last_img_pt = None
+        self.drag_start_pt = None
+        self.hover_pt = None
+
+        # Clone / heal
+        self.clone_source = None
+        self.clone_offset = None
+
+        # View extras
+        self.rotation = 0.0
+        self.show_rulers = True
+        self.show_guides = True
+        self.guides_h = []
+        self.guides_v = []
+        self.drag_guide = None
+        self.drag_guide_pos = None
+        self.crop_aspect = None
+        self.stab_amount = 0
+        self.pressure_curve = 1.0
+        self._stable_pt = None
+
+        # Pen / path: each line is a separate path. Only one path is in edit.
+        self.pen_paths = []
+        self.pen_active = -1
+        self.pen_drag_index = None
+        self.pen_selected = None
+        self.pen_handle_drag = None
+        self.pen_grab = (0, 0)
+        self.path_points = []
+
+        # Lasso
+        self.lasso_points = []
+
+        # Selection display
+        self.selection_rect = None
+        self.selection_ellipse = False
+        self.image_draw_rect = QRect()
+        self._checker_pix = None
+        self.preview_scale = 1.0
+
+    # ---------- view helpers ----------
+    def set_pixmaps(self, before_pix, after_pix):
+        self.before_pixmap = before_pix
+        self.set_after_pixmap(after_pix)
+
+    def set_after_pixmap(self, after_pix):
+        """New picture from the preview thread. The drawn stroke marks are done."""
+        self.after_pixmap = after_pix
+        if self.app_ref.engine.canvas_size:
+            cw = max(1, self.app_ref.engine.canvas_size[0])
+            self.preview_scale = max(0.01, after_pix.width() / cw)
+        if not getattr(self, "is_drawing", False):
+            # Keep the quick marks until the stroke ends: the new picture may
+            # be a few dabs behind.
+            self.stroke_overlay = None
+        self.update()
+
+    def begin_stroke_overlay(self):
+        """Make a clear sheet for quick brush marks."""
+        if self.after_pixmap is None:
+            self.stroke_overlay = None
+            return
+        size = self.after_pixmap.size()
+        self._overlay_canvas = self.app_ref.engine.canvas_size or (0, 0)
+        if self.stroke_overlay is None or self.stroke_overlay.size() != size:
+            self.stroke_overlay = QImage(size, QImage.Format.Format_ARGB32_Premultiplied)
+        self.stroke_overlay.fill(Qt.GlobalColor.transparent)
+
+    def _overlay_dab(self, cx, cy, radius, color):
+        """Draw one soft dot on the quick sheet. This is cheap."""
+        img = self.stroke_overlay
+        if img is None:
+            return
+        cw, ch = self._overlay_canvas
+        if cw <= 0 or ch <= 0 or img.isNull():
+            return
+        sx = img.width() / float(cw)
+        sy = img.height() / float(ch)
+        px, py = cx * sx, cy * sy
+        r = max(1.0, radius * max(sx, sy) * 1.05)
+        alpha = int(255 * max(0.03, min(1.0, self.brush_opacity)))
+        solid = QColor(int(color[0]), int(color[1]), int(color[2]), alpha)
+        clear = QColor(int(color[0]), int(color[1]), int(color[2]), 0)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        grad = QRadialGradient(QPointF(px, py), r)
+        hard = max(0.0, min(0.95, self.brush_hardness))
+        grad.setColorAt(0.0, solid)
+        grad.setColorAt(hard, solid)
+        grad.setColorAt(1.0, clear)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawEllipse(QPointF(px, py), r, r)
+        p.end()
+        self.update()
+
+    def set_split_mode(self, enabled):
+        self.split_mode = enabled
+        self.update()
+        if enabled:
+            self.app_ref.update_preview(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        app = getattr(self, "app_ref", None)
+        if app is not None and app.engine.layers:
+            app.update_preview(150)
+
+    def set_zoom(self, zoom, fit=False):
+        self.fit_mode = fit
+        self.zoom = max(0.02, min(32.0, zoom))
+        self.update()
+        self.app_ref.update_zoom_label()
+
+    def zoom_by(self, factor):
+        self.set_zoom(self.view_scale * factor, fit=False)
+
+    def zoom_at(self, widget_pos, factor):
+        """Zoom and keep the image point under the mouse in place."""
+        img_pt = self._widget_to_image_coords(widget_pos.toPoint())
+        if img_pt is None:
+            self.zoom_by(factor)
+            return
+        self.zoom = max(0.02, min(32.0, self.zoom * factor))
+        self.fit_mode = False
+        self.update()
+        r = self._calc_draw_rect()
+        cw, ch = self.app_ref.engine.canvas_size or (1, 1)
+        if r.width() <= 0 or r.height() <= 0:
+            return
+        wx = r.x() + (img_pt[0] / cw) * r.width()
+        wy = r.y() + (img_pt[1] / ch) * r.height()
+        self.pan = QPointF(self.pan.x() + (widget_pos.x() - wx),
+                           self.pan.y() + (widget_pos.y() - wy))
+        self.update()
+        self.app_ref.update_zoom_label()
+
+    def rotate_view(self, degrees):
+        self.rotation = (self.rotation + degrees) % 360.0
+        self.update()
+
+    def reset_view(self):
+        self.rotation = 0.0
+        self.pan = QPointF(0.0, 0.0)
+        self.update()
+
+    def _unrotate_point(self, pos):
+        if not self.rotation:
+            return QPointF(pos.x(), pos.y())
+        r = self.image_draw_rect
+        if r.isNull():
+            return QPointF(pos.x(), pos.y())
+        cx = r.x() + r.width() / 2.0
+        cy = r.y() + r.height() / 2.0
+        a = -np.deg2rad(self.rotation)
+        dx, dy = pos.x() - cx, pos.y() - cy
+        return QPointF(cx + dx * np.cos(a) - dy * np.sin(a),
+                       cy + dx * np.sin(a) + dy * np.cos(a))
+
+    def _snap(self, x, y):
+        """Pull a point onto a guide when it is close."""
+        if not self.show_guides:
+            return x, y
+        tol = max(1.0, 6.0 / max(0.05, self.view_scale))
+        for gx in self.guides_v:
+            if abs(x - gx) <= tol:
+                x = gx
+                break
+        for gy in self.guides_h:
+            if abs(y - gy) <= tol:
+                y = gy
+                break
+        return x, y
+
+    def clear_guides(self):
+        self.guides_h = []
+        self.guides_v = []
+        self.update()
+
+    def _stabilize(self, pt):
+        if self._stable_pt is None:
+            self._stable_pt = pt
+            return pt
+        k = max(0.05, 1.0 - min(95, int(self.stab_amount)) / 100.0)
+        nx = self._stable_pt[0] + (pt[0] - self._stable_pt[0]) * k
+        ny = self._stable_pt[1] + (pt[1] - self._stable_pt[1]) * k
+        self._stable_pt = (int(round(nx)), int(round(ny)))
+        return self._stable_pt
+
+    def fit_to_window(self):
+        self.pan = QPointF(0.0, 0.0)
+        self.set_zoom(1.0, fit=True)
+
+    def actual_size(self):
+        self.pan = QPointF(0.0, 0.0)
+        self.set_zoom(1.0, fit=False)
+
+    def _calc_draw_rect(self):
+        if self.after_pixmap is None:
+            return QRect()
+        iw = max(1, self.after_pixmap.width())
+        ih = max(1, self.after_pixmap.height())
+        if self.fit_mode:
+            scale = min(self.width() / iw, self.height() / ih)
+        else:
+            # self.zoom is a true document zoom (1.0 = one screen pixel per image pixel)
+            scale = self.zoom / max(0.01, self.preview_scale)
+        self.view_scale = max(0.01, scale * self.preview_scale)
+        w = max(1, int(iw * self.view_scale))
+        h = max(1, int(ih * self.view_scale))
+        x = (self.width() - w) // 2 + int(self.pan.x())
+        y = (self.height() - h) // 2 + int(self.pan.y())
+        return QRect(x, y, w, h)
+
+    def _widget_to_image_coords(self, pos, clamp=False, allow_outside=False):
+        """Widget point to image pixel. clamp pulls points outside onto the edge.
+        allow_outside keeps a pen point past the picture edge as it is."""
+        if self.after_pixmap is None or self.app_ref.engine.canvas_size is None:
+            return None
+        r = self.image_draw_rect
+        if r.isNull():
+            return None
+        pos = self._unrotate_point(pos)
+        if not r.contains(pos.toPoint()) and not clamp and not allow_outside:
+            return None
+        cw, ch = self.app_ref.engine.canvas_size
+        fx = (pos.x() - r.x()) / max(1, r.width())
+        fy = (pos.y() - r.y()) / max(1, r.height())
+        x, y = int(fx * cw), int(fy * ch)
+        if allow_outside and not clamp:
+            return (x, y)
+        return (max(0, min(cw - 1, x)), max(0, min(ch - 1, y)))
+
+    # ---------- painting ----------
+    def _post_stroke(self, final=False):
+        if final:
+            self.app_ref.refresh_layer_list()
+        self.app_ref.update_preview()
+
+    def _paint_dab(self, layer, cx, cy, color=None, erase=False, heal=False,
+                   dodge=None, src_pt=None, blur=None, sponge=None):
+        h, w = layer.rgba.shape[:2]
+        rad = max(0.5, self.brush_size / 2.0)
+        pressure = 1.0
+        if self.use_pressure and self.pressure > 0.0:
+            raw = max(0.0, min(1.0, self.pressure))
+            pressure = max(0.05, raw ** max(0.1, float(self.pressure_curve)))
+            rad = max(0.5, rad * (0.35 + 0.65 * pressure))
+        if self.taper > 0:
+            rad = max(0.5, rad * self._taper_scale(self.stroke_traveled))
+        round_ = max(0.05, min(1.0, self.brush_roundness))
+        off = 0.0
+        if self.dual_enabled and self.dual_size > 0:
+            off = rad * (self.dual_distance / 100.0)
+        reach = rad + off
+        x0, x1 = int(max(0, cx - reach - 1)), int(min(w, cx + reach + 2))
+        y0, y1 = int(max(0, cy - reach - 1)), int(min(h, cy + reach + 2))
+        if x1 <= x0 or y1 <= y0:
+            return
+        # Mark the layer so a small dab cannot be missed by the preview cache.
+        layer._paint_version = getattr(layer, "_paint_version", 0) + 1
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        dx = xx - cx
+        dy = yy - cy
+        ang = float(np.deg2rad(self.brush_angle))
+        ca, sa = float(np.cos(ang)), float(np.sin(ang))
+        rx = dx * ca + dy * sa
+        ry = -dx * sa + dy * ca
+        dist = np.sqrt(rx ** 2 + (ry / round_) ** 2)
+        hard = rad * max(0.0, min(1.0, self.brush_hardness))
+        m = np.clip((rad - dist) / max(1e-3, rad - hard), 0.0, 1.0)
+        if self.dual_enabled and self.dual_size > 0:
+            r2 = max(0.5, rad * (self.dual_size / 100.0))
+            d2 = np.sqrt((xx - (cx + ca * off)) ** 2 + (yy - (cy + sa * off)) ** 2)
+            m2 = np.clip((r2 - d2) / max(1e-3, r2 * 0.6), 0.0, 1.0)
+            m = np.maximum(m, m2 * (self.dual_opacity / 100.0))
+        m = (m * self.brush_opacity * pressure).astype(np.float32)
+
+        sel = self.app_ref.engine.selection_at(w, h)
+        if sel is not None:
+            m = m * sel[y0:y1, x0:x1]
+
+        target = layer.rgba[y0:y1, x0:x1]
+
+        if erase:
+            target[:, :, 3] *= (1.0 - m)
+            return
+
+        if src_pt is not None:
+            sx, sy = int(src_pt[0]), int(src_pt[1])
+            sx0, sy0 = int(max(0, sx - rad - 1)), int(max(0, sy - rad - 1))
+            patch = np.zeros_like(target)
+            ph = min(y1 - y0, h - sy0)
+            pw = min(x1 - x0, w - sx0)
+            if ph > 0 and pw > 0:
+                patch[:ph, :pw] = layer.rgba[sy0:sy0 + ph, sx0:sx0 + pw]
+            else:
+                return
+            if heal:
+                m_d = m[..., None]
+                mean_src = patch[:, :, :3].reshape(-1, 3).mean(axis=0)
+                mean_dst = target[:, :, :3].reshape(-1, 3).mean(axis=0)
+                patch[:, :, :3] = np.clip(patch[:, :, :3] + (mean_dst - mean_src), 0, 1)
+            target[:, :, :3] = patch[:, :, :3] * m[..., None] + target[:, :, :3] * (1.0 - m[..., None])
+            target[:, :, 3:4] = np.maximum(target[:, :, 3:4],
+                                           patch[:, :, 3:4] * m[..., None])
+            return
+
+        if dodge is not None:
+            factor = 1.0 + m[..., None] * (0.35 if dodge else -0.35)
+            target[:, :, :3] = np.clip(target[:, :, :3] * factor, 0.0, 1.0)
+            return
+
+        if blur is not None:
+            patch = target[:, :, :3]
+            sigma = max(0.8, min(8.0, rad * 0.25))
+            soft = cv2.GaussianBlur(patch, (0, 0), sigma)
+            m3 = m[..., None]
+            if blur:
+                res = patch * (1.0 - m3) + soft * m3
+            else:
+                res = patch + (patch - soft) * 0.9 * m3
+            target[:, :, :3] = np.clip(res, 0.0, 1.0)
+            return
+
+        if sponge is not None:
+            patch = target[:, :, :3]
+            gray = np.dot(patch, [0.299, 0.587, 0.114])[..., None]
+            m3 = m[..., None]
+            factor = 1.0 + (0.8 if sponge else -0.8) * m3
+            target[:, :, :3] = np.clip(gray + (patch - gray) * factor, 0.0, 1.0)
+            return
+
+        col = color or self.brush_color
+        col_arr = np.array([col[0] / 255.0, col[1] / 255.0, col[2] / 255.0], np.float32)
+        m3 = m[..., None]
+        if self.brush_mode == "Erase":
+            target[:, :, 3] *= (1.0 - m)
+            return
+        if self.brush_mode and self.brush_mode != "Normal":
+            blended = blend_rgb(target[:, :, :3], col_arr, self.brush_mode)
+        else:
+            blended = np.broadcast_to(col_arr, target[:, :, :3].shape)
+        target[:, :, :3] = blended * m3 + target[:, :, :3] * (1.0 - m3)
+        target[:, :, 3:4] = np.maximum(target[:, :, 3:4], m3)
+        if self.stroke_overlay is not None:
+            self._overlay_dab(cx, cy, rad, col)
+
+    def _taper_scale(self, traveled):
+        """Fade the tip in over the start of a stroke."""
+        taper = max(0, min(100, int(self.taper))) / 100.0
+        if taper <= 0:
+            return 1.0
+        fade = max(1.0, self.brush_size * 3.0 * taper)
+        return max(0.2, min(1.0, traveled / fade))
+
+    def _stroke_between(self, p1, p2):
+        eng = self.app_ref.engine
+        layer = eng.active_layer()
+        if layer is None or layer.locked or not layer.visible:
+            return
+        dist = float(np.hypot(p2[0] - p1[0], p2[1] - p1[1]))
+        if self.active_tool == "brush":
+            self.stroke_traveled += dist
+        step = max(0.8, self.brush_size * max(0.02, self.spacing / 100.0))
+        if dist < 1e-6:
+            points = [p1]
+        else:
+            # Draw (p1, p2]: the last point of the previous step is p1.
+            n = max(1, int(np.ceil(dist / step)))
+            points = [(p1[0] + (p2[0] - p1[0]) * (i / n),
+                       p1[1] + (p2[1] - p1[1]) * (i / n))
+                      for i in range(1, n + 1)]
+        for cx, cy in points:
+            if self.scatter > 0 and self.active_tool in ("brush",):
+                jitter = self.brush_size * (self.scatter / 100.0) * 0.6
+                cx += float(np.random.uniform(-jitter, jitter))
+                cy += float(np.random.uniform(-jitter, jitter))
+            if self.active_tool == "eraser":
+                self._paint_dab(layer, cx, cy, erase=True)
+            elif self.active_tool in ("clone", "heal"):
+                if self.clone_offset is None:
+                    continue
+                self._paint_dab(layer, cx, cy, heal=(self.active_tool == "heal"),
+                                src_pt=(cx + self.clone_offset[0], cy + self.clone_offset[1]))
+            elif self.active_tool == "smudge":
+                self._paint_dab(layer, cx, cy, src_pt=p1)
+            elif self.active_tool == "blur":
+                self._paint_dab(layer, cx, cy, blur=True)
+            elif self.active_tool == "sharpen":
+                self._paint_dab(layer, cx, cy, blur=False)
+            elif self.active_tool == "sponge":
+                self._paint_dab(layer, cx, cy, sponge=True)
+            elif self.active_tool == "dodge":
+                self._paint_dab(layer, cx, cy, dodge=True)
+            elif self.active_tool == "burn":
+                self._paint_dab(layer, cx, cy, dodge=False)
+            else:
+                self._paint_dab(layer, cx, cy)
+
+    def _draw_line(self, p1, p2):
+        layer = self.app_ref.engine.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        sel = self.app_ref.engine.selection_at(w, h)
+        if sel is None:
+            sel = np.ones((h, w), np.float32)
+        overlay = layer.rgba.copy()
+        col = (self.brush_color[0] / 255.0, self.brush_color[1] / 255.0,
+               self.brush_color[2] / 255.0, 1.0)
+        cv2.line(overlay, p1, p2, col, max(1, self.brush_size), cv2.LINE_AA)
+        m = (sel * self.brush_opacity)[:, :, None]
+        layer.rgba = (overlay * m + layer.rgba * (1.0 - m)).astype(np.float32)
+
+    def _draw_rect_shape(self, p1, p2):
+        layer = self.app_ref.engine.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        sel = self.app_ref.engine.selection_at(w, h)
+        if sel is None:
+            sel = np.ones((h, w), np.float32)
+        overlay = layer.rgba.copy()
+        col = (self.brush_color[0] / 255.0, self.brush_color[1] / 255.0,
+               self.brush_color[2] / 255.0, 1.0)
+        x1, y1 = p1
+        x2, y2 = p2
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), col, -1, cv2.LINE_AA)
+        m = (sel * self.brush_opacity)[:, :, None]
+        layer.rgba = (overlay * m + layer.rgba * (1.0 - m)).astype(np.float32)
+
+    def _gradient(self, p1, p2):
+        layer = self.app_ref.engine.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        dx, dy = float(p2[0] - p1[0]), float(p2[1] - p1[1])
+        denom = dx * dx + dy * dy
+        if denom < 1e-6:
+            return
+        t = ((xx - p1[0]) * dx + (yy - p1[1]) * dy) / denom
+        t = np.clip(t, 0.0, 1.0)[..., None]
+        c1 = np.array([c / 255.0 for c in self.brush_color], np.float32)
+        c2 = np.array([c / 255.0 for c in self.bg_color], np.float32)
+        grad = c1 * (1.0 - t) + c2 * t
+        sel = self.app_ref.engine.selection_at(w, h)
+        if sel is not None:
+            grad = grad * sel[..., None] + layer.rgba[:, :, :3] * (1.0 - sel[..., None])
+        layer.rgba[:, :, :3] = grad
+        layer.rgba[:, :, 3] = np.maximum(layer.rgba[:, :, 3],
+                                        1.0 if self.app_ref.engine.selection is None
+                                        else np.clip(sel, 0, 1))
+
+    def _bucket_fill(self, pt):
+        layer = self.app_ref.engine.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        u8 = np.ascontiguousarray((np.clip(layer.rgba[:, :, :3], 0, 1) * 255).astype(np.uint8))
+        ff = np.zeros((h + 2, w + 2), np.uint8)
+        tol = 30
+        cv2.floodFill(u8, ff, (int(pt[0]), int(pt[1])), (0, 0, 0),
+                      loDiff=(tol,) * 3, upDiff=(tol,) * 3,
+                      flags=4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY)
+        region = (ff[1:-1, 1:-1] > 0).astype(np.float32)
+        sel = self.app_ref.engine.selection_at(w, h)
+        if sel is not None:
+            region = region * sel
+        col = np.array([c / 255.0 for c in self.brush_color], np.float32)
+        m = (region * self.brush_opacity)[..., None]
+        layer.rgba[:, :, :3] = col * m + layer.rgba[:, :, :3] * (1.0 - m)
+        layer.rgba[:, :, 3:4] = np.maximum(layer.rgba[:, :, 3:4], m)
+
+    # ---------- pen / path ----------
+    @property
+    def pen_nodes(self):
+        """Points of the path in edit. Old paths are not touched."""
+        if 0 <= self.pen_active < len(self.pen_paths):
+            return self.pen_paths[self.pen_active]["nodes"]
+        return []
+
+    @pen_nodes.setter
+    def pen_nodes(self, nodes):
+        nodes = list(nodes or [])
+        if 0 <= self.pen_active < len(self.pen_paths):
+            path = self.pen_paths[self.pen_active]
+            if not path["nodes"] or not nodes:
+                path["nodes"] = nodes
+                return
+        if nodes:
+            self._start_pen_path(nodes=nodes)
+
+    def _start_pen_path(self, nodes=None):
+        """Make a fresh path active. The older paths stay on the picture."""
+        nodes = list(nodes or [])
+        if self.pen_active >= 0 and not self.pen_paths[self.pen_active]["nodes"]:
+            if nodes:
+                self.pen_paths[self.pen_active]["nodes"] = nodes
+            self.pen_selected = None
+            return
+        self.pen_paths.append({"nodes": nodes, "closed": False, "done": False})
+        self.pen_active = len(self.pen_paths) - 1
+        self.pen_selected = None
+        self.pen_drag_index = None
+        self.pen_handle_drag = None
+
+    def new_pen_path(self):
+        """Finish the path in edit. The next click starts a new line."""
+        if 0 <= self.pen_active < len(self.pen_paths):
+            path = self.pen_paths[self.pen_active]
+            if path["nodes"]:
+                path["done"] = True
+        self.pen_selected = None
+        self.update()
+        self.app_ref.status_label.setText(
+            "New pen path. Click the picture to add points. "
+            f"{len(self.pen_paths)} path(s) on the picture.")
+
+    def _select_pen_path(self, index):
+        """Make one of the finished paths the path in edit."""
+        if not (0 <= index < len(self.pen_paths)):
+            return False
+        self.pen_active = index
+        self.pen_selected = None
+        self.pen_drag_index = None
+        self.pen_handle_drag = None
+        self.update()
+        return True
+
+    def pen_path_hit_test(self, pt):
+        """Return the index of a path whose point or line is under pt."""
+        tol = max(4.0, 10.0 / max(0.05, self.view_scale))
+        for i, path in enumerate(self.pen_paths):
+            nodes = path["nodes"]
+            if not nodes:
+                continue
+            for node in nodes:
+                if (abs(pt[0] - node["p"][0]) <= tol and
+                        abs(pt[1] - node["p"][1]) <= tol):
+                    return i
+            closed = bool(path.get("closed"))
+            count = len(nodes) if closed else len(nodes) - 1
+            for k in range(max(0, count)):
+                a = nodes[k]
+                b = nodes[(k + 1) % len(nodes)]
+                pts = self._sample_segment(a, b)
+                for j in range(len(pts) - 1):
+                    if _seg_dist(pt, pts[j], pts[j + 1]) <= tol:
+                        return i
+        return None
+
+    def _remove_active_path(self):
+        """Remove only the path in edit. The other pen lines stay."""
+        if 0 <= self.pen_active < len(self.pen_paths):
+            self.pen_paths.pop(self.pen_active)
+        self.pen_drag_index = None
+        self.pen_selected = None
+        self.pen_handle_drag = None
+        self.pen_active = len(self.pen_paths) - 1 if self.pen_paths else -1
+        self.update()
+
+    def _sample_pen_points(self, closed=False, nodes=None):
+        nodes = self.pen_nodes if nodes is None else nodes
+        if len(nodes) < 2:
+            return [tuple(n["p"]) for n in nodes]
+        pts = []
+        count = len(nodes) if closed else len(nodes) - 1
+        for i in range(count):
+            a = nodes[i]
+            b = nodes[(i + 1) % len(nodes)]
+            p0, p3 = a["p"], b["p"]
+            c1 = a["out"] or p0
+            c2 = b["in"] or p3
+            if not a["out"] and not b["in"]:
+                pts.append((int(round(p0[0])), int(round(p0[1]))))
+                continue
+            for s in range(18):
+                t = s / 18.0
+                mt = 1.0 - t
+                x = ((mt ** 3) * p0[0] + 3 * (mt ** 2) * t * c1[0] +
+                     3 * mt * (t ** 2) * c2[0] + (t ** 3) * p3[0])
+                y = ((mt ** 3) * p0[1] + 3 * (mt ** 2) * t * c1[1] +
+                     3 * mt * (t ** 2) * c2[1] + (t ** 3) * p3[1])
+                pts.append((int(round(x)), int(round(y))))
+        if not closed:
+            pts.append(tuple(nodes[-1]["p"]))
+        return pts
+
+    def current_path_points(self, closed=False):
+        if self.pen_nodes:
+            return self._sample_pen_points(closed)
+        pts = [tuple(p) for p in self.path_points]
+        if pts and closed:
+            pts.append(pts[0])
+        return pts
+
+    def _sample_segment(self, a, b, steps=16):
+        p0, p3 = a["p"], b["p"]
+        p1 = a["out"] or p0
+        p2 = b["in"] or p3
+        out = []
+        for s in range(steps + 1):
+            t = s / float(steps)
+            mt = 1.0 - t
+            out.append(((mt ** 3) * p0[0] + 3 * (mt ** 2) * t * p1[0] +
+                        3 * mt * (t ** 2) * p2[0] + (t ** 3) * p3[0],
+                        (mt ** 3) * p0[1] + 3 * (mt ** 2) * t * p1[1] +
+                        3 * mt * (t ** 2) * p2[1] + (t ** 3) * p3[1]))
+        return out
+
+    def pen_segment_hit_test(self, pt):
+        """Return the index of the path segment under pt, or None."""
+        tol = max(4.0, 10.0 / max(0.05, self.view_scale))
+        if len(self.pen_nodes) < 2:
+            return None
+        best, best_d = None, tol
+        for i in range(len(self.pen_nodes) - 1):
+            pts = self._sample_segment(self.pen_nodes[i], self.pen_nodes[i + 1])
+            for j in range(len(pts) - 1):
+                d = _seg_dist(pt, pts[j], pts[j + 1])
+                if d < best_d:
+                    best, best_d = i, d
+        return best
+
+    def pen_insert_point(self, seg_index, pt):
+        """Add a point on a segment and keep the curve shape."""
+        if seg_index is None or not (0 <= seg_index < len(self.pen_nodes) - 1):
+            return None
+        a = self.pen_nodes[seg_index]
+        b = self.pen_nodes[seg_index + 1]
+        p0, p3 = a["p"], b["p"]
+        p1 = a["out"] or p0
+        p2 = b["in"] or p3
+        samples = self._sample_segment(a, b, 20)
+        best_t, best_d = 0.5, None
+        for s, sp in enumerate(samples):
+            d = (sp[0] - pt[0]) ** 2 + (sp[1] - pt[1]) ** 2
+            if best_d is None or d < best_d:
+                best_t, best_d = s / float(len(samples) - 1), d
+        t = best_t
+
+        def lerp(p, q, tt):
+            return (p[0] + (q[0] - p[0]) * tt, p[1] + (q[1] - p[1]) * tt)
+
+        q0 = lerp(p0, p1, t)
+        q1 = lerp(p1, p2, t)
+        q2 = lerp(p2, p3, t)
+        r0 = lerp(q0, q1, t)
+        r1 = lerp(q1, q2, t)
+        s_pt = lerp(r0, r1, t)
+        new_p = (int(round(s_pt[0])), int(round(s_pt[1])))
+        if a["out"] is None and b["in"] is None:
+            node = {"p": new_p, "in": None, "out": None}
+        else:
+            a["out"] = q0
+            b["in"] = q2
+            node = {"p": new_p, "in": r0, "out": r1}
+        self.pen_nodes.insert(seg_index + 1, node)
+        self.pen_selected = seg_index + 1
+        self.update()
+        return self.pen_selected
+
+    def pen_toggle_smooth(self, index):
+        """Switch one point between a corner and a smooth curve point."""
+        if index is None or not (0 <= index < len(self.pen_nodes)):
+            return False
+        node = self.pen_nodes[index]
+        if node.get("in") or node.get("out"):
+            node["in"] = None
+            node["out"] = None
+            return True
+        nodes = self.pen_nodes
+        prev_p = nodes[max(0, index - 1)]["p"]
+        next_p = nodes[min(len(nodes) - 1, index + 1)]["p"]
+        dx, dy = next_p[0] - prev_p[0], next_p[1] - prev_p[1]
+        ln = max(1.0, float(np.hypot(dx, dy)))
+        ux, uy = dx / ln, dy / ln
+        reach = max(12.0, ln * 0.25)
+        px, py = node["p"]
+        node["out"] = (px + ux * reach, py + uy * reach)
+        node["in"] = (px - ux * reach, py - uy * reach)
+        return True
+
+    def has_path(self):
+        return any(p["nodes"] for p in self.pen_paths) or bool(self.path_points)
+
+    def _clear_path(self):
+        self.pen_paths = []
+        self.pen_active = -1
+        self.path_points = []
+        self.pen_drag_index = None
+        self.pen_selected = None
+        self.pen_handle_drag = None
+        self.update()
+
+    def _pen_click(self, pt):
+        if self.pen_active < 0 or self.pen_paths[self.pen_active].get("done"):
+            self._start_pen_path()
+        if len(self.pen_nodes) > 2:
+            first = self.pen_nodes[0]["p"]
+            tol = max(4, int(12 / max(0.05, self.view_scale)))
+            if abs(pt[0] - first[0]) <= tol and abs(pt[1] - first[1]) <= tol:
+                self.finish_current_path(True)
+                return
+        self.app_ref._push_history()  # So Ctrl+Z can remove this point.
+        self.pen_nodes.append({"p": pt, "in": None, "out": None})
+        self.pen_drag_index = len(self.pen_nodes) - 1
+        self.pen_selected = None
+        self.pen_handle_drag = None
+        self.app_ref.status_label.setText(
+            "Pen: click adds a point. Drag curves it. Click the first point or press Enter to close.")
+        self.update()
+
+    def _pen_drag(self, pt):
+        if self.pen_drag_index is None or self.pen_drag_index >= len(self.pen_nodes):
+            return
+        node = self.pen_nodes[self.pen_drag_index]
+        px, py = node["p"]
+        dx, dy = pt[0] - px, pt[1] - py
+        if abs(dx) + abs(dy) < 1:
+            node["out"] = None
+            node["in"] = None
+        else:
+            node["out"] = (px + dx, py + dy)
+            node["in"] = (px - dx, py - dy)
+        self.update()
+
+    def pen_hit_test(self, pt):
+        """Return the index of the pen point under pt, or None."""
+        tol = max(4.0, 9.0 / max(0.05, self.view_scale))
+        best, best_d = None, None
+        for i, node in enumerate(self.pen_nodes):
+            dx = pt[0] - node["p"][0]
+            dy = pt[1] - node["p"][1]
+            d = dx * dx + dy * dy
+            if d <= tol * tol and (best_d is None or d < best_d):
+                best, best_d = i, d
+        return best
+
+    def pen_handle_hit_test(self, pt):
+        """Return (index, "in" or "out") for a curve handle under pt."""
+        tol = max(4.0, 9.0 / max(0.05, self.view_scale))
+        for i, node in enumerate(self.pen_nodes):
+            for side in ("in", "out"):
+                hp = node.get(side)
+                if not hp:
+                    continue
+                if abs(pt[0] - hp[0]) <= tol and abs(pt[1] - hp[1]) <= tol:
+                    return (i, side)
+        return None
+
+    def pen_move_node(self, index, pt, grab=(0, 0)):
+        """Move one pen point and its handles to a new place."""
+        if index is None or not (0 <= index < len(self.pen_nodes)):
+            return
+        node = self.pen_nodes[index]
+        new_p = (pt[0] - grab[0], pt[1] - grab[1])
+        dx = new_p[0] - node["p"][0]
+        dy = new_p[1] - node["p"][1]
+        node["p"] = new_p
+        for side in ("in", "out"):
+            hp = node.get(side)
+            if hp:
+                node[side] = (hp[0] + dx, hp[1] + dy)
+        self.update()
+
+    def pen_move_handle(self, index, side, pt, mirror=True):
+        """Move one curve handle. Keep the other handle opposite unless broken."""
+        if index is None or not (0 <= index < len(self.pen_nodes)):
+            return
+        node = self.pen_nodes[index]
+        px, py = node["p"]
+        node[side] = (pt[0], pt[1])
+        other = "out" if side == "in" else "in"
+        if mirror and node.get(other):
+            node[other] = (px - (pt[0] - px), py - (pt[1] - py))
+        self.update()
+
+    def pen_delete_node(self, index):
+        """Remove one pen point. The path joins its neighbours."""
+        if index is None or not (0 <= index < len(self.pen_nodes)):
+            return False
+        del self.pen_nodes[index]
+        self.pen_selected = None
+        self.pen_drag_index = None
+        self.pen_handle_drag = None
+        self.update()
+        left = len(self.pen_nodes)
+        self.app_ref.status_label.setText(
+            f"Pen point removed. {left} point(s) left." if left else "Path removed.")
+        return True
+
+    @staticmethod
+    def _thin_points(pts, min_dist=3.0):
+        """Drop points that are too close together, so each point can be edited."""
+        out = []
+        for p in pts:
+            if not out or (abs(p[0] - out[-1][0]) + abs(p[1] - out[-1][1])) >= min_dist:
+                out.append(tuple(p))
+        if pts and out and tuple(pts[-1]) != out[-1]:
+            out.append(tuple(pts[-1]))
+        return out
+
+    def finish_current_path(self, closed=True):
+        app = self.app_ref
+        pts = self.current_path_points(closed)
+        if len(pts) < 3:
+            self._remove_active_path()
+            return
+        mode = app.pen_mode
+        if mode == "Selection":
+            app._push_history()
+            app.engine.set_polygon_selection(pts)
+            app.after_selection_change()
+            self._remove_active_path()
+            app.status_label.setText("Path turned into a selection. "
+                                     f"{len(self.pen_paths)} path(s) still on the picture.")
+        elif mode == "Shape":
+            layer = app.engine.active_layer()
+            if layer is None or layer.locked:
+                app.status_label.setText("Path not filled. The layer is locked.")
+                return
+            app._push_history()
+            self.fill_polygon(pts)
+            app.refresh_layer_list()
+            app.update_preview()
+            self._remove_active_path()
+            app.status_label.setText("Path filled with the pen color. "
+                                     f"{len(self.pen_paths)} path(s) still on the picture.")
+        else:
+            if 0 <= self.pen_active < len(self.pen_paths):
+                path = self.pen_paths[self.pen_active]
+                path["closed"] = bool(closed)
+                path["done"] = True
+            self.pen_selected = None
+            self.pen_drag_index = None
+            self.pen_handle_drag = None
+            app.status_label.setText(
+                "Path finished. Fill it, stroke it, or click to start a new path.")
+            self.update()
+
+    def fill_polygon(self, pts):
+        layer = self.app_ref.engine.active_layer()
+        if layer is None or layer.locked or len(pts) < 3:
+            return False
+        h, w = layer.rgba.shape[:2]
+        mask = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(mask, [np.array(pts, np.int32)], 1)
+        region = mask.astype(np.float32)
+        sel = self.app_ref.engine.selection_at(w, h)
+        if sel is not None:
+            region = region * sel
+        col = np.array([c / 255.0 for c in self.brush_color], np.float32)
+        m = (region * self.brush_opacity)[..., None]
+        layer.rgba[:, :, :3] = col * m + layer.rgba[:, :, :3] * (1.0 - m)
+        layer.rgba[:, :, 3:4] = np.maximum(layer.rgba[:, :, 3:4], m)
+        return True
+
+    def stroke_polygon(self, pts, closed=False):
+        layer = self.app_ref.engine.active_layer()
+        if layer is None or layer.locked or len(pts) < 2:
+            return False
+        h, w = layer.rgba.shape[:2]
+        overlay = layer.rgba.copy()
+        col = (self.brush_color[0] / 255.0, self.brush_color[1] / 255.0,
+               self.brush_color[2] / 255.0, 1.0)
+        cv2.polylines(overlay, [np.array(pts, np.int32)], closed, col,
+                      max(1, int(self.brush_size)), cv2.LINE_AA)
+        sel = self.app_ref.engine.selection_at(w, h)
+        base = np.ones((h, w), np.float32) if sel is None else sel
+        m = (base * self.brush_opacity)[..., None]
+        layer.rgba = (overlay * m + layer.rgba * (1.0 - m)).astype(np.float32)
+        return True
+
+    def _magic_erase(self, pt):
+        layer = self.app_ref.engine.active_layer()
+        if layer is None or layer.locked:
+            return
+        h, w = layer.rgba.shape[:2]
+        u8 = np.ascontiguousarray((np.clip(layer.rgba[:, :, :3], 0, 1) * 255).astype(np.uint8))
+        ff = np.zeros((h + 2, w + 2), np.uint8)
+        tol = 30
+        cv2.floodFill(u8, ff, (int(pt[0]), int(pt[1])), (0, 0, 0),
+                      loDiff=(tol,) * 3, upDiff=(tol,) * 3,
+                      flags=4 | (255 << 8) | cv2.FLOODFILL_MASK_ONLY)
+        region = (ff[1:-1, 1:-1] > 0).astype(np.float32)
+        sel = self.app_ref.engine.selection_at(w, h)
+        if sel is not None:
+            region = region * sel
+        layer.rgba[:, :, 3] *= (1.0 - np.clip(region, 0.0, 1.0))
+
+    # ---------- mouse events ----------
+    def _space_pan_active(self, event):
+        return self.space_down or self.active_tool == "pan" or \
+            event.button() == Qt.MouseButton.MiddleButton
+
+    def mousePressEvent(self, event):
+        if self.after_pixmap is None:
+            return
+        self.setFocus()
+
+        if event.button() == Qt.MouseButton.RightButton:
+            # The picture menu opens from contextMenuEvent.
+            return
+
+        pos0 = event.position()
+        if self.show_rulers and (pos0.y() <= 18 or pos0.x() <= 18):
+            self.drag_guide = "h" if pos0.y() <= 18 else "v"
+            self.drag_guide_pos = pos0
+            return
+
+        if self.split_mode and self.before_pixmap is not None:
+            r = self.image_draw_rect
+            if abs(event.position().x() - (r.x() + r.width() * self.split_ratio)) < 24:
+                self.dragging_split = True
+                self._update_split_from_x(event.position().x())
+                return
+
+        if self._space_pan_active(event):
+            self.panning = True
+            self.last_pan_pos = event.position()
+            return
+
+        tool = self.active_tool
+        img_pt = self._widget_to_image_coords(
+            event.position().toPoint(),
+            allow_outside=tool in ("pen", "freeform_pen", "path_select"))
+        if img_pt is None:
+            return
+
+        if tool == "zoom":
+            if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+                self.zoom_by(1 / 1.25)
+            else:
+                self.zoom_by(1.25)
+            return
+
+        if tool in ("pen", "path_select"):
+            active_hit = (self.pen_hit_test(img_pt) is not None or
+                          self.pen_handle_hit_test(img_pt) is not None or
+                          self.pen_segment_hit_test(img_pt) is not None)
+            if not active_hit:
+                other = self.pen_path_hit_test(img_pt)
+                if other is not None and other != self.pen_active:
+                    self._select_pen_path(other)
+                    self.app_ref.status_label.setText(
+                        f"Path {other + 1} selected. Fill, stroke or edit it.")
+                    return
+
+        if tool == "eyedropper" or (event.modifiers() & Qt.KeyboardModifier.AltModifier and tool in ("brush",)):
+            self.brush_color = self._sample_color(img_pt)
+            self.app_ref.update_swatches()
+            self.app_ref.status_label.setText(f"Picked color {self.brush_color}")
+            return
+
+        if tool in ("clone", "heal"):
+            if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+                self.clone_source = img_pt
+                self.clone_offset = None
+                self.app_ref.status_label.setText(f"Clone source set at {img_pt}")
+                return
+            if self.clone_source is None:
+                QMessageBox.information(self, "Clone Stamp",
+                                        "Hold Alt + Click on the image first to sample a source point.")
+                return
+
+        if tool == "text":
+            self._add_text_at(img_pt)
+            return
+
+        if tool == "wand":
+            self.app_ref._push_history()
+            self.app_ref.engine.magic_wand_selection(img_pt[0], img_pt[1], tolerance=30)
+            self.app_ref.after_selection_change()
+            return
+
+        if tool == "bucket":
+            self.app_ref._push_history()
+            self._bucket_fill(img_pt)
+            self._post_stroke()
+            return
+
+        if tool == "gradient":
+            self.drag_start_pt = img_pt
+            return
+
+        if tool == "move":
+            self.app_ref._push_history()
+            self.drag_start_pt = img_pt
+            self.app_ref._move_layer_start = self.app_ref.engine.active_layer().rgba.copy() \
+                if self.app_ref.engine.active_layer() is not None else None
+            return
+
+        if tool in ("marquee", "ellipse", "crop"):
+            img_pt = self._snap(*img_pt)
+            self.drag_start_pt = img_pt
+            self.selection_rect = (img_pt[0], img_pt[1], img_pt[0], img_pt[1])
+            self.selection_ellipse = (tool == "ellipse")
+            if tool != "crop":
+                # Hide the old outline while the new box is drawn.
+                self.app_ref.selection_outline = []
+            self.update()
+            return
+
+        if tool == "lasso":
+            self.lasso_points = [img_pt]
+            return
+
+        if tool == "pen":
+            alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            handle = self.pen_handle_hit_test(img_pt)
+            hit = self.pen_hit_test(img_pt)
+            if alt and hit is not None:
+                self.app_ref._push_history()
+                self.pen_delete_node(hit)
+                return
+            if handle is not None:
+                self.app_ref._push_history()
+                self.pen_selected, self.pen_handle_drag = handle[0], handle[1]
+                self.pen_drag_index = handle[0]
+                self.update()
+                return
+            if hit is not None:
+                if hit == 0 and len(self.pen_nodes) > 2:
+                    self.finish_current_path(True)
+                    return
+                self.app_ref._push_history()
+                self.pen_selected = hit
+                self.pen_drag_index = hit
+                self.pen_handle_drag = None
+                node = self.pen_nodes[hit]
+                self.pen_grab = (img_pt[0] - node["p"][0], img_pt[1] - node["p"][1])
+                self.app_ref.status_label.setText(
+                    f"Pen point {hit + 1} selected. Drag to move it. Press Delete to remove it.")
+                self.update()
+                return
+            seg = self.pen_segment_hit_test(img_pt)
+            if seg is not None:
+                self.app_ref._push_history()
+                idx = self.pen_insert_point(seg, img_pt)
+                self.app_ref.status_label.setText(
+                    f"Point added on the path. {len(self.pen_nodes)} point(s) now.")
+                return
+            self._pen_click(img_pt)
+            return
+
+        if tool == "path_select":
+            alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+            handle = self.pen_handle_hit_test(img_pt)
+            hit = self.pen_hit_test(img_pt)
+            if handle is not None:
+                self.app_ref._push_history()
+                self.pen_selected, self.pen_handle_drag = handle[0], handle[1]
+                self.pen_drag_index = handle[0]
+                self.update()
+                return
+            if hit is not None:
+                if alt:
+                    self.app_ref._push_history()
+                    self.pen_delete_node(hit)
+                    return
+                self.app_ref._push_history()
+                self.pen_selected = hit
+                self.pen_drag_index = hit
+                self.pen_handle_drag = None
+                node = self.pen_nodes[hit]
+                self.pen_grab = (img_pt[0] - node["p"][0], img_pt[1] - node["p"][1])
+                self.app_ref.status_label.setText(
+                    f"Pen point {hit + 1} selected. Drag to move it. Press Delete to remove it.")
+                self.update()
+                return
+            if self.pen_selected is not None:
+                self.pen_selected = None
+                self.update()
+            return
+
+        if tool == "freeform_pen":
+            self.path_points = [img_pt]
+            self.update()
+            return
+
+        if tool == "magic_eraser":
+            self.app_ref._push_history()
+            self._magic_erase(img_pt)
+            self._post_stroke()
+            return
+
+        if tool in ("brush", "eraser", "clone", "heal", "smudge", "blur",
+                    "sharpen", "dodge", "burn", "sponge"):
+            layer = self.app_ref.engine.active_layer()
+            if layer is None:
+                return
+            if layer.locked:
+                self.app_ref.status_label.setText(
+                    "The layer is locked. Unlock it to paint.")
+                return
+            if not layer.visible:
+                self.app_ref.status_label.setText(
+                    "The layer is hidden. Show it to paint.")
+                return
+            if (tool in ("dodge", "burn", "sharpen", "blur", "sponge",
+                         "smudge")
+                    and float(layer.rgba[:, :, 3].max()) <= 0.002):
+                self.app_ref.status_label.setText(
+                    "This layer is clear. Paint some pixels first.")
+                return
+            self.stroke_traveled = 0.0
+            self._stable_pt = None
+            self.pressure = self._event_pressure(event)
+            if tool in ("clone", "heal") and self.clone_source is not None:
+                self.clone_offset = (self.clone_source[0] - img_pt[0],
+                                     self.clone_source[1] - img_pt[1])
+            self.app_ref._push_history()
+            self.is_drawing = True
+            self.last_img_pt = img_pt
+            self.begin_stroke_overlay()
+            self._stroke_between(img_pt, img_pt)
+            self._post_stroke()
+            return
+
+        if tool in ("line", "shape"):
+            self.drag_start_pt = img_pt
+
+    def mouseMoveEvent(self, event):
+        pos = event.position()
+        self.hover_pt = pos.toPoint()
+
+        if self.drag_guide is not None:
+            self.drag_guide_pos = pos
+            self.update()
+            return
+
+        if self.panning:
+            if self.last_pan_pos is not None:
+                d = pos - self.last_pan_pos
+                self.pan = QPointF(self.pan.x() + d.x(), self.pan.y() + d.y())
+                self.fit_mode = False
+                self.last_pan_pos = pos
+                self.update()
+            return
+
+        if self.dragging_split and self.split_mode:
+            self._update_split_from_x(pos.x())
+            return
+
+        # A marquee drag keeps working past the picture edge: the box ends there.
+        clamp = (self.drag_start_pt is not None and
+                 self.active_tool in ("marquee", "ellipse", "crop"))
+        img_pt = self._widget_to_image_coords(
+            pos.toPoint(), clamp=clamp,
+            allow_outside=self.active_tool in
+            ("pen", "freeform_pen", "path_select"))
+
+        if img_pt is None:
+            self.update()
+            return
+
+        if self.pen_drag_index is not None and self.active_tool in ("pen", "path_select"):
+            if self.pen_handle_drag is not None:
+                mirror = not bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+                self.pen_move_handle(self.pen_drag_index, self.pen_handle_drag, img_pt, mirror)
+            elif self.pen_selected is not None:
+                self.pen_move_node(self.pen_drag_index, img_pt, self.pen_grab)
+            else:
+                self._pen_drag(img_pt)
+            return
+
+        if self.active_tool == "freeform_pen" and self.path_points:
+            self.path_points.append(img_pt)
+            self.update()
+            return
+
+        if self.is_drawing and self.last_img_pt is not None:
+            self.pressure = self._event_pressure(event)
+            target = img_pt
+            if self.stab_amount > 0:
+                target = self._stabilize(img_pt)
+            self._stroke_between(self.last_img_pt, target)
+            self.last_img_pt = target
+            self._post_stroke()
+        elif self.drag_start_pt is not None and self.active_tool in ("marquee", "ellipse", "crop"):
+            img_pt = self._snap(*img_pt)
+            ex, ey = img_pt
+            if self.active_tool == "crop" and self.crop_aspect:
+                ex, ey = self._crop_corner(self.drag_start_pt, img_pt)
+            x1 = min(self.drag_start_pt[0], ex)
+            y1 = min(self.drag_start_pt[1], ey)
+            x2 = max(self.drag_start_pt[0], ex)
+            y2 = max(self.drag_start_pt[1], ey)
+            self.selection_rect = (x1, y1, x2, y2)
+            self.update()
+        elif self.active_tool == "lasso" and self.lasso_points:
+            self.lasso_points.append(img_pt)
+            self.update()
+        elif self.drag_start_pt is not None and self.active_tool in ("line", "shape", "gradient"):
+            self.update()
+        elif self.active_tool == "move" and self.drag_start_pt is not None:
+            dx = img_pt[0] - self.drag_start_pt[0]
+            dy = img_pt[1] - self.drag_start_pt[1]
+            layer = self.app_ref.engine.active_layer()
+            start = getattr(self.app_ref, "_move_layer_start", None)
+            if layer is not None and start is not None:
+                shifted = np.zeros_like(start)
+                h, w = start.shape[:2]
+                sx1, sy1 = max(0, -dx), max(0, -dy)
+                dx1, dy1 = max(0, dx), max(0, dy)
+                cw_ = min(w - sx1, w - dx1)
+                ch_ = min(h - sy1, h - dy1)
+                if cw_ > 0 and ch_ > 0:
+                    shifted[dy1:dy1 + ch_, dx1:dx1 + cw_] = \
+                        start[sy1:sy1 + ch_, sx1:sx1 + cw_]
+                layer.rgba = shifted
+                self.app_ref.update_preview()
+
+        self.update()
+
+    def _crop_corner(self, start, pt):
+        """Keep the crop box at the chosen width to height ratio."""
+        if not self.crop_aspect:
+            return pt
+        aw, ah = self.crop_aspect
+        ratio = aw / float(ah)
+        dx, dy = pt[0] - start[0], pt[1] - start[1]
+        if abs(dx) / max(1e-6, abs(dy)) > ratio:
+            dy = (1 if dy >= 0 else -1) * abs(dx) / ratio
+        else:
+            dx = (1 if dx >= 0 else -1) * abs(dy) * ratio
+        cw, ch = self.app_ref.engine.canvas_size or (1, 1)
+        return (int(round(max(0, min(cw - 1, start[0] + dx)))),
+                int(round(max(0, min(ch - 1, start[1] + dy)))))
+
+    def mouseReleaseEvent(self, event):
+        if self.drag_guide is not None:
+            pos = event.position()
+            r = self.image_draw_rect
+            if not r.isNull() and r.contains(pos.toPoint()):
+                cw, ch = self.app_ref.engine.canvas_size or (1, 1)
+                if self.drag_guide == "h":
+                    gy = (pos.y() - r.y()) / max(1, r.height()) * ch
+                    self.guides_h.append(float(max(0, min(ch, gy))))
+                else:
+                    gx = (pos.x() - r.x()) / max(1, r.width()) * cw
+                    self.guides_v.append(float(max(0, min(cw, gx))))
+                self.app_ref.status_label.setText(
+                    "Guide added. Clear them with View > Clear Guides.")
+            self.drag_guide = None
+            self.drag_guide_pos = None
+            self.update()
+            return
+
+        self.panning = False
+        self.last_pan_pos = None
+        self.dragging_split = False
+
+        if self.active_tool in ("pen", "path_select"):
+            self.pen_drag_index = None
+            self.pen_handle_drag = None
+
+        if self.active_tool == "freeform_pen" and self.path_points:
+            if len(self.path_points) > 2:
+                pts = self._thin_points(self.path_points,
+                                        max(3.0, 6.0 / max(0.05, self.view_scale)))
+                self.path_points = []
+                self.pen_nodes = [{"p": tuple(p), "in": None, "out": None} for p in pts]
+                self.pen_selected = None
+                self.finish_current_path(True)
+            else:
+                self.path_points = []
+            self.update()
+
+        if self.is_drawing:
+            self.is_drawing = False
+            self.last_img_pt = None
+            self.clone_offset = None
+            self.app_ref.refresh_layer_list()
+            self.app_ref.update_preview(0)
+
+        if self.active_tool == "lasso" and self.lasso_points:
+            if len(self.lasso_points) > 2:
+                self.app_ref._push_history()
+                self.app_ref.engine.set_polygon_selection(self.lasso_points)
+                self.app_ref.after_selection_change()
+                b = self.app_ref.engine.selection_bounds()
+                if b is not None:
+                    self.app_ref.status_label.setText(
+                        f"Lasso selection {b[2] - b[0]} x {b[3] - b[1]} px. "
+                        "Ctrl+X cuts it to a new layer.")
+            self.lasso_points = []
+            self.update()
+
+        if self.drag_start_pt is not None and self.active_tool in ("marquee", "ellipse", "crop"):
+            # Use the release point too: a fast drag may not send a last move.
+            end_pt = self._widget_to_image_coords(event.position().toPoint(), clamp=True)
+            if end_pt is not None:
+                end_pt = self._snap(*end_pt)
+                ex, ey = end_pt
+                if self.active_tool == "crop" and self.crop_aspect:
+                    ex, ey = self._crop_corner(self.drag_start_pt, end_pt)
+                self.selection_rect = (min(self.drag_start_pt[0], ex),
+                                       min(self.drag_start_pt[1], ey),
+                                       max(self.drag_start_pt[0], ex),
+                                       max(self.drag_start_pt[1], ey))
+            if self.selection_rect is not None:
+                x1, y1, x2, y2 = self.selection_rect
+                if (x2 - x1) > 2 and (y2 - y1) > 2:
+                    if self.active_tool == "crop":
+                        # Keep the crop box on screen until Apply Crop is used.
+                        self.update()
+                    else:
+                        self.app_ref._push_history()
+                        self.app_ref.engine.set_rect_selection(
+                            self.selection_rect, ellipse=(self.active_tool == "ellipse"))
+                        self.app_ref.after_selection_change()
+                        self.app_ref.status_label.setText(
+                            f"Selection {int(round(x2 - x1))} x "
+                            f"{int(round(y2 - y1))} px. "
+                            "Ctrl+X cuts it to a new layer.")
+                elif self.active_tool != "crop":
+                    # A click or a tiny drag clears the old selection.
+                    had = self.app_ref.engine.selection is not None
+                    self.app_ref._deselect()
+                    if had:
+                        self.app_ref.status_label.setText("Selection cleared.")
+            if self.active_tool != "crop":
+                self.selection_rect = None
+
+        if self.drag_start_pt is not None and self.active_tool in ("line", "shape"):
+            img_pt = self._widget_to_image_coords(event.position().toPoint())
+            if img_pt is not None:
+                self.app_ref._push_history()
+                if self.active_tool == "line":
+                    self._draw_line(self.drag_start_pt, img_pt)
+                else:
+                    self._draw_rect_shape(self.drag_start_pt, img_pt)
+                self._post_stroke()
+
+        if self.drag_start_pt is not None and self.active_tool == "gradient":
+            img_pt = self._widget_to_image_coords(event.position().toPoint())
+            if img_pt is not None:
+                self.app_ref._push_history()
+                self._gradient(self.drag_start_pt, img_pt)
+                self._post_stroke()
+
+        self.drag_start_pt = None
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if self.active_tool == "crop" and self.selection_rect is not None:
+            self.app_ref._apply_crop()
+            return
+        if self.active_tool in ("pen", "path_select"):
+            img_pt = self._widget_to_image_coords(
+                event.position().toPoint(), allow_outside=True)
+            if img_pt is not None:
+                hit = self.pen_hit_test(img_pt)
+                if hit is not None:
+                    self.app_ref._push_history()
+                    was_corner = not (self.pen_nodes[hit].get("in") or
+                                      self.pen_nodes[hit].get("out"))
+                    self.pen_toggle_smooth(hit)
+                    self.pen_selected = hit
+                    self.pen_drag_index = None
+                    self.app_ref.status_label.setText(
+                        "Point is now smooth." if was_corner else "Point is now a corner.")
+                    self.update()
+            return
+
+    def contextMenuEvent(self, event):
+        """Right click on the picture: a menu for the current tool."""
+        img_pt = self._widget_to_image_coords(event.pos())
+        if img_pt is None or not self.app_ref.engine.layers:
+            event.ignore()
+            return
+        self.app_ref.show_canvas_context_menu(event.globalPos(), img_pt)
+        event.accept()
+
+    def wheelEvent(self, event):
+        if self.after_pixmap is None:
+            return
+        delta = event.angleDelta().y()
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            if delta > 0:
+                self.rotate_view(5.0)
+            elif delta < 0:
+                self.rotate_view(-5.0)
+            return
+        if delta > 0:
+            self.zoom_at(event.position(), 1.15)
+        elif delta < 0:
+            self.zoom_at(event.position(), 1 / 1.15)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Space:
+            self.space_down = True
+            self.update()
+        elif event.key() == Qt.Key.Key_BracketLeft:
+            self.app_ref.set_brush_size(self.brush_size - 5)
+        elif event.key() == Qt.Key.Key_BracketRight:
+            self.app_ref.set_brush_size(self.brush_size + 5)
+        elif event.key() == Qt.Key.Key_Escape:
+            # Cancel any drag in progress: a release must not make a selection.
+            # Only the path in edit goes away; finished paths stay.
+            self.path_points = []
+            if (0 <= self.pen_active < len(self.pen_paths) and
+                    not self.pen_paths[self.pen_active].get("done")):
+                self._remove_active_path()
+            self.lasso_points = []
+            self.drag_start_pt = None
+            self.selection_rect = None
+            self.app_ref._deselect()
+            self.update()
+        elif event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            if self.pen_selected is not None:
+                self.app_ref._push_history()
+                self.pen_delete_node(self.pen_selected)
+            else:
+                self.app_ref.status_label.setText(
+                    "Pen: click a point first, then press Delete to remove it.")
+        elif event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.active_tool == "crop":
+                self.app_ref._apply_crop()
+            elif (self.has_path() and
+                  self.active_tool in ("pen", "freeform_pen", "path_select")):
+                self.finish_current_path(True)
+        else:
+            super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key.Key_Space:
+            self.space_down = False
+            self.update()
+        super().keyReleaseEvent(event)
+
+    # ---------- helpers ----------
+    @staticmethod
+    def _event_pressure(event):
+        """Read pen pressure from a tablet. A mouse reports no pressure."""
+        try:
+            pts = event.points()
+            if pts:
+                val = float(pts[0].pressure())
+                if val > 0.0:
+                    return min(1.0, val)
+        except Exception:
+            pass
+        return 1.0
+
+    def _sample_color(self, pt):
+        comp = self.app_ref.engine.composite_layers(1.0)
+        if comp is None:
+            return self.brush_color
+        h, w = comp.shape[:2]
+        x = max(0, min(w - 1, int(pt[0])))
+        y = max(0, min(h - 1, int(pt[1])))
+        px = comp[y, x]
+        return (int(px[0] * 255), int(px[1] * 255), int(px[2] * 255))
+
+    def _add_text_at(self, pt):
+        text, ok = QInputDialog.getText(self, "Add Text Layer", "Enter text:")
+        if not ok or not text.strip():
+            return
+        size, ok2 = QInputDialog.getInt(self, "Text Size", "Font size (px):",
+                                        max(12, self.brush_size * 2), 6, 1200, 2)
+        if not ok2:
+            return
+        self.app_ref._push_history()
+        self.app_ref.engine.add_text_layer(text.strip(), self.brush_color, size, pt)
+        self._post_stroke()
+
+    def _update_split_from_x(self, mouse_x):
+        if self.image_draw_rect.width() <= 0:
+            return
+        rel = (mouse_x - self.image_draw_rect.x()) / self.image_draw_rect.width()
+        self.split_ratio = max(0.0, min(1.0, rel))
+        self.update()
+
+    def _checker_brush(self):
+        if self._checker_pix is None:
+            pix = QPixmap(16, 16)
+            pix.fill(QColor("#3f3f46"))
+            p = QPainter(pix)
+            p.fillRect(0, 0, 8, 8, QColor("#27272a"))
+            p.fillRect(8, 8, 8, 8, QColor("#27272a"))
+            p.end()
+            self._checker_pix = pix
+        return QBrush(self._checker_pix)
+
+    # ---------- painting the widget ----------
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#09090b"))
+
+        if self.after_pixmap is None:
+            painter.setPen(QColor("#71717a"))
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                             "Open an image or create a blank canvas to start editing")
+            return
+
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self.view_scale < 1.0)
+        r = self._calc_draw_rect()
+        self.image_draw_rect = r
+
+        if self.rotation:
+            painter.save()
+            cx = r.x() + r.width() / 2.0
+            cy = r.y() + r.height() / 2.0
+            painter.translate(cx, cy)
+            painter.rotate(self.rotation)
+            painter.translate(-cx, -cy)
+
+        if self.show_checker:
+            painter.fillRect(r, self._checker_brush())
+
+        if not self.split_mode or self.before_pixmap is None:
+            painter.drawPixmap(r, self.after_pixmap)
+        else:
+            self.stroke_overlay = None
+            split_x = r.x() + int(r.width() * self.split_ratio)
+            ax = int(self.after_pixmap.width() * self.split_ratio)
+            painter.drawPixmap(QRect(r.x(), r.y(), max(1, split_x - r.x()), r.height()),
+                               self.before_pixmap,
+                               QRect(0, 0, ax, self.before_pixmap.height()))
+            painter.drawPixmap(QRect(split_x, r.y(), max(1, r.right() - split_x + 1), r.height()),
+                               self.after_pixmap,
+                               QRect(ax, 0, max(1, self.after_pixmap.width() - ax),
+                                     self.after_pixmap.height()))
+            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.drawLine(split_x, r.y(), split_x, r.y() + r.height())
+            painter.setBrush(QColor("#2563eb"))
+            painter.setPen(QPen(QColor("#ffffff"), 2))
+            painter.drawEllipse(QPoint(split_x, r.y() + r.height() // 2), 13, 13)
+            painter.setFont(self._badge_font)
+            if split_x - r.x() > 75:
+                painter.fillRect(r.x() + 12, r.y() + 12, 68, 24, QColor(0, 0, 0, 170))
+                painter.setPen(QColor("#f4f4f5"))
+                painter.drawText(r.x() + 12, r.y() + 12, 68, 24, Qt.AlignmentFlag.AlignCenter, "BEFORE")
+            if r.right() - split_x > 75:
+                painter.fillRect(r.right() - 76, r.y() + 12, 64, 24, QColor(37, 99, 235, 200))
+                painter.setPen(QColor("#ffffff"))
+                painter.drawText(r.right() - 76, r.y() + 12, 64, 24,
+                                 Qt.AlignmentFlag.AlignCenter, "AFTER")
+
+        # Onion skin: the frames around this one, faint, over this picture
+        if self.onion_pixmaps and not self.split_mode:
+            base_opacity = painter.opacity()
+            for pix, alpha in self.onion_pixmaps:
+                painter.setOpacity(base_opacity * alpha)
+                painter.drawPixmap(r, pix)
+            painter.setOpacity(base_opacity)
+
+        # Quick brush marks stay on top until the new preview lands
+        if self.stroke_overlay is not None:
+            painter.drawImage(r, self.stroke_overlay)
+
+        # Selection outline
+        cw, ch = self.app_ref.engine.canvas_size or (1, 1)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for poly in self.app_ref.selection_outline:
+            if len(poly) < 2:
+                continue
+            pts = [QPointF(r.x() + (p[0] / cw) * r.width(),
+                           r.y() + (p[1] / ch) * r.height()) for p in poly]
+            qp = QPolygonF(pts)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            # A dark line under the white dashes shows on light pictures too.
+            painter.setPen(QPen(QColor(0, 0, 0, 190), 1.8))
+            painter.drawPolygon(qp)
+            painter.setPen(QPen(QColor(255, 255, 255, 235), 1.2, Qt.PenStyle.DashLine))
+            painter.drawPolygon(qp)
+
+        # Pen paths: every line stays on the picture. Guides show on the path in edit.
+        for path in self.pen_paths:
+            nodes = path["nodes"]
+            if len(nodes) < 2:
+                continue
+            pts = self._sample_pen_points(bool(path.get("closed")), nodes=nodes)
+            if len(pts) > 1:
+                poly = QPolygonF([QPointF(r.x() + (p[0] / cw) * r.width(),
+                                         r.y() + (p[1] / ch) * r.height()) for p in pts])
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                # The line shows the pen color; a dark halo keeps it visible.
+                painter.setPen(QPen(QColor(0, 0, 0, 110), 3.2))
+                painter.drawPolyline(poly)
+                painter.setPen(QPen(QColor(*self.brush_color), 1.6))
+                painter.drawPolyline(poly)
+        if 0 <= self.pen_active < len(self.pen_paths):
+            # The points and handles are tool guides: they show only for a pen tool.
+            if self.active_tool in ("pen", "freeform_pen", "path_select"):
+                for idx, node in enumerate(self.pen_nodes):
+                    px, py = node["p"]
+                    ax = r.x() + (px / cw) * r.width()
+                    ay = r.y() + (py / ch) * r.height()
+                    for side in ("in", "out"):
+                        h_pt = node.get(side)
+                        if h_pt:
+                            hx = r.x() + (h_pt[0] / cw) * r.width()
+                            hy = r.y() + (h_pt[1] / ch) * r.height()
+                            painter.setPen(QPen(QColor("#f59e0b"), 1, Qt.PenStyle.DashLine))
+                            painter.setBrush(Qt.BrushStyle.NoBrush)
+                            painter.drawLine(QPointF(ax, ay), QPointF(hx, hy))
+                            painter.drawEllipse(QPointF(hx, hy), 2.5, 2.5)
+                    chosen = (self.pen_selected == idx)
+                    painter.setPen(QPen(QColor("#ffffff"), 1))
+                    painter.setBrush(QColor("#2563eb") if chosen else QColor("#f59e0b"))
+                    half = 5.0 if chosen else 3.0
+                    painter.drawRect(QRectF(ax - half, ay - half, half * 2, half * 2))
+
+        # Lasso preview
+        if self.lasso_points:
+            pts = [QPointF(r.x() + (p[0] / cw) * r.width(),
+                           r.y() + (p[1] / ch) * r.height()) for p in self.lasso_points]
+            painter.setPen(QPen(QColor("#38bdf8"), 2))
+            painter.drawPolyline(QPolygonF(pts))
+
+        # Drag marquee preview
+        if self.selection_rect is not None:
+            x1, y1, x2, y2 = self.selection_rect
+            sx1 = r.x() + int((x1 / cw) * r.width())
+            sy1 = r.y() + int((y1 / ch) * r.height())
+            sx2 = r.x() + int((x2 / cw) * r.width())
+            sy2 = r.y() + int((y2 / ch) * r.height())
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if self.active_tool == "crop":
+                painter.setBrush(QColor(0, 0, 0, 90))
+            box = QRect(QPoint(sx1, sy1), QPoint(sx2, sy2))
+            painter.setPen(QPen(QColor(0, 0, 0, 170), 3))
+            if self.selection_ellipse:
+                painter.drawEllipse(box)
+            else:
+                painter.drawRect(box)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#38bdf8"), 2, Qt.PenStyle.DashLine))
+            if self.selection_ellipse:
+                painter.drawEllipse(box)
+            else:
+                painter.drawRect(box)
+
+        # Line / shape / gradient preview
+        if self.drag_start_pt is not None and self.hover_pt is not None and \
+                self.active_tool in ("line", "shape", "gradient"):
+            img_pt = self._widget_to_image_coords(self.hover_pt)
+            if img_pt is not None:
+                p1 = QPointF(r.x() + (self.drag_start_pt[0] / cw) * r.width(),
+                             r.y() + (self.drag_start_pt[1] / ch) * r.height())
+                p2 = QPointF(r.x() + (img_pt[0] / cw) * r.width(),
+                             r.y() + (img_pt[1] / ch) * r.height())
+                painter.setPen(QPen(QColor("#38bdf8"), 2, Qt.PenStyle.DashLine))
+                if self.active_tool == "shape":
+                    painter.drawRect(QRectF(p1, p2).normalized())
+                else:
+                    painter.drawLine(p1, p2)
+
+        # Brush cursor
+        if self.hover_pt is not None and self.active_tool in (
+                "brush", "eraser", "clone", "heal", "smudge", "blur", "sharpen",
+                "dodge", "burn", "sponge") and r.contains(self.hover_pt):
+            radius = max(2.0, (self.brush_size / 2.0) * (r.width() / max(1, cw)))
+            painter.setPen(QPen(QColor(255, 255, 255, 200), 1))
+            painter.drawEllipse(QPointF(self.hover_pt), radius, radius)
+
+        # Guides
+        if self.show_guides:
+            painter.setPen(QPen(QColor("#22d3ee"), 1, Qt.PenStyle.DashLine))
+            for gx in self.guides_v:
+                px = r.x() + (gx / cw) * r.width()
+                painter.drawLine(QPointF(px, r.y()), QPointF(px, r.y() + r.height()))
+            for gy in self.guides_h:
+                py = r.y() + (gy / ch) * r.height()
+                painter.drawLine(QPointF(r.x(), py), QPointF(r.x() + r.width(), py))
+            if self.drag_guide is not None and self.drag_guide_pos is not None:
+                painter.setPen(QPen(QColor("#22d3ee"), 1, Qt.PenStyle.DotLine))
+                if self.drag_guide == "h":
+                    painter.drawLine(QPointF(0, self.drag_guide_pos.y()),
+                                     QPointF(self.width(), self.drag_guide_pos.y()))
+                else:
+                    painter.drawLine(QPointF(self.drag_guide_pos.x(), 0),
+                                     QPointF(self.drag_guide_pos.x(), self.height()))
+
+        if self.rotation:
+            painter.restore()
+
+        # Rulers stay straight on screen
+        if self.show_rulers and not r.isNull():
+            painter.fillRect(QRect(0, 0, self.width(), 18), QColor(24, 24, 27, 230))
+            painter.fillRect(QRect(0, 0, 18, self.height()), QColor(24, 24, 27, 230))
+            painter.setPen(QColor("#52525b"))
+            step = 100
+            while step * (r.width() / max(1, cw)) < 55:
+                step *= 2
+            painter.setFont(self._ruler_font)
+            for x in range(0, int(cw) + 1, step):
+                px = r.x() + (x / cw) * r.width()
+                painter.drawLine(QPointF(px, 12), QPointF(px, 18))
+                painter.drawText(QPointF(px + 2, 10), str(x))
+            for y in range(0, int(ch) + 1, step):
+                py = r.y() + (y / ch) * r.height()
+                painter.drawLine(QPointF(12, py), QPointF(18, py))
+                painter.drawText(QPointF(1, py - 2), str(y))
+
+
+# ----------------------------------------------------------------------------
+# Small dialogs
+# ----------------------------------------------------------------------------
+class AdjustDialog(QDialog):
+    """Generic adjustment dialog built from a list of slider specs."""
+
+    def __init__(self, title, specs, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(340)
+        self.values = {}
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        for key, label, lo, hi, default in specs:
+            spin = QDoubleSpinBox()
+            spin.setRange(lo, hi)
+            spin.setValue(default)
+            spin.setSingleStep(0.1 if hi <= 10 else 1.0)
+            spin.setDecimals(2 if hi <= 10 else 0)
+            self.values[key] = spin
+            form.addRow(label, spin)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def result_values(self):
+        return {k: w.value() for k, w in self.values.items()}
+
+
+BATCH_FILTERS = ["None", "gaussian", "box", "motion", "radial", "unsharp", "sharpen",
+                 "high_pass", "edge_enhance", "noise", "median", "reduce_noise", "grain",
+                 "ripple", "twirl", "pixelate", "oil", "cartoon", "sketch", "emboss",
+                 "find_edges", "glow", "vignette"]
+
+
+def _unique_path(path):
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    i = 2
+    while os.path.exists(f"{base}_{i}{ext}"):
+        i += 1
+    return f"{base}_{i}{ext}"
+
+
+class TextLayerDialog(QDialog):
+    """Edit the words, size, colour and place of a text layer."""
+
+    def __init__(self, info, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Text Layer")
+        self.setMinimumWidth(400)
+        self.info = copy.deepcopy(info)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.edit_text = QLineEdit(str(self.info.get("text", "")))
+        form.addRow("Text:", self.edit_text)
+        self.spin_size = QSpinBox()
+        self.spin_size.setRange(6, 600)
+        self.spin_size.setValue(int(self.info.get("size", 64)))
+        form.addRow("Size:", self.spin_size)
+        self.btn_color = QPushButton()
+        self.btn_color.clicked.connect(self._pick_color)
+        self._paint_color()
+        form.addRow("Color:", self.btn_color)
+        self.spin_x = QSpinBox()
+        self.spin_x.setRange(0, 20000)
+        self.spin_x.setValue(int(self.info.get("pos", [0, 0])[0]))
+        self.spin_y = QSpinBox()
+        self.spin_y.setRange(0, 20000)
+        self.spin_y.setValue(int(self.info.get("pos", [0, 0])[1]))
+        pos_row = QHBoxLayout()
+        pos_row.addWidget(QLabel("X:"))
+        pos_row.addWidget(self.spin_x)
+        pos_row.addWidget(QLabel("Y:"))
+        pos_row.addWidget(self.spin_y)
+        form.addRow("Place:", pos_row)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _paint_color(self):
+        c = self.info.get("color", [255, 255, 255])
+        self.btn_color.setStyleSheet(
+            f"background-color: rgb({c[0]}, {c[1]}, {c[2]}); border: 1px solid #3f3f46;")
+        self.btn_color.setText("%02X%02X%02X" % (c[0], c[1], c[2]))
+
+    def _pick_color(self):
+        c = self.info.get("color", [255, 255, 255])
+        col = QColorDialog.getColor(QColor(c[0], c[1], c[2]), self, "Text Color")
+        if col.isValid():
+            self.info["color"] = [col.red(), col.green(), col.blue()]
+            self._paint_color()
+
+    def result_info(self):
+        return {"text": self.edit_text.text(), "size": int(self.spin_size.value()),
+                "color": self.info.get("color", [255, 255, 255]),
+                "pos": [int(self.spin_x.value()), int(self.spin_y.value())],
+                "font": self.info.get("font")}
+
+
+class BatchDialog(QDialog):
+    """Resize, filter, adjust and save many files at once."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Batch Process")
+        self.setMinimumWidth(560)
+        self.files = []
+        self.out_dir = ""
+        layout = QVBoxLayout(self)
+        info = QLabel("Run the same edit on many files. Result files go to the output folder.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(info)
+
+        self.list = QListWidget()
+        self.list.setMinimumHeight(110)
+        layout.addWidget(self.list)
+        file_row = QHBoxLayout()
+        b_files = QPushButton("Add Files...")
+        b_files.clicked.connect(self._add_files)
+        b_folder = QPushButton("Add Folder...")
+        b_folder.clicked.connect(self._add_folder)
+        b_clear = QPushButton("Clear")
+        b_clear.clicked.connect(lambda: (self.files.clear(), self.list.clear()))
+        for b in (b_files, b_folder, b_clear):
+            file_row.addWidget(b)
+        layout.addLayout(file_row)
+
+        form = QFormLayout()
+        self.combo_format = QComboBox()
+        for label, _fmt, _ext in CONVERT_FORMATS:
+            self.combo_format.addItem(label)
+        self.combo_format.setCurrentIndex(1)
+        form.addRow("Output type:", self.combo_format)
+        self.spin_quality = QSpinBox()
+        self.spin_quality.setRange(40, 100)
+        self.spin_quality.setValue(92)
+        form.addRow("Quality:", self.spin_quality)
+        self.edit_suffix = QLineEdit("_edited")
+        form.addRow("Name suffix:", self.edit_suffix)
+        out_row = QHBoxLayout()
+        self.lbl_out = QLabel("Same folder as the input")
+        self.lbl_out.setStyleSheet("color: #a1a1aa;")
+        b_out = QPushButton("Choose...")
+        b_out.clicked.connect(self._choose_out)
+        out_row.addWidget(self.lbl_out, stretch=1)
+        out_row.addWidget(b_out)
+        form.addRow("Output folder:", out_row)
+        self.spin_percent = QSpinBox()
+        self.spin_percent.setRange(0, 400)
+        self.spin_percent.setValue(0)
+        self.spin_percent.setSuffix(" % (0 = off)")
+        form.addRow("Resize percent:", self.spin_percent)
+        self.spin_max_w = QSpinBox()
+        self.spin_max_w.setRange(0, 20000)
+        self.spin_max_h = QSpinBox()
+        self.spin_max_h.setRange(0, 20000)
+        size_row = QHBoxLayout()
+        size_row.addWidget(QLabel("W:"))
+        size_row.addWidget(self.spin_max_w)
+        size_row.addWidget(QLabel("H:"))
+        size_row.addWidget(self.spin_max_h)
+        form.addRow("Max size (0 = off):", size_row)
+        self.combo_filter = QComboBox()
+        self.combo_filter.addItems(BATCH_FILTERS)
+        form.addRow("Filter:", self.combo_filter)
+        self.spin_amount = QDoubleSpinBox()
+        self.spin_amount.setRange(0.05, 3.0)
+        self.spin_amount.setSingleStep(0.1)
+        self.spin_amount.setValue(0.5)
+        form.addRow("Filter amount:", self.spin_amount)
+        self.spin_exposure = QDoubleSpinBox()
+        self.spin_exposure.setRange(-3.0, 3.0)
+        self.spin_exposure.setSingleStep(0.1)
+        form.addRow("Exposure:", self.spin_exposure)
+        self.spin_sat = QDoubleSpinBox()
+        self.spin_sat.setRange(0.2, 3.0)
+        self.spin_sat.setSingleStep(0.1)
+        self.spin_sat.setValue(1.0)
+        form.addRow("Saturation:", self.spin_sat)
+        self.spin_sharp = QDoubleSpinBox()
+        self.spin_sharp.setRange(0.0, 3.0)
+        self.spin_sharp.setSingleStep(0.1)
+        form.addRow("Sharpness:", self.spin_sharp)
+        layout.addLayout(form)
+
+        self.progress = QProgressBar()
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        self.lbl_result = QLabel("")
+        self.lbl_result.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.lbl_result)
+        run_row = QHBoxLayout()
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.accept)
+        self.btn_run = QPushButton("Start")
+        self.btn_run.setObjectName("primary")
+        self.btn_run.clicked.connect(self.run_batch)
+        run_row.addStretch()
+        run_row.addWidget(b_close)
+        run_row.addWidget(self.btn_run)
+        layout.addLayout(run_row)
+
+    def _add_file_paths(self, paths):
+        for p in paths:
+            if p not in self.files and os.path.isfile(p):
+                self.files.append(p)
+                self.list.addItem(os.path.basename(p))
+
+    def _add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add Files", "", CONVERT_INPUT_FILTER)
+        self._add_file_paths(paths)
+
+    def _add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Add Folder")
+        if not folder:
+            return
+        found = []
+        for name in sorted(os.listdir(folder)):
+            if os.path.splitext(name)[1].lower() in CONVERT_INPUT_EXTS:
+                found.append(os.path.join(folder, name))
+        self._add_file_paths(found)
+
+    def _choose_out(self):
+        folder = QFileDialog.getExistingDirectory(self, "Output Folder")
+        if folder:
+            self.out_dir = folder
+            self.lbl_out.setText(folder)
+
+    def settings(self):
+        _label, _fmt, ext = CONVERT_FORMATS[self.combo_format.currentIndex()]
+        filter_key = self.combo_filter.currentText()
+        return {"ext": ext, "quality": int(self.spin_quality.value()),
+                "percent": int(self.spin_percent.value()),
+                "max_w": int(self.spin_max_w.value()), "max_h": int(self.spin_max_h.value()),
+                "filter": "" if filter_key == "None" else filter_key,
+                "amount": float(self.spin_amount.value()),
+                "exposure": float(self.spin_exposure.value()),
+                "saturation": float(self.spin_sat.value()),
+                "sharpness": float(self.spin_sharp.value())}
+
+    def run_batch(self):
+        if not self.files:
+            QMessageBox.information(self, "Batch", "Add at least one file first.")
+            return 0
+        settings = self.settings()
+        out_dir = self.out_dir or os.path.dirname(self.files[0])
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Batch", f"Cannot use that output folder:\n{e}")
+            return 0
+        suffix = self.edit_suffix.text().strip()
+        errors = []
+        done = 0
+        for i, src in enumerate(self.files):
+            name = os.path.splitext(os.path.basename(src))[0] + suffix + settings["ext"]
+            dst = _unique_path(os.path.join(out_dir, name))
+            try:
+                batch_process_file(src, dst, settings)
+                done += 1
+            except Exception as e:
+                errors.append(f"{os.path.basename(src)}: {e}")
+            self.progress.setValue(int(100 * (i + 1) / len(self.files)))
+            QApplication.processEvents()
+        self.lbl_result.setText(f"Done: {done} of {len(self.files)} files. Folder: {out_dir}")
+        if errors:
+            QMessageBox.warning(self, "Batch", "Some files failed:\n" + "\n".join(errors[:5]))
+        return done
+
+
+class ActionsDialog(QDialog):
+    """Record edits, then play them again."""
+
+    def __init__(self, app_ref):
+        super().__init__(app_ref)
+        self.app_ref = app_ref
+        self.setWindowTitle("Actions")
+        self.setMinimumWidth(430)
+        layout = QVBoxLayout(self)
+        info = QLabel("Turn Record on, make your edits, then press Play on another image.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(info)
+        self.list = QListWidget()
+        self.list.setMinimumHeight(150)
+        layout.addWidget(self.list)
+        row = QHBoxLayout()
+        self.btn_record = QPushButton("Record")
+        self.btn_record.setCheckable(True)
+        self.btn_record.toggled.connect(self._toggle_record)
+        b_play = QPushButton("Play")
+        b_play.clicked.connect(self._play)
+        b_clear = QPushButton("Clear")
+        b_clear.clicked.connect(self._clear)
+        row.addWidget(self.btn_record)
+        row.addWidget(b_play)
+        row.addWidget(b_clear)
+        row.addStretch()
+        layout.addLayout(row)
+        row2 = QHBoxLayout()
+        b_save = QPushButton("Save Action...")
+        b_save.clicked.connect(self._save)
+        b_load = QPushButton("Load Action...")
+        b_load.clicked.connect(self._load)
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.hide)
+        row2.addWidget(b_save)
+        row2.addWidget(b_load)
+        row2.addStretch()
+        row2.addWidget(b_close)
+        layout.addLayout(row2)
+        self.refresh()
+
+    @staticmethod
+    def describe(step):
+        op = step.get("op")
+        if op == "filter":
+            return f"Filter: {step.get('key')} ({step.get('amount', 1.0)})"
+        if op == "adjust":
+            return f"Adjust: {step.get('kind')}"
+        if op == "rotate":
+            return f"Rotate image ({step.get('k')} x 90)"
+        if op == "flip_canvas":
+            return "Flip image " + ("horizontal" if step.get("h") else "vertical")
+        if op == "flip_layer":
+            return "Flip layer " + ("horizontal" if step.get("h") else "vertical")
+        if op == "trim":
+            return "Trim clear edges"
+        return str(step)
+
+    def refresh(self):
+        self.list.clear()
+        for i, step in enumerate(self.app_ref.recorded_steps):
+            self.list.addItem(f"{i + 1}. {self.describe(step)}")
+        self.btn_record.blockSignals(True)
+        self.btn_record.setChecked(bool(self.app_ref.recording))
+        self.btn_record.blockSignals(False)
+
+    def _toggle_record(self, on):
+        self.app_ref.recording = bool(on)
+        self.app_ref.status_label.setText(
+            "Recording actions. Make your edits now." if on else "Recording stopped.")
+
+    def _play(self):
+        count = self.app_ref.play_actions(self.app_ref.recorded_steps)
+        self.refresh()
+        return count
+
+    def _clear(self):
+        self.app_ref.recorded_steps = []
+        self.refresh()
+
+    def _save(self):
+        if not self.app_ref.recorded_steps:
+            QMessageBox.information(self, "Actions", "Record a few steps first.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save Action", "action.json",
+                                              "Action (*.json)")
+        if not path:
+            return
+        if not path.lower().endswith(".json"):
+            path += ".json"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(self.app_ref.recorded_steps, fh, indent=1)
+        self.app_ref.status_label.setText(f"Action saved to {path}")
+
+    def _load(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Load Action", "", "Action (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                steps = json.load(fh)
+            if isinstance(steps, list):
+                self.app_ref.recorded_steps = steps
+                self.refresh()
+        except Exception as e:
+            QMessageBox.critical(self, "Actions", f"Could not load:\n{e}")
+
+
+class LayerStyleDialog(QDialog):
+    """Drop shadow, outer glow and stroke for one layer."""
+
+    def __init__(self, effects, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Layer Style")
+        self.setMinimumWidth(430)
+        self.effects = copy.deepcopy(effects or default_effects())
+        layout = QVBoxLayout(self)
+        tips = QLabel("These effects sit under the layer pixels. They stay editable.")
+        tips.setWordWrap(True)
+        tips.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(tips)
+
+        sh = self.effects["shadow"]
+        self.chk_shadow = QCheckBox("Drop shadow")
+        self.chk_shadow.setChecked(bool(sh["on"]))
+        layout.addWidget(self.chk_shadow)
+        form = QFormLayout()
+        self.btn_shadow_color = self._color_button(sh["color"])
+        form.addRow("Shadow color:", self.btn_shadow_color)
+        self.spin_shadow_opacity = self._spin(0, 100, int(round(sh["opacity"] * 100)), "%")
+        form.addRow("Shadow opacity:", self.spin_shadow_opacity)
+        self.spin_shadow_size = self._spin(1, 120, int(sh["size"]), " px")
+        form.addRow("Shadow softness:", self.spin_shadow_size)
+        self.spin_shadow_distance = self._spin(0, 300, int(sh["distance"]), " px")
+        form.addRow("Shadow distance:", self.spin_shadow_distance)
+        self.spin_shadow_angle = self._spin(0, 360, int(sh["angle"]), " deg")
+        form.addRow("Shadow angle:", self.spin_shadow_angle)
+        layout.addLayout(form)
+
+        gl = self.effects["glow"]
+        self.chk_glow = QCheckBox("Outer glow")
+        self.chk_glow.setChecked(bool(gl["on"]))
+        layout.addWidget(self.chk_glow)
+        gform = QFormLayout()
+        self.btn_glow_color = self._color_button(gl["color"])
+        gform.addRow("Glow color:", self.btn_glow_color)
+        self.spin_glow_opacity = self._spin(0, 100, int(round(gl["opacity"] * 100)), "%")
+        gform.addRow("Glow opacity:", self.spin_glow_opacity)
+        self.spin_glow_size = self._spin(1, 150, int(gl["size"]), " px")
+        gform.addRow("Glow size:", self.spin_glow_size)
+        layout.addLayout(gform)
+
+        st = self.effects["stroke"]
+        self.chk_stroke = QCheckBox("Stroke")
+        self.chk_stroke.setChecked(bool(st["on"]))
+        layout.addWidget(self.chk_stroke)
+        sform = QFormLayout()
+        self.btn_stroke_color = self._color_button(st["color"])
+        sform.addRow("Stroke color:", self.btn_stroke_color)
+        self.spin_stroke_width = self._spin(1, 40, int(st["width"]), " px")
+        sform.addRow("Stroke width:", self.spin_stroke_width)
+        layout.addLayout(sform)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _spin(lo, hi, val, suffix=""):
+        spin = QSpinBox()
+        spin.setRange(lo, hi)
+        spin.setValue(max(lo, min(hi, int(val))))
+        if suffix:
+            spin.setSuffix(suffix)
+        return spin
+
+    def _color_button(self, rgb):
+        btn = QPushButton()
+        btn.setFixedHeight(26)
+        btn.setProperty("rgb", [int(rgb[0]), int(rgb[1]), int(rgb[2])])
+        btn.clicked.connect(lambda: self._pick(btn))
+        self._paint(btn)
+        return btn
+
+    @staticmethod
+    def _paint(btn):
+        rgb = btn.property("rgb")
+        btn.setStyleSheet(f"background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]});"
+                          " border: 1px solid #3f3f46; color: #ffffff;")
+        btn.setText("%02X%02X%02X" % (rgb[0], rgb[1], rgb[2]))
+
+    def _pick(self, btn):
+        rgb = btn.property("rgb")
+        col = QColorDialog.getColor(QColor(rgb[0], rgb[1], rgb[2]), self, "Choose color")
+        if col.isValid():
+            btn.setProperty("rgb", [col.red(), col.green(), col.blue()])
+            self._paint(btn)
+
+    def result_effects(self):
+        sh = self.effects["shadow"]
+        sh["on"] = self.chk_shadow.isChecked()
+        sh["color"] = list(self.btn_shadow_color.property("rgb"))
+        sh["opacity"] = self.spin_shadow_opacity.value() / 100.0
+        sh["size"] = float(self.spin_shadow_size.value())
+        sh["distance"] = float(self.spin_shadow_distance.value())
+        sh["angle"] = float(self.spin_shadow_angle.value())
+        gl = self.effects["glow"]
+        gl["on"] = self.chk_glow.isChecked()
+        gl["color"] = list(self.btn_glow_color.property("rgb"))
+        gl["opacity"] = self.spin_glow_opacity.value() / 100.0
+        gl["size"] = float(self.spin_glow_size.value())
+        st = self.effects["stroke"]
+        st["on"] = self.chk_stroke.isChecked()
+        st["color"] = list(self.btn_stroke_color.property("rgb"))
+        st["width"] = int(self.spin_stroke_width.value())
+        return self.effects
+
+
+# ----------------------------------------------------------------------------
+# Tool icons (drawn with QPainter, no image files needed)
+# ----------------------------------------------------------------------------
+def make_tool_icon(key, size=20, color="#f4f4f5"):
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    col = QColor(color)
+    pen = QPen(col, 1.5)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    mid = size / 2.0
+    lo, hi = 2.0, size - 2.0
+
+    def tri(ax, ay, dx, dy, length=3.4, half=2.8):
+        p.save()
+        p.translate(ax, ay)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawPolygon(QPolygonF([
+            QPointF(0.0, 0.0),
+            QPointF(-length * dx - half * dy, -length * dy + half * dx),
+            QPointF(-length * dx + half * dy, -length * dy - half * dx),
+        ]))
+        p.restore()
+
+    if key == "move":
+        p.drawLine(QPointF(mid, lo), QPointF(mid, hi))
+        p.drawLine(QPointF(lo, mid), QPointF(hi, mid))
+        tri(mid, lo, 0, -1)
+        tri(mid, hi, 0, 1)
+        tri(lo, mid, -1, 0)
+        tri(hi, mid, 1, 0)
+    elif key == "marquee":
+        p.setPen(QPen(col, 1.4, Qt.PenStyle.DashLine))
+        p.drawRect(QRectF(3.5, 4.0, size - 7.0, size - 8.0))
+    elif key == "ellipse":
+        p.drawEllipse(QRectF(3.0, 4.5, size - 6.0, size - 9.0))
+    elif key == "lasso":
+        path = QPainterPath()
+        path.moveTo(5.0, 15.0)
+        path.cubicTo(1.0, 6.0, 17.0, 1.5, 16.0, 10.0)
+        path.lineTo(8.0, 16.0)
+        p.drawPath(path)
+    elif key == "wand":
+        p.drawPolygon(QPolygonF([
+            QPointF(9.0, 2.0), QPointF(10.6, 7.4), QPointF(16.0, 9.0),
+            QPointF(10.6, 10.6), QPointF(9.0, 16.0), QPointF(7.4, 10.6),
+            QPointF(2.0, 9.0), QPointF(7.4, 7.4),
+        ]))
+    elif key == "crop":
+        p.drawLine(QPointF(6.0, 2.5), QPointF(6.0, 14.0))
+        p.drawLine(QPointF(2.5, 6.0), QPointF(14.0, 6.0))
+        p.drawLine(QPointF(14.0, 6.0), QPointF(14.0, 17.0))
+        p.drawLine(QPointF(6.0, 14.0), QPointF(17.0, 14.0))
+    elif key == "brush":
+        p.setPen(QPen(col, 2.2))
+        p.drawLine(QPointF(14.5, 4.0), QPointF(9.0, 9.5))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawPolygon(QPolygonF([QPointF(8.0, 10.0), QPointF(3.5, 16.5), QPointF(10.0, 15.0)]))
+    elif key == "eraser":
+        p.drawPolygon(QPolygonF([QPointF(5.0, 11.0), QPointF(11.0, 4.0),
+                                 QPointF(16.5, 9.5), QPointF(10.5, 16.0)]))
+        p.drawLine(QPointF(8.0, 8.0), QPointF(13.5, 13.5))
+    elif key == "clone":
+        p.drawEllipse(QRectF(3.0, 4.0, 10.0, 10.0))
+        p.drawEllipse(QRectF(8.0, 8.0, 9.0, 9.0))
+    elif key == "heal":
+        p.drawEllipse(QRectF(3.5, 3.5, size - 7.0, size - 7.0))
+        p.drawLine(QPointF(mid, 6.5), QPointF(mid, 13.5))
+        p.drawLine(QPointF(6.5, mid), QPointF(13.5, mid))
+    elif key == "dodge":
+        p.drawEllipse(QRectF(6.0, 6.0, 8.0, 8.0))
+        for a in ((10, 2, 10, 4.5), (10, 15.5, 10, 18),
+                  (2, 10, 4.5, 10), (15.5, 10, 18, 10)):
+            p.drawLine(QPointF(a[0], a[1]), QPointF(a[2], a[3]))
+    elif key == "burn":
+        p.setBrush(QColor(255, 138, 92))
+        p.drawEllipse(QRectF(4.0, 4.0, 12.0, 12.0))
+        p.setBrush(QColor(120, 40, 20, 180))
+        p.drawChord(QRectF(4.0, 4.0, 12.0, 12.0), 90 * 16, 180 * 16)
+    elif key == "text":
+        p.setPen(QPen(col, 1.8))
+        p.drawLine(QPointF(4.5, 5.0), QPointF(15.5, 5.0))
+        p.drawLine(QPointF(10.0, 5.0), QPointF(10.0, 16.0))
+        p.drawLine(QPointF(6.5, 16.0), QPointF(13.5, 16.0))
+    elif key == "eyedropper":
+        p.setPen(QPen(col, 1.8))
+        p.drawLine(QPointF(14.5, 4.0), QPointF(9.0, 9.5))
+        p.drawPolygon(QPolygonF([QPointF(8.0, 8.5), QPointF(11.0, 11.5), QPointF(4.0, 16.5)]))
+    elif key == "bucket":
+        p.drawPolygon(QPolygonF([QPointF(4.0, 9.0), QPointF(10.0, 3.0),
+                                 QPointF(16.0, 9.0), QPointF(10.0, 15.0)]))
+        p.drawLine(QPointF(6.5, 11.5), QPointF(13.5, 11.5))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawEllipse(QRectF(14.0, 13.5, 3.5, 4.5))
+    elif key == "gradient":
+        grad = QLinearGradient(QPointF(4, 4), QPointF(16, 16))
+        grad.setColorAt(0.0, QColor(255, 255, 255, 240))
+        grad.setColorAt(1.0, QColor(255, 255, 255, 15))
+        p.setBrush(QBrush(grad))
+        p.drawRect(QRectF(3.5, 3.5, 13.0, 13.0))
+    elif key == "line":
+        p.drawLine(QPointF(4.5, 15.5), QPointF(15.5, 4.5))
+        p.setBrush(col)
+        p.drawEllipse(QRectF(3.2, 14.2, 2.6, 2.6))
+        p.drawEllipse(QRectF(14.2, 3.2, 2.6, 2.6))
+    elif key == "shape":
+        p.setBrush(QColor(255, 255, 255, 70))
+        p.drawRect(QRectF(4.0, 5.0, 12.0, 10.0))
+    elif key == "zoom":
+        p.drawEllipse(QRectF(3.5, 3.5, 9.5, 9.5))
+        p.drawLine(QPointF(12.5, 12.5), QPointF(16.5, 16.5))
+        p.drawLine(QPointF(8.2, 6.0), QPointF(8.2, 10.5))
+    elif key == "pan":
+        p.drawRoundedRect(QRectF(5.0, 8.0, 10.0, 8.5), 3.0, 3.0)
+        for x in (7.0, 9.5, 12.0):
+            p.drawLine(QPointF(x, 8.0), QPointF(x, 4.5))
+        p.drawLine(QPointF(5.0, 12.0), QPointF(2.5, 10.0))
+    elif key == "pen":
+        p.drawPolygon(QPolygonF([QPointF(10.0, 2.5), QPointF(14.0, 10.0),
+                                 QPointF(10.0, 17.0), QPointF(6.0, 10.0)]))
+        p.drawLine(QPointF(10.0, 10.0), QPointF(10.0, 17.0))
+        p.setBrush(col)
+        p.drawEllipse(QPointF(10.0, 6.0), 1.4, 1.4)
+    elif key == "freeform_pen":
+        path = QPainterPath()
+        path.moveTo(3.0, 14.0)
+        path.cubicTo(7.0, 3.0, 13.0, 17.0, 17.0, 6.0)
+        p.drawPath(path)
+        p.setBrush(col)
+        p.drawRect(QRectF(1.8, 12.8, 2.6, 2.6))
+        p.drawRect(QRectF(15.6, 4.8, 2.6, 2.6))
+    elif key == "magic_eraser":
+        p.drawPolygon(QPolygonF([QPointF(4.5, 11.0), QPointF(10.5, 4.0),
+                                 QPointF(16.0, 9.5), QPointF(10.0, 16.0)]))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(QPolygonF([QPointF(15.0, 2.5), QPointF(16.2, 4.3),
+                                 QPointF(18.0, 4.5), QPointF(16.2, 4.8),
+                                 QPointF(15.0, 6.5), QPointF(14.2, 4.8),
+                                 QPointF(12.5, 4.5), QPointF(14.2, 4.3)]))
+    elif key == "smudge":
+        p.drawEllipse(QRectF(4.0, 7.0, 12.0, 8.0))
+        p.drawLine(QPointF(4.0, 13.0), QPointF(2.0, 16.0))
+        p.drawLine(QPointF(9.0, 7.0), QPointF(8.0, 3.0))
+        p.drawLine(QPointF(13.0, 7.0), QPointF(13.5, 3.5))
+    elif key == "blur":
+        path = QPainterPath()
+        path.moveTo(10.0, 2.5)
+        path.cubicTo(15.0, 7.0, 15.0, 13.0, 10.0, 16.5)
+        path.cubicTo(5.0, 13.0, 5.0, 7.0, 10.0, 2.5)
+        p.drawPath(path)
+    elif key == "sharpen":
+        p.drawLine(QPointF(10.0, 3.0), QPointF(16.0, 16.0))
+        p.drawLine(QPointF(10.0, 3.0), QPointF(4.0, 16.0))
+        p.drawLine(QPointF(4.0, 16.0), QPointF(16.0, 16.0))
+        p.drawLine(QPointF(10.0, 8.0), QPointF(10.0, 16.0))
+    elif key == "sponge":
+        p.drawEllipse(QRectF(3.0, 3.0, 14.0, 14.0))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        for spot in ((7.0, 7.0), (12.0, 8.0), (8.0, 12.0), (13.0, 12.5)):
+            p.drawEllipse(QPointF(spot[0], spot[1]), 1.2, 1.2)
+    elif key == "path_select":
+        p.setBrush(QColor(255, 255, 255, 40))
+        p.drawPolygon(QPolygonF([QPointF(4.5, 3.5), QPointF(4.5, 14.5),
+                                 QPointF(8.0, 11.5), QPointF(11.0, 17.0),
+                                 QPointF(13.0, 15.6), QPointF(10.2, 10.4),
+                                 QPointF(15.0, 10.0)]))
+        p.setBrush(col)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRect(QRectF(12.8, 2.0, 3.2, 3.2))
+        p.drawRect(QRectF(2.0, 14.0, 3.2, 3.2))
+    elif key == "cutout":
+        p.drawPolygon(QPolygonF([
+            QPointF(9.0, 2.0), QPointF(10.6, 7.4), QPointF(16.0, 9.0),
+            QPointF(10.6, 10.6), QPointF(9.0, 16.0), QPointF(7.4, 10.6),
+            QPointF(2.0, 9.0), QPointF(7.4, 7.4),
+        ]))
+        p.setPen(QPen(col, 1.1, Qt.PenStyle.DashLine))
+        p.drawRect(QRectF(2.0, 2.0, size - 4.0, size - 4.0))
+    elif key == "convert":
+        p.drawLine(QPointF(3.5, 7.0), QPointF(14.5, 7.0))
+        tri(15.5, 7.0, 1, 0, 3.0, 2.4)
+        p.drawLine(QPointF(16.5, 13.0), QPointF(5.5, 13.0))
+        tri(4.5, 13.0, -1, 0, 3.0, 2.4)
+    p.end()
+    return QIcon(pix)
+
+
+# ----------------------------------------------------------------------------
+# Image conversion
+# ----------------------------------------------------------------------------
+CONVERT_FORMATS = [
+    ("PNG (keeps transparency)", "PNG", ".png"),
+    ("JPEG", "JPEG", ".jpg"),
+    ("WebP", "WEBP", ".webp"),
+    ("TIFF", "TIFF", ".tiff"),
+    ("BMP", "BMP", ".bmp"),
+    ("GIF", "GIF", ".gif"),
+    ("ICO Icon", "ICO", ".ico"),
+    ("TGA", "TGA", ".tga"),
+    ("PPM", "PPM", ".ppm"),
+    ("PDF Document", "PDF", ".pdf"),
+]
+
+CONVERT_INPUT_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp",
+                      ".gif", ".ico", ".tga", ".ppm", ".pgm", ".psd", ".cr2",
+                      ".cr3", ".nef", ".arw", ".dng", ".raf", ".orf", ".rw2",
+                      ".srw", ".pef")
+
+CONVERT_INPUT_FILTER = (
+    "Images (*.png *.jpg *.jpeg *.webp *.tif *.tiff *.bmp *.gif *.ico *.tga "
+    "*.ppm *.pgm *.psd *.cr2 *.cr3 *.nef *.arw *.dng *.raf *.orf *.rw2 *.srw *.pef);;"
+    "All Files (*)"
+)
+
+
+def load_any_image(path):
+    """Open almost any image file (Pillow first, then RAW or OpenCV)."""
+    try:
+        im = Image.open(path)
+        im.load()
+        return im
+    except Exception as first_error:
+        ext = os.path.splitext(path)[1].lower()
+        if ext in RAW_EXTS and HAS_RAWPY:
+            with rawpy.imread(path) as raw:
+                return Image.fromarray(raw.postprocess(use_camera_wb=True))
+        arr = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+        if arr is None:
+            raise first_error
+        if arr.ndim == 2:
+            return Image.fromarray(arr)
+        if arr.shape[2] == 4:
+            return Image.fromarray(cv2.cvtColor(arr, cv2.COLOR_BGRA2RGBA))
+        if arr.shape[2] == 3:
+            return Image.fromarray(cv2.cvtColor(arr, cv2.COLOR_BGR2RGB))
+        return Image.fromarray(arr)
+
+
+VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg", ".wmv")
+
+# File types a new animation can be exported as.
+ANIMATION_EXPORT_TYPES = (
+    ("Animated GIF (.gif)", "gif"),
+    ("Animated WebP (.webp)", "webp"),
+    ("MP4 Video (.mp4)", "mp4"),
+    ("MOV Video (.mov)", "mov"),
+    ("AVI Video (.avi)", "avi"),
+    ("MKV Video (.mkv)", "mkv"),
+    ("WebM Video (.webm)", "webm"),
+    ("M4V Video (.m4v)", "m4v"),
+    ("MPG Video (.mpg)", "mpg"),
+    ("MPEG Video (.mpeg)", "mpeg"),
+    ("WMV Video (.wmv)", "wmv"),
+)
+
+ANIMATION_TYPE_LABELS = {key: label for label, key in ANIMATION_EXPORT_TYPES}
+
+VIDEO_INPUT_FILTER = ("Videos (*.mp4 *.mov *.avi *.mkv *.webm *.m4v *.mpg *.mpeg *.wmv);;"
+                      "All Files (*)")
+
+
+class VideoSource:
+    """Read the frames of a video file, one at a time."""
+
+    def __init__(self, path):
+        self.path = path
+        self.cap = cv2.VideoCapture(path)
+        if not self.cap.isOpened():
+            raise RuntimeError("OpenCV cannot open this video file.")
+        self.count = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if self.count <= 1:
+            # Some files (MPEG) do not report their length. Count the frames.
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            n = 0
+            while n < 200000:
+                ok, _frame = self.cap.read()
+                if not ok:
+                    break
+                n += 1
+            self.count = max(1, n) if n else self.count
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+        self.fps = float(self.cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not self.fps or self.fps > 240.0:
+            self.fps = 24.0
+        self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+
+    def frame_rgba(self, index):
+        """One frame as float RGBA in [0, 1], or None."""
+        rgb = self.frame_rgb(index)
+        if rgb is None:
+            return None
+        h, w = rgb.shape[:2]
+        rgba = np.ones((h, w, 4), np.float32)
+        rgba[:, :, :3] = rgb
+        return rgba
+
+    def frame_rgb(self, index):
+        """One frame as float RGB in [0, 1], or None."""
+        if index < 0 or (self.count and index >= self.count):
+            return None
+        self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+        ok, bgr = self.cap.read()
+        if not ok or bgr is None:
+            return None
+        if bgr.ndim == 2:
+            bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        return np.asarray(rgb, dtype=np.float32) / 255.0
+
+    def close(self):
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+
+
+ONION_MODES = (("Onion: Off", "off"),
+                ("Onion: Before", "before"),
+                ("Onion: Both", "both"),
+                ("Onion: Tinted", "tint"))
+
+
+class AnimationSource:
+    """Frames of an animated file, or a new empty animation."""
+
+    def __init__(self, path=None):
+        self.path = path or ""
+        self.frames = []
+        self.delays = []
+        self.count = 0
+        self.width = 0
+        self.height = 0
+        self.fps = 12.0
+        if not path:
+            return
+        im = Image.open(path)
+        total = int(getattr(im, "n_frames", 1) or 1)
+        try:
+            for i in range(total):
+                im.seek(i)
+                self.frames.append(np.asarray(im.convert("RGBA"), dtype=np.float32) / 255.0)
+                self.delays.append(int(im.info.get("duration", 100) or 100))
+        finally:
+            im.close()
+        if not self.frames:
+            raise RuntimeError("This file has no frames.")
+        self.count = len(self.frames)
+        self.height, self.width = self.frames[0].shape[:2]
+        mean_delay = (sum(self.delays) / float(len(self.delays))) if self.delays else 100.0
+        self.fps = (1000.0 / mean_delay) if mean_delay > 0 else 10.0
+
+    @classmethod
+    def blank(cls, width, height, count=24, fps=12.0, transparent=False):
+        """A new animation of plain frames."""
+        src = cls()
+        if transparent:
+            frame = np.zeros((height, width, 4), np.float32)
+        else:
+            frame = np.ones((height, width, 4), np.float32)
+        src.frames = [frame.copy() for _ in range(max(1, int(count)))]
+        src.count = len(src.frames)
+        src.height, src.width = int(height), int(width)
+        src.fps = float(fps)
+        src.delays = [max(10, int(round(1000.0 / max(1.0, float(fps)))))] * src.count
+        return src
+
+    def frame_rgba(self, index):
+        """One frame as float RGBA in [0, 1], or None."""
+        if index < 0 or index >= self.count:
+            return None
+        frame = self.frames[index]
+        if frame.ndim == 3 and frame.shape[2] == 4:
+            return frame
+        out = np.ones(frame.shape[:2] + (4,), np.float32)
+        out[:, :, :3] = frame[:, :, :3] if frame.ndim == 3 else frame
+        return out
+
+    def close(self):
+        self.frames = []
+
+
+def convert_image_file(src, out_dir, fmt, ext, quality=92, max_w=0, max_h=0):
+    """Convert one image file to another format. Returns the output path."""
+    im = load_any_image(src)
+    if "A" in im.getbands():
+        im = im.convert("RGBA")
+    else:
+        im = im.convert("RGB")
+    if max_w or max_h:
+        w, h = im.size
+        ratio = 1.0
+        if max_w and w > max_w:
+            ratio = min(ratio, max_w / float(w))
+        if max_h and h > max_h:
+            ratio = min(ratio, max_h / float(h))
+        if ratio < 1.0:
+            im = im.resize((max(1, int(w * ratio)), max(1, int(h * ratio))),
+                           Image.Resampling.LANCZOS)
+    if fmt in ("JPEG", "PDF", "PPM", "BMP"):
+        im = im.convert("RGB")
+    elif fmt == "ICO":
+        im = im.convert("RGBA")
+        im.thumbnail((256, 256), Image.Resampling.LANCZOS)
+    elif fmt == "GIF":
+        im = im.convert("RGB")
+
+    stem = os.path.splitext(os.path.basename(src))[0]
+    out = os.path.join(out_dir, stem + ext)
+    n = 1
+    while os.path.exists(out):
+        out = os.path.join(out_dir, f"{stem}_{n}{ext}")
+        n += 1
+
+    kwargs = {}
+    if fmt in ("JPEG", "WEBP"):
+        kwargs["quality"] = int(quality)
+    if fmt == "JPEG":
+        kwargs["optimize"] = True
+    im.save(out, format=fmt, **kwargs)
+    return out
+
+
+class ConverterDialog(QDialog):
+    """Convert one or many image files to another image file type."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Image Converter — any type to any type")
+        self.setMinimumWidth(600)
+        self.files = []
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Source images (one or many):"))
+
+        self.file_list = QListWidget()
+        self.file_list.setMinimumHeight(170)
+        layout.addWidget(self.file_list)
+
+        file_row = QHBoxLayout()
+        b_files = QPushButton("Add Files...")
+        b_files.clicked.connect(self._add_files)
+        b_folder = QPushButton("Add Folder...")
+        b_folder.clicked.connect(self._add_folder)
+        b_clear = QPushButton("Clear List")
+        b_clear.clicked.connect(self._clear_files)
+        file_row.addWidget(b_files)
+        file_row.addWidget(b_folder)
+        file_row.addWidget(b_clear)
+        file_row.addStretch()
+        layout.addLayout(file_row)
+
+        form = QFormLayout()
+        self.combo_format = QComboBox()
+        for label, fmt, ext in CONVERT_FORMATS:
+            self.combo_format.addItem(f"{label}  ({ext})", (fmt, ext))
+        form.addRow("Convert to:", self.combo_format)
+
+        self.spin_quality = QSpinBox()
+        self.spin_quality.setRange(1, 100)
+        self.spin_quality.setValue(92)
+        form.addRow("Quality (JPEG / WebP):", self.spin_quality)
+
+        self.spin_width = QSpinBox()
+        self.spin_width.setRange(0, 20000)
+        self.spin_width.setValue(0)
+        form.addRow("Max width (0 = keep size):", self.spin_width)
+
+        self.spin_height = QSpinBox()
+        self.spin_height.setRange(0, 20000)
+        self.spin_height.setValue(0)
+        form.addRow("Max height (0 = keep size):", self.spin_height)
+
+        dir_row = QHBoxLayout()
+        self.edit_dir = QLineEdit()
+        self.edit_dir.setPlaceholderText("Choose an output folder")
+        b_browse = QPushButton("Browse...")
+        b_browse.clicked.connect(self._browse_dir)
+        dir_row.addWidget(self.edit_dir, stretch=1)
+        dir_row.addWidget(b_browse)
+        form.addRow("Output folder:", dir_row)
+        layout.addLayout(form)
+
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.status)
+
+        buttons = QHBoxLayout()
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.reject)
+        b_convert = QPushButton("Convert All")
+        b_convert.setObjectName("primary")
+        b_convert.clicked.connect(self._convert_all)
+        buttons.addStretch()
+        buttons.addWidget(b_close)
+        buttons.addWidget(b_convert)
+        layout.addLayout(buttons)
+
+    def _add_paths(self, paths):
+        for path in paths:
+            if path not in self.files:
+                self.files.append(path)
+                self.file_list.addItem(path)
+        if self.files and not self.edit_dir.text().strip():
+            self.edit_dir.setText(os.path.join(os.path.dirname(self.files[0]), "converted"))
+
+    def _add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select images to convert", "",
+                                                CONVERT_INPUT_FILTER)
+        self._add_paths(paths)
+
+    def _add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select a folder of images")
+        if not folder:
+            return
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError as e:
+            QMessageBox.warning(self, "Image Converter", f"Cannot read the folder:\n{e}")
+            return
+        paths = [os.path.join(folder, n) for n in names
+                 if os.path.splitext(n)[1].lower() in CONVERT_INPUT_EXTS]
+        self._add_paths(paths)
+        if paths:
+            self.edit_dir.setText(os.path.join(folder, "converted"))
+
+    def _clear_files(self):
+        self.files = []
+        self.file_list.clear()
+        self.status.setText("")
+
+    def _browse_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "Choose the output folder")
+        if folder:
+            self.edit_dir.setText(folder)
+
+    def _convert_all(self):
+        if not self.files:
+            QMessageBox.information(self, "Image Converter", "Add at least one image first.")
+            return
+        out_dir = self.edit_dir.text().strip()
+        if not out_dir:
+            QMessageBox.information(self, "Image Converter", "Choose an output folder.")
+            return
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Image Converter", f"Cannot create the folder:\n{e}")
+            return
+
+        fmt, ext = self.combo_format.currentData()
+        ok_count = 0
+        errors = []
+        self.status.setText(f"Converting {len(self.files)} file(s)...")
+        QApplication.processEvents()
+        for path in self.files:
+            try:
+                convert_image_file(path, out_dir, fmt, ext,
+                                   self.spin_quality.value(),
+                                   self.spin_width.value(),
+                                   self.spin_height.value())
+                ok_count += 1
+            except Exception as e:
+                errors.append(f"{os.path.basename(path)}: {e}")
+            QApplication.processEvents()
+
+        self.status.setText(f"Done: {ok_count} file(s) saved to {out_dir}")
+        if errors:
+            QMessageBox.warning(self, "Image Converter",
+                                f"Saved {ok_count} file(s).\n\nErrors:\n" +
+                                "\n".join(errors[:8]))
+        else:
+            QMessageBox.information(self, "Image Converter",
+                                    f"Saved {ok_count} file(s) to:\n{out_dir}")
+
+
+VIDEO_STYLES = (
+    ("Original colours", "none"),
+    ("Black and white", "gray"),
+    ("Sepia", "sepia"),
+    ("Warm", "warm"),
+    ("Cool", "cool"),
+    ("Vivid", "vivid"),
+    ("Faded film", "faded"),
+    ("Night blue", "night"),
+    ("Invert", "invert"),
+    ("Posterize", "poster"),
+    ("Soft blur", "soft"),
+    ("Sharpen", "sharp"),
+    ("Pixel art", "pixel"),
+    ("Comic lines", "comic"),
+    ("Film grain", "grain"),
+    ("Vignette", "vignette"),
+)
+
+
+def apply_video_style(rgb, key):
+    """Give one uint8 RGB frame a look. Returns uint8 RGB."""
+    if key in (None, "none") or rgb is None:
+        return rgb
+    img = rgb.astype(np.float32)
+    if key == "gray":
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    if key == "sepia":
+        m = np.array([[0.393, 0.769, 0.189],
+                      [0.349, 0.686, 0.168],
+                      [0.272, 0.534, 0.131]], np.float32)
+        return np.clip(img @ m.T, 0, 255).astype(np.uint8)
+    if key == "vivid":
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+        hsv[..., 1] = np.clip(hsv[..., 1] * 1.45, 0, 255)
+        hsv[..., 2] = np.clip(hsv[..., 2] * 1.05, 0, 255)
+        return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB)
+    if key == "faded":
+        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).astype(np.float32)
+        hsv[..., 1] *= 0.5
+        faded = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB).astype(np.float32)
+        return np.clip(faded * 0.85 + 32, 0, 255).astype(np.uint8)
+    if key == "invert":
+        return 255 - rgb
+    if key == "poster":
+        steps = 6.0
+        quantized = np.round(img / 255.0 * (steps - 1.0)) * (255.0 / (steps - 1.0))
+        return np.clip(quantized, 0, 255).astype(np.uint8)
+    if key == "soft":
+        return cv2.GaussianBlur(rgb, (0, 0), 1.8)
+    if key == "sharp":
+        blur = cv2.GaussianBlur(rgb, (0, 0), 1.2)
+        return cv2.addWeighted(rgb, 1.6, blur, -0.7, 0)
+    if key == "pixel":
+        h, w = rgb.shape[:2]
+        small = cv2.resize(rgb, (max(1, w // 8), max(1, h // 8)),
+                           interpolation=cv2.INTER_LINEAR)
+        return cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+    if key == "comic":
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        edges = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                      cv2.THRESH_BINARY, 9, 9)
+        colour = cv2.bilateralFilter(rgb, 9, 90, 90)
+        return cv2.bitwise_and(colour, cv2.cvtColor(edges, cv2.COLOR_GRAY2RGB))
+    if key == "grain":
+        noise = np.random.default_rng(4).normal(0.0, 12.0, rgb.shape).astype(np.float32)
+        return np.clip(img + noise, 0, 255).astype(np.uint8)
+    if key == "vignette":
+        h, w = rgb.shape[:2]
+        yy, xx = np.ogrid[0:h, 0:w]
+        r = np.sqrt(((xx - w / 2.0) / max(1.0, w / 2.0)) ** 2 +
+                    ((yy - h / 2.0) / max(1.0, h / 2.0)) ** 2)
+        img = img * np.clip(1.15 - 0.75 * r, 0.2, 1.0)[..., None]
+    elif key == "warm":
+        img = img * np.array([1.12, 1.02, 0.88], np.float32)
+    elif key == "cool":
+        img = img * np.array([0.88, 1.0, 1.14], np.float32)
+    elif key == "night":
+        img = img * np.array([0.55, 0.72, 1.15], np.float32) + 6.0
+    return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def open_video_writer(path, width, height, fps):
+    """Start a writer for one video file type. Tries a few codecs. None if all fail."""
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    codecs = {"avi": ("MJPG", "XVID", "mp4v"),
+              "mov": ("mp4v", "avc1", "MJPG"),
+              "webm": ("VP80", "VP90", "mp4v"),
+              "wmv": ("WMV2", "mp4v"),
+              "mkv": ("mp4v", "XVID", "MJPG"),
+              "mpg": ("mp4v", "MJPG"),
+              "mpeg": ("mp4v", "MJPG")}
+    for tag in codecs.get(ext, ("mp4v", "avc1", "MJPG")):
+        try:
+            writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*tag), fps,
+                                     (max(1, width), max(1, height)))
+        except Exception:
+            writer = None
+        if writer is not None and writer.isOpened():
+            return writer
+        if writer is not None:
+            writer.release()
+    return None
+
+
+AUDIO_CODECS = {"mp4": "aac", "mov": "aac", "m4v": "aac", "mkv": "aac",
+                "webm": "libopus", "avi": "libmp3lame", "wmv": "wmav2",
+                "mpg": "mp2", "mpeg": "mp2"}
+
+
+def _ffmpeg_in_folder(folder):
+    """An ffmpeg program in one folder or in a package folder inside it."""
+    if not os.path.isdir(folder):
+        return ""
+    places = [folder]
+    try:
+        places += [os.path.join(folder, name, "binaries")
+                   for name in os.listdir(folder)
+                   if os.path.isdir(os.path.join(folder, name, "binaries"))]
+    except OSError:
+        pass
+    for place in places:
+        try:
+            names = sorted(os.listdir(place))
+        except OSError:
+            continue
+        for name in names:
+            path = os.path.join(place, name)
+            low = name.lower()
+            if low.startswith("ffmpeg") and low.endswith(".exe") and os.path.isfile(path):
+                return path
+    return ""
+
+
+def find_ffmpeg():
+    """Path of an ffmpeg program, or an empty text when there is none."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    try:
+        import imageio_ffmpeg
+        path = imageio_ffmpeg.get_ffmpeg_exe()
+        if path and os.path.exists(path):
+            return path
+    except Exception:
+        pass
+    roots = [os.path.dirname(os.path.abspath(sys.argv[0] or "."))]
+    if getattr(sys, "frozen", False):
+        roots.append(os.path.dirname(os.path.abspath(sys.executable)))
+    for root in roots:
+        for folder in (root, os.path.join(root, "_internal")):
+            path = _ffmpeg_in_folder(folder)
+            if path:
+                return path
+    return ""
+
+
+def atempo_chain(speed):
+    """ffmpeg atempo takes 0.5 to 2.0 at a time, so chain the steps."""
+    parts = []
+    left = float(speed)
+    while left > 2.0:
+        parts.append("atempo=2.0")
+        left /= 2.0
+    while left < 0.5:
+        parts.append("atempo=0.5")
+        left *= 2.0
+    if abs(left - 1.0) > 1e-3:
+        parts.append(f"atempo={left:.4f}")
+    return parts
+
+
+def mux_audio(ffmpeg, source, silent_video, out_path, start, duration,
+              volume=100, fade_in=0.0, fade_out=0.0, channels=0, speed=1.0):
+    """Put the sound of the source on the new video. True when it worked."""
+    if not ffmpeg or not os.path.exists(source) or not os.path.exists(silent_video):
+        return False
+    kind = os.path.splitext(out_path)[1].lower().lstrip(".")
+    codec = AUDIO_CODECS.get(kind, "aac")
+    filters = []
+    if abs(volume - 100) > 0.5:
+        filters.append(f"volume={volume / 100.0:.3f}")
+    if abs(speed - 1.0) > 1e-3:
+        filters.extend(atempo_chain(speed))
+    if fade_in > 0:
+        filters.append(f"afade=t=in:st=0:d={fade_in:.2f}")
+    if fade_out > 0:
+        at = max(0.0, duration - fade_out)
+        filters.append(f"afade=t=out:st={at:.2f}:d={fade_out:.2f}")
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+           "-ss", f"{start:.3f}", "-t", f"{duration:.3f}", "-i", source,
+           "-i", silent_video, "-map", "1:v:0", "-map", "0:a:0?",
+           "-c:v", "copy"]
+    if filters:
+        cmd += ["-af", ",".join(filters)]
+    cmd += ["-c:a", codec]
+    if channels:
+        cmd += ["-ac", str(channels)]
+    cmd += ["-shortest", out_path]
+    try:
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    except Exception:
+        return False
+    return run.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0
+
+
+class VideoConverterDialog(QDialog):
+    """Change the look, the size, the speed and the file type of a video."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Video Style Converter")
+        self.setMinimumWidth(660)
+        self.source = ""
+        self.length = 0.0
+        self.ffmpeg = find_ffmpeg()
+        self._cancel = False
+        self._running = False
+
+        layout = QVBoxLayout(self)
+        src_row = QHBoxLayout()
+        self.edit_src = QLineEdit()
+        self.edit_src.setPlaceholderText("Choose a video file")
+        b_src = QPushButton("Choose Video...")
+        b_src.clicked.connect(self._choose_source)
+        src_row.addWidget(self.edit_src, stretch=1)
+        src_row.addWidget(b_src)
+        layout.addLayout(src_row)
+
+        self.lbl_info = QLabel("No video chosen yet.")
+        self.lbl_info.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.lbl_info)
+
+        form = QFormLayout()
+        self.combo_type = QComboBox()
+        for label, key in ANIMATION_EXPORT_TYPES:
+            self.combo_type.addItem(label, key)
+        for i in range(self.combo_type.count()):
+            if self.combo_type.itemData(i) == "mp4":
+                self.combo_type.setCurrentIndex(i)
+                break
+        self.combo_type.currentIndexChanged.connect(self._sync_type)
+        form.addRow("Save as:", self.combo_type)
+
+        self.combo_style = QComboBox()
+        for label, key in VIDEO_STYLES:
+            self.combo_style.addItem(label, key)
+        form.addRow("Style:", self.combo_style)
+
+        self.combo_turn = QComboBox()
+        for label, key in (("No turn", 0), ("Turn 90° to the right", 90),
+                           ("Turn 180°", 180), ("Turn 90° to the left", 270)):
+            self.combo_turn.addItem(label, key)
+        form.addRow("Turn:", self.combo_turn)
+
+        self.chk_mirror = QCheckBox("Mirror (swap left and right)")
+        form.addRow("", self.chk_mirror)
+
+        size_row = QHBoxLayout()
+        self.chk_keep_size = QCheckBox("Keep the size")
+        self.chk_keep_size.setChecked(True)
+        self.spin_w = QSpinBox()
+        self.spin_w.setRange(16, 7680)
+        self.spin_w.setValue(1920)
+        self.spin_h = QSpinBox()
+        self.spin_h.setRange(16, 4320)
+        self.spin_h.setValue(1080)
+        self.spin_w.setEnabled(False)
+        self.spin_h.setEnabled(False)
+        self.chk_keep_size.toggled.connect(self._sync_size)
+        size_row.addWidget(self.chk_keep_size)
+        size_row.addWidget(QLabel("W"))
+        size_row.addWidget(self.spin_w)
+        size_row.addWidget(QLabel("H"))
+        size_row.addWidget(self.spin_h)
+        form.addRow("Size:", size_row)
+
+        time_row = QHBoxLayout()
+        self.spin_fps = QDoubleSpinBox()
+        self.spin_fps.setRange(1.0, 60.0)
+        self.spin_fps.setDecimals(2)
+        self.spin_fps.setValue(30.0)
+        self.spin_speed = QDoubleSpinBox()
+        self.spin_speed.setRange(0.25, 4.0)
+        self.spin_speed.setSingleStep(0.25)
+        self.spin_speed.setDecimals(2)
+        self.spin_speed.setValue(1.0)
+        self.spin_speed.setSuffix(" x")
+        time_row.addWidget(QLabel("Frames a second"))
+        time_row.addWidget(self.spin_fps)
+        time_row.addWidget(QLabel("Speed"))
+        time_row.addWidget(self.spin_speed)
+        form.addRow("Time:", time_row)
+
+        trim_row = QHBoxLayout()
+        self.time_start = QTimeEdit()
+        self.time_start.setDisplayFormat("HH:mm:ss")
+        self.time_start.setTime(QTime(0, 0, 0))
+        self.time_end = QTimeEdit()
+        self.time_end.setDisplayFormat("HH:mm:ss")
+        self.time_end.setTime(QTime(0, 0, 0))
+        self.btn_whole = QPushButton("Whole video")
+        self.btn_whole.setToolTip("Use the video from start to end")
+        self.btn_whole.clicked.connect(self._use_whole_video)
+        trim_row.addWidget(QLabel("Start"))
+        trim_row.addWidget(self.time_start)
+        trim_row.addWidget(QLabel("End"))
+        trim_row.addWidget(self.time_end)
+        trim_row.addWidget(self.btn_whole)
+        form.addRow("Keep part:", trim_row)
+
+        self.lbl_trim = QLabel("00:00:00 to 00:00:00 keeps the whole video")
+        self.lbl_trim.setStyleSheet("color: #a1a1aa;")
+        form.addRow("", self.lbl_trim)
+        self.time_start.timeChanged.connect(self._sync_trim_label)
+        self.time_end.timeChanged.connect(self._sync_trim_label)
+
+        extra_row = QHBoxLayout()
+        self.chk_loop = QCheckBox("Repeat for ever")
+        self.spin_quality = QSpinBox()
+        self.spin_quality.setRange(1, 100)
+        self.spin_quality.setValue(88)
+        extra_row.addWidget(self.chk_loop)
+        extra_row.addWidget(QLabel("Quality for GIF / WebP"))
+        extra_row.addWidget(self.spin_quality)
+        form.addRow("Extra:", extra_row)
+
+        sound_row = QHBoxLayout()
+        self.combo_sound = QComboBox()
+        for label, key in (("Keep the sound", "keep"), ("No sound", "mute")):
+            self.combo_sound.addItem(label, key)
+        self.combo_sound.currentIndexChanged.connect(self._sync_audio)
+        self.chk_volume = QCheckBox("Set the volume")
+        self.chk_volume.toggled.connect(self._sync_audio)
+        self.spin_volume = QSpinBox()
+        self.spin_volume.setRange(0, 200)
+        self.spin_volume.setValue(100)
+        self.spin_volume.setSuffix(" %")
+        sound_row.addWidget(self.combo_sound)
+        sound_row.addWidget(self.chk_volume)
+        sound_row.addWidget(self.spin_volume)
+        form.addRow("Sound:", sound_row)
+
+        shape_row = QHBoxLayout()
+        self.spin_fade_in = QDoubleSpinBox()
+        self.spin_fade_in.setRange(0.0, 60.0)
+        self.spin_fade_in.setDecimals(1)
+        self.spin_fade_in.setSuffix(" s")
+        self.spin_fade_out = QDoubleSpinBox()
+        self.spin_fade_out.setRange(0.0, 60.0)
+        self.spin_fade_out.setDecimals(1)
+        self.spin_fade_out.setSuffix(" s")
+        self.combo_channels = QComboBox()
+        for label, key in (("Keep the channels", 0), ("Mono", 1), ("Stereo", 2)):
+            self.combo_channels.addItem(label, key)
+        self.chk_sound_speed = QCheckBox("Sound speeds up with the picture")
+        self.chk_sound_speed.setChecked(True)
+        shape_row.addWidget(QLabel("Fade in"))
+        shape_row.addWidget(self.spin_fade_in)
+        shape_row.addWidget(QLabel("Fade out"))
+        shape_row.addWidget(self.spin_fade_out)
+        shape_row.addWidget(self.combo_channels)
+        form.addRow("Sound shape:", shape_row)
+        form.addRow("", self.chk_sound_speed)
+
+        self.lbl_audio = QLabel("")
+        self.lbl_audio.setStyleSheet("color: #f59e0b;")
+        self.lbl_audio.setWordWrap(True)
+        form.addRow("", self.lbl_audio)
+        layout.addLayout(form)
+
+        layout.addWidget(QLabel("Save the new file as:"))
+        out_row = QHBoxLayout()
+        self.edit_out = QLineEdit()
+        self.edit_out.setPlaceholderText("Where the new video goes")
+        b_out = QPushButton("Browse...")
+        b_out.clicked.connect(self._browse_output)
+        out_row.addWidget(self.edit_out, stretch=1)
+        out_row.addWidget(b_out)
+        layout.addLayout(out_row)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.status)
+
+        buttons = QHBoxLayout()
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.reject)
+        self.btn_go = QPushButton("Convert")
+        self.btn_go.setObjectName("primary")
+        self.btn_go.clicked.connect(self._start)
+        buttons.addStretch()
+        buttons.addWidget(b_close)
+        buttons.addWidget(self.btn_go)
+        layout.addLayout(buttons)
+        self._sync_extra()
+        self._sync_trim_label()
+
+    def _sync_size(self, keeping):
+        self.spin_w.setEnabled(not keeping)
+        self.spin_h.setEnabled(not keeping)
+
+    def _sync_extra(self):
+        still = self.combo_type.currentData() in ("gif", "webp")
+        self.chk_loop.setEnabled(still)
+        self.spin_quality.setEnabled(still)
+        self._sync_audio()
+
+    def _sync_type(self):
+        """Keep the file name in step with the chosen file type."""
+        self._sync_extra()
+        path = self.edit_out.text().strip()
+        if not path:
+            return
+        stem, ext = os.path.splitext(path)
+        kind = self.combo_type.currentData() or "mp4"
+        if ext.lower() != "." + kind:
+            self.edit_out.setText(stem + "." + kind)
+
+    @staticmethod
+    def _time_seconds(edit):
+        """Seconds shown in one time box."""
+        handle = edit.time()
+        return (handle.hour() * 3600 + handle.minute() * 60 + handle.second()
+                + handle.msec() / 1000.0)
+
+    def _use_whole_video(self):
+        self.time_start.setTime(QTime(0, 0, 0))
+        self.time_end.setTime(QTime(0, 0, 0))
+        self._sync_trim_label()
+
+    def _sync_trim_label(self):
+        """Say how much of the video will be kept."""
+        start = self._time_seconds(self.time_start)
+        end = self._time_seconds(self.time_end)
+        if end <= 0 or end <= start:
+            self.lbl_trim.setText(
+                f"From {self._clock(start)} to the end of the video")
+        else:
+            self.lbl_trim.setText(
+                f"From {self._clock(start)} to {self._clock(end)} "
+                f"({self._clock(end - start)} long)")
+
+    @staticmethod
+    def _clock(seconds):
+        seconds = max(0.0, float(seconds))
+        return (f"{int(seconds // 3600):02d}:{int(seconds % 3600 // 60):02d}:"
+                f"{int(seconds % 60):02d}")
+
+    def _sync_audio(self):
+        """Sound choices are only useful for a video file made with ffmpeg."""
+        still = self.combo_type.currentData() in ("gif", "webp")
+        sound = (not still) and bool(self.ffmpeg)
+        keep = self.combo_sound.currentData() == "keep"
+        for wid in (self.combo_sound, self.chk_volume, self.combo_channels,
+                    self.spin_fade_in, self.spin_fade_out, self.chk_sound_speed):
+            wid.setEnabled(sound)
+        self.spin_volume.setEnabled(sound and keep and self.chk_volume.isChecked())
+        self.spin_fade_in.setEnabled(sound and keep)
+        self.spin_fade_out.setEnabled(sound and keep)
+        self.chk_sound_speed.setEnabled(sound and keep)
+        if not self.ffmpeg:
+            self.lbl_audio.setText(
+                "Sound needs the ffmpeg program. Without it the new file has no sound. "
+                "Install it with: pip install imageio-ffmpeg")
+        elif still:
+            self.lbl_audio.setText("GIF and WebP files have no sound.")
+        else:
+            self.lbl_audio.setText("")
+        self.lbl_audio.setVisible(bool(self.lbl_audio.text()))
+
+    def _choose_source(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a video", "", VIDEO_INPUT_FILTER)
+        if not path:
+            return
+        self.set_source(path)
+
+    def set_source(self, path):
+        cap = cv2.VideoCapture(path)
+        if not cap.isOpened():
+            QMessageBox.critical(self, "Video Style Converter",
+                                 "Could not open that video.")
+            return
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 25.0
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cap.release()
+        self.source = path
+        self.edit_src.setText(path)
+        self.spin_fps.setValue(min(60.0, max(1.0, fps)))
+        if w and h:
+            self.spin_w.setValue(max(16, min(7680, w)))
+            self.spin_h.setValue(max(16, min(4320, h)))
+        length = count / fps if fps else 0.0
+        self.length = length
+        self.time_end.setTime(QTime(0, 0, 0))
+        self._sync_trim_label()
+        self.lbl_info.setText(
+            f"{os.path.basename(path)}  —  {w} x {h}, {fps:.2f} frames a second, "
+            f"{count} frames, {length:.1f} s")
+        stem = os.path.splitext(os.path.basename(path))[0]
+        kind = self.combo_type.currentData() or "mp4"
+        self.edit_out.setText(os.path.join(os.path.dirname(path),
+                                           f"{stem}_styled.{kind}"))
+
+    def _browse_output(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Save the new video as",
+                                              self.edit_out.text() or "styled.mp4",
+                                              "All Files (*)")
+        if path:
+            self.edit_out.setText(path)
+
+    def _start(self):
+        if self._running:
+            self._cancel = True
+            return
+        if not self.source or not os.path.exists(self.source):
+            QMessageBox.information(self, "Video Style Converter", "Choose a video first.")
+            return
+        out = self.edit_out.text().strip()
+        if not out:
+            QMessageBox.information(self, "Video Style Converter", "Choose where to save it.")
+            return
+        self._cancel = False
+        self._running = True
+        self.btn_go.setText("Stop")
+        self.progress.setValue(0)
+        try:
+            self._convert(out)
+        except Exception as exc:
+            QMessageBox.critical(self, "Video Style Converter", f"Could not convert the video:\n{exc}")
+        self._running = False
+        self.btn_go.setText("Convert")
+
+    def _convert(self, out):
+        kind = self.combo_type.currentData() or "mp4"
+        still = kind in ("gif", "webp")
+        if not os.path.splitext(out)[1]:
+            out += "." + kind
+        style = self.combo_style.currentData()
+        turn = int(self.combo_turn.currentData() or 0)
+        mirror = self.chk_mirror.isChecked()
+        keep_size = self.chk_keep_size.isChecked()
+        out_fps = float(self.spin_fps.value())
+        speed = max(0.05, float(self.spin_speed.value()))
+        loop = self.chk_loop.isChecked()
+        quality = int(self.spin_quality.value())
+
+        cap = cv2.VideoCapture(self.source)
+        if not cap.isOpened():
+            QMessageBox.critical(self, "Video Style Converter", "Could not read that video.")
+            return
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or out_fps
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        start_s = self._time_seconds(self.time_start)
+        end_s = self._time_seconds(self.time_end)
+        start = int(round(start_s * src_fps))
+        end = total - 1 if end_s <= 0 or not total else min(total - 1, int(round(end_s * src_fps)))
+        with_sound = (not still) and bool(self.ffmpeg) and self.combo_sound.currentData() == "keep"
+        volume = (int(self.spin_volume.value()) if self.chk_volume.isChecked() else 100)
+        fade_in = float(self.spin_fade_in.value()) if with_sound else 0.0
+        fade_out = float(self.spin_fade_out.value()) if with_sound else 0.0
+        channels = int(self.combo_channels.currentData() or 0) if with_sound else 0
+        sound_speed = float(self.spin_speed.value()) if self.chk_sound_speed.isChecked() else 1.0
+        start = max(0, min(start, max(0, end)))
+        if end < start:
+            end = start
+        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+
+        writer = None
+        silent_file = ""
+        write_to = out
+        if with_sound:
+            silent_file = os.path.join(
+                tempfile.gettempdir(), f"omni_silent_{os.getpid()}.{kind}")
+            try:
+                if os.path.exists(silent_file):
+                    os.remove(silent_file)
+            except OSError:
+                pass
+            write_to = silent_file
+        frames = []
+        written = 0
+        nxt = float(start)
+        index = start - 1
+        span = max(1, end - start)
+        target_w = int(self.spin_w.value())
+        target_h = int(self.spin_h.value())
+        self.status.setText("Working...")
+        QApplication.processEvents()
+
+        while True:
+            if self._cancel:
+                break
+            ok, bgr = cap.read()
+            if not ok:
+                break
+            index += 1
+            if index > end:
+                break
+            while index + 0.499 >= nxt:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                rgb = apply_video_style(rgb, style)
+                if turn == 90:
+                    rgb = cv2.rotate(rgb, cv2.ROTATE_90_CLOCKWISE)
+                elif turn == 180:
+                    rgb = cv2.rotate(rgb, cv2.ROTATE_180)
+                elif turn == 270:
+                    rgb = cv2.rotate(rgb, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                if mirror:
+                    rgb = cv2.flip(rgb, 1)
+                h, w = rgb.shape[:2]
+                if not keep_size and (w != target_w or h != target_h):
+                    shrink = target_w < w or target_h < h
+                    rgb = cv2.resize(rgb, (target_w, target_h),
+                                     interpolation=cv2.INTER_AREA if shrink else cv2.INTER_LINEAR)
+                if still:
+                    frames.append(np.ascontiguousarray(rgb))
+                    if len(frames) > 3000:
+                        break
+                else:
+                    if writer is None:
+                        writer = open_video_writer(write_to, rgb.shape[1], rgb.shape[0], out_fps)
+                        if writer is None:
+                            cap.release()
+                            self.progress.setValue(0)
+                            self.status.setText("Could not start the file writer.")
+                            QMessageBox.critical(self, "Video Style Converter",
+                                                 "This file type could not be written. Try MP4 or AVI.")
+                            return
+                    writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                written += 1
+                nxt += speed
+                if written > 500000:
+                    break
+                if written % 5 == 0:
+                    self.progress.setValue(int(min(100, (index - start) / span * 100)))
+                    QApplication.processEvents()
+            if len(frames) > 3000 or written > 500000:
+                break
+        cap.release()
+        if writer is not None:
+            writer.release()
+
+        if still:
+            if not frames:
+                self.status.setText("No frames were made.")
+                return
+            delay = max(10, int(round(1000.0 / max(1.0, out_fps))))
+            images = [Image.fromarray(f) for f in frames]
+            if kind == "webp":
+                images[0].save(out, format="WEBP", save_all=True, append_images=images[1:],
+                               duration=delay, loop=0 if loop else 1, quality=quality)
+            else:
+                images[0].save(out, format="GIF", save_all=True, append_images=images[1:],
+                               duration=delay, loop=0 if loop else 1, optimize=False)
+            written = len(frames)
+
+        sound_note = ""
+        if with_sound and silent_file:
+            keep_sound = False
+            if os.path.exists(silent_file):
+                self.status.setText("Adding the sound...")
+                QApplication.processEvents()
+                keep_sound = mux_audio(
+                    self.ffmpeg, self.source, silent_file, out, start_s,
+                    max(0.1, written / max(1.0, out_fps)), volume=volume,
+                    fade_in=fade_in, fade_out=fade_out, channels=channels,
+                    speed=sound_speed)
+            if keep_sound:
+                try:
+                    os.remove(silent_file)
+                except OSError:
+                    pass
+                sound_note = " with sound"
+            else:
+                try:
+                    shutil.move(silent_file, out)
+                except Exception:
+                    pass
+                sound_note = " without sound"
+
+        self.progress.setValue(100)
+        if self._cancel:
+            self.status.setText(f"Stopped. {written} frames are in {os.path.basename(out)}"
+                                f"{sound_note}.")
+        else:
+            self.status.setText(f"Done: {written} frames at {out_fps:.2f} frames a second "
+                                f"to {os.path.basename(out)}{sound_note}.")
+
+class CanvasSizeDialog(QDialog):
+    """Ask for a width and a height. Used by New Canvas, Image Size and Canvas Size."""
+
+    PRESETS = [
+        ("Custom", 0, 0),
+        ("Default canvas", 1280, 800),
+        ("HD 720p", 1280, 720),
+        ("Full HD 1080p", 1920, 1080),
+        ("4K UHD", 3840, 2160),
+        ("Square 2048", 2048, 2048),
+        ("Instagram post", 1080, 1080),
+        ("Portrait 4:5", 1080, 1350),
+        ("A4 at 300 DPI", 2480, 3508),
+        ("Letter at 300 DPI", 2550, 3300),
+    ]
+
+    def __init__(self, title, width, height, parent=None, note=""):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(370)
+        self._ratio = max(1e-6, float(width) / max(1, int(height)))
+        self._updating = False
+
+        layout = QVBoxLayout(self)
+        if note:
+            lbl = QLabel(note)
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("color: #a1a1aa;")
+            layout.addWidget(lbl)
+
+        form = QFormLayout()
+        self.combo_preset = QComboBox()
+        for label, pw, ph in self.PRESETS:
+            self.combo_preset.addItem(label, (pw, ph))
+        form.addRow("Preset:", self.combo_preset)
+
+        self.spin_w = QSpinBox()
+        self.spin_w.setRange(1, 12000)
+        self.spin_w.setValue(max(1, min(12000, int(width))))
+        self.spin_w.setSuffix(" px")
+        form.addRow("Width:", self.spin_w)
+
+        self.spin_h = QSpinBox()
+        self.spin_h.setRange(1, 12000)
+        self.spin_h.setValue(max(1, min(12000, int(height))))
+        self.spin_h.setSuffix(" px")
+        form.addRow("Height:", self.spin_h)
+
+        option_row = QHBoxLayout()
+        self.check_lock = QCheckBox("Keep aspect ratio")
+        btn_swap = QPushButton("Swap W / H")
+        btn_swap.clicked.connect(self._swap)
+        option_row.addWidget(self.check_lock)
+        option_row.addStretch()
+        option_row.addWidget(btn_swap)
+        form.addRow("", option_row)
+        layout.addLayout(form)
+
+        self.spin_w.valueChanged.connect(self._on_width)
+        self.spin_h.valueChanged.connect(self._on_height)
+        self.combo_preset.currentIndexChanged.connect(self._on_preset)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        start = 0
+        for i, (_label, pw, ph) in enumerate(self.PRESETS):
+            if (pw, ph) == (self.spin_w.value(), self.spin_h.value()):
+                start = i
+                break
+        self.combo_preset.setCurrentIndex(start)
+
+    def _on_width(self, value):
+        if self._updating or not self.check_lock.isChecked():
+            return
+        self._updating = True
+        self.spin_h.setValue(max(1, min(self.spin_h.maximum(), int(round(value / self._ratio)))))
+        self._updating = False
+
+    def _on_height(self, value):
+        if self._updating or not self.check_lock.isChecked():
+            return
+        self._updating = True
+        self.spin_w.setValue(max(1, min(self.spin_w.maximum(), int(round(value * self._ratio)))))
+        self._updating = False
+
+    def _on_preset(self, index):
+        pw, ph = self.combo_preset.itemData(index)
+        if not pw or not ph:
+            return
+        self._updating = True
+        self.spin_w.setValue(pw)
+        self.spin_h.setValue(ph)
+        self._updating = False
+
+    def _swap(self):
+        w, h = self.spin_w.value(), self.spin_h.value()
+        self._updating = True
+        self.spin_w.setValue(h)
+        self.spin_h.setValue(w)
+        self._updating = False
+
+    def size(self):
+        return self.spin_w.value(), self.spin_h.value()
+
+
+class BackgroundRemoverDialog(QDialog):
+    """Remove the background of the active layer and keep it transparent."""
+
+    def __init__(self, app_ref):
+        super().__init__(app_ref)
+        self.app_ref = app_ref
+        self.setWindowTitle("Remove Background")
+        self.setMinimumWidth(480)
+        self.sample_color = None
+
+        layout = QVBoxLayout(self)
+        info = QLabel("This clears the background of the picture. Clear pixels show the "
+                      "layers below, so use 'All layers' to cut the whole picture. "
+                      "Save as PNG to keep the clear pixels.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        self.combo_mode = QComboBox()
+        self.combo_mode.addItems([
+            "Automatic (plain background)",
+            "Color pick (remove one color)",
+            "Selection (keep the selection)",
+        ])
+        self.combo_mode.currentIndexChanged.connect(self._update_mode_controls)
+        form.addRow("Method:", self.combo_mode)
+
+        self.spin_tolerance = QSpinBox()
+        self.spin_tolerance.setRange(1, 255)
+        self.spin_tolerance.setValue(48)
+        self.spin_tolerance.setToolTip("Higher removes more shades around the chosen color")
+        form.addRow("Color tolerance:", self.spin_tolerance)
+
+        self.spin_feather = QSpinBox()
+        self.spin_feather.setRange(0, 40)
+        self.spin_feather.setValue(2)
+        form.addRow("Feather edge (px):", self.spin_feather)
+
+        self.spin_shrink = QSpinBox()
+        self.spin_shrink.setRange(0, 20)
+        self.spin_shrink.setValue(1)
+        form.addRow("Shrink edge (px):", self.spin_shrink)
+
+        self.combo_target = QComboBox()
+        self.combo_target.addItems(["This layer", "All layers (flatten first)"])
+        self.combo_target.setToolTip("Clear pixels show the layers below. "
+                                     "Choose All layers to cut the ground picture.")
+        form.addRow("Apply to:", self.combo_target)
+
+        color_row = QHBoxLayout()
+        self.btn_sample = QPushButton("Sample corners")
+        self.btn_sample.setToolTip("Read the color of the four picture corners")
+        self.btn_sample.clicked.connect(self._sample_corners)
+        self.btn_pick = QPushButton("Pick color...")
+        self.btn_pick.setToolTip("Choose the background color yourself")
+        self.btn_pick.clicked.connect(self._pick_color)
+        self.swatch = QLabel("")
+        self.swatch.setFixedSize(46, 22)
+        self.swatch.setStyleSheet("background-color: #27272a; border: 1px solid #3f3f46;")
+        color_row.addWidget(self.btn_sample, stretch=1)
+        color_row.addWidget(self.btn_pick, stretch=1)
+        color_row.addWidget(self.swatch)
+        form.addRow("Background color:", color_row)
+        self.chk_everywhere = QCheckBox("Remove this color everywhere")
+        self.chk_everywhere.setToolTip(
+            "Also clear the color inside the picture, not only the parts that "
+            "touch the border")
+        form.addRow("", self.chk_everywhere)
+        self._set_swatch(self._current_color())
+        layout.addLayout(form)
+
+        buttons = QHBoxLayout()
+        b_cancel = QPushButton("Cancel")
+        b_cancel.clicked.connect(self.reject)
+        b_save = QPushButton("Apply and Save PNG...")
+        b_save.clicked.connect(lambda: self._apply(True))
+        b_apply = QPushButton("Apply")
+        b_apply.setObjectName("primary")
+        b_apply.clicked.connect(lambda: self._apply(False))
+        buttons.addStretch()
+        buttons.addWidget(b_cancel)
+        buttons.addWidget(b_save)
+        buttons.addWidget(b_apply)
+        layout.addLayout(buttons)
+
+        self._update_mode_controls()
+
+    def _update_mode_controls(self):
+        color_mode = self.combo_mode.currentIndex() == 1
+        self.spin_tolerance.setEnabled(color_mode)
+        self.btn_sample.setEnabled(color_mode)
+        self.btn_pick.setEnabled(color_mode)
+        self.swatch.setEnabled(color_mode)
+        self.chk_everywhere.setEnabled(color_mode)
+
+    def _current_color(self):
+        """The color to remove. Corner color until the user picks one."""
+        if self.sample_color is not None:
+            return self.sample_color
+        corner = self.app_ref.engine.background_color_at_corner()
+        if corner is not None:
+            return corner
+        c = self.app_ref.canvas.brush_color
+        return (int(c[0]), int(c[1]), int(c[2]))
+
+    def _set_swatch(self, color):
+        hexcol = "#%02x%02x%02x" % (int(color[0]), int(color[1]), int(color[2]))
+        self.swatch.setStyleSheet(f"background-color: {hexcol}; border: 1px solid #3f3f46;")
+        self.swatch.setToolTip(f"Remove this color: {hexcol.upper()}")
+
+    def _pick_color(self):
+        c = self._current_color()
+        col = QColorDialog.getColor(QColor(c[0], c[1], c[2]), self, "Background color to remove")
+        if not col.isValid():
+            return
+        self.sample_color = (col.red(), col.green(), col.blue())
+        self._set_swatch(self.sample_color)
+        self.combo_mode.setCurrentIndex(1)
+
+    def _sample_corners(self):
+        corner = self.app_ref.engine.background_color_at_corner()
+        if corner is None:
+            return
+        self.sample_color = corner
+        self._set_swatch(self.sample_color)
+        self.combo_mode.setCurrentIndex(1)
+
+    def _apply(self, save_after):
+        eng = self.app_ref.engine
+        if not eng.layers:
+            return
+        mode = self.combo_mode.currentIndex()
+        feather = self.spin_feather.value()
+        shrink = self.spin_shrink.value()
+        if mode == 2 and eng.selection is None:
+            QMessageBox.information(self, "Remove Background", "Make a selection first.")
+            return
+
+        self.app_ref._push_history()
+        if self.combo_target.currentIndex() == 1:
+            eng.flatten_to_layer()
+        bg_color = None
+        if mode == 0:
+            alpha = eng.background_alpha_auto(feather, shrink)
+            if alpha is None:
+                QMessageBox.information(
+                    self, "Remove Background",
+                    "No plain background was found.\nTry 'Color pick (remove one color)'.")
+                self.app_ref.undo()
+                return
+        elif mode == 1:
+            bg_color = self._current_color()
+            alpha = eng.background_alpha_color(bg_color, self.spin_tolerance.value(),
+                                               feather, shrink,
+                                               everywhere=self.chk_everywhere.isChecked())
+            if alpha is None:
+                QMessageBox.information(
+                    self, "Remove Background",
+                    "That color is not near the picture edge.\n"
+                    "Raise the color tolerance, or pick another color.")
+                self.app_ref.undo()
+                return
+        else:
+            alpha = eng.selection
+
+        if alpha is None or not eng.apply_background_alpha(alpha, bg_color):
+            QMessageBox.warning(self, "Remove Background",
+                                "Could not remove the background.\n"
+                                "The active layer may be locked.")
+            return
+
+        self.app_ref._preview_composite = None
+        self.app_ref.update_preview(0)
+        self.app_ref.refresh_layer_list()
+        self.app_ref.canvas.update()
+        self.app_ref.status_label.setText(
+            "Background removed. Layers and PSD files keep the clear pixels.")
+        self.accept()
+        if save_after:
+            self.app_ref.export_image()
+
+
+# ----------------------------------------------------------------------------
+# Main window
+# ----------------------------------------------------------------------------
+def straight_rgba(rgb, alpha):
+    """uint8 RGB plus a clear-channel map, as uint8 RGBA with straight colour."""
+    if rgb is None:
+        return None
+    if alpha is None:
+        a = np.ones(rgb.shape[:2], dtype=np.float32)
+    else:
+        a = np.clip(alpha, 0.0, 1.0)
+        if a.ndim == 3:
+            a = a[:, :, 0]
+        if a.shape[:2] != rgb.shape[:2]:
+            a = cv2.resize(a, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_AREA)
+    # The composite is premultiplied. Pictures want straight colour.
+    a3 = a[:, :, None]
+    straight = np.where(a3 > 1e-3,
+                        (rgb.astype(np.float32) / 255.0) / np.maximum(a3, 1e-3), 0.0)
+    rgb8 = np.clip(straight * 255.0, 0.0, 255.0).round().astype(np.uint8)
+    return np.ascontiguousarray(
+        np.dstack([rgb8, (a * 255.0).round().astype(np.uint8)]))
+
+
+def _small_signature(arr):
+    """Cheap summary of a pixel array. Used to spot an unchanged layer."""
+    if arr is None:
+        return None
+    h, w = arr.shape[:2]
+    return (arr.shape, float(arr[::max(1, h // 32), ::max(1, w // 32)].sum(dtype=np.float64)))
+
+
+def preview_snapshot(eng, scale):
+    """Light snapshot of a document. Cheap to take on the main thread."""
+    return {
+        "scale": scale,
+        "canvas": eng.canvas_size,
+        "params": dict(eng.params),
+        "groups": eng.groups,
+        "selection": eng.selection,
+        "style_reference": eng.style_reference,
+        "layers": list(eng.layers),
+        "active": eng.active_layer_idx,
+    }
+
+
+def preview_layer_arrays(layer, tw, th):
+    """Small copy of one layer. Reused while the layer does not change."""
+    key = (id(layer.rgba), _small_signature(layer.rgba),
+           getattr(layer, "_paint_version", 0), tw, th)
+    cached = getattr(layer, "_pv_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1], cached[2]
+    rgba = layer.rgba
+    if rgba.shape[:2] != (th, tw):
+        interp = cv2.INTER_AREA if rgba.shape[0] > th else cv2.INTER_LINEAR
+        rgba = cv2.resize(rgba, (tw, th), interpolation=interp)
+    mask = layer.mask
+    if mask is not None and mask.shape[:2] != (th, tw):
+        mask = cv2.resize(mask, (tw, th), interpolation=cv2.INTER_LINEAR)
+    try:
+        layer._pv_cache = (key, rgba, mask)
+    except Exception:
+        pass
+    return rgba, mask
+
+
+def build_preview_engine(snap):
+    """Build the small engine that the preview thread renders.
+
+    The heavy work (resize, effect scaling) happens here, away from the window.
+    """
+    scale = float(snap["scale"])
+    cw, ch = snap["canvas"]
+    tw = max(1, int(round(cw * scale)))
+    th = max(1, int(round(ch * scale)))
+    eng = PhotoshopEngine()
+    eng.canvas_size = (tw, th)
+    eng.params = dict(snap["params"])
+    eng.groups = copy.deepcopy(snap["groups"])
+    sel = snap.get("selection")
+    if sel is not None:
+        eng.selection = cv2.resize(sel, (tw, th), interpolation=cv2.INTER_LINEAR)
+    ref = snap.get("style_reference")
+    if ref is not None:
+        eng.style_reference = cv2.resize(ref, (tw, th), interpolation=cv2.INTER_AREA)
+    eng.layers = []
+    for layer in snap["layers"]:
+        rgba, mask = preview_layer_arrays(layer, tw, th)
+        effects = copy.deepcopy(layer.effects) if layer.effects else None
+        if effects:
+            for key in ("shadow", "glow"):
+                if isinstance(effects.get(key), dict):
+                    effects[key]["size"] = max(0.5, effects[key].get("size", 8.0) * scale)
+            if isinstance(effects.get("shadow"), dict):
+                effects["shadow"]["distance"] = effects["shadow"].get("distance", 0.0) * scale
+            if isinstance(effects.get("stroke"), dict):
+                effects["stroke"]["width"] = max(1, int(round(
+                    effects["stroke"].get("width", 2) * scale)))
+        new = Layer(layer.name, rgba, layer.visible, layer.opacity, layer.blend_mode,
+                    mask, layer.locked, effects)
+        new.group = layer.group
+        new.clipped = layer.clipped
+        eng.layers.append(new)
+    eng.active_layer_idx = min(snap.get("active", 0), max(0, len(eng.layers) - 1))
+    return eng
+
+
+class WheelGuard(QObject):
+    """Stop the mouse wheel from changing a control. The wheel scrolls the panel."""
+
+    def __init__(self, scroll, parent=None):
+        super().__init__(parent)
+        self.scroll = scroll
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel:
+            bar = None if self.scroll is None else self.scroll.verticalScrollBar()
+            if bar is not None:
+                bar.setValue(bar.value() - event.angleDelta().y())
+            return True
+        return False
+
+
+class PreviewWorker(QThread):
+    """Render a small copy of the document away from the main window."""
+
+    done = pyqtSignal(object, object, object, object, bool)
+
+    def __init__(self, job, parent=None):
+        super().__init__(parent)
+        self.job = job
+        self.cancelled = False
+
+    def run(self):
+        try:
+            before, after, comp, alpha = self.job()
+            ok = True
+        except Exception:
+            before, after, comp, alpha, ok = None, None, None, None, False
+        if self.cancelled:
+            return
+        self.done.emit(before, after, comp, alpha, ok)
+
+
+DEFAULT_TOOLS = [
+    ("Move", "V", "move"), ("Marquee", "M", "marquee"),
+    ("Ellipse", "Shift+M", "ellipse"), ("Lasso", "L", "lasso"),
+    ("Magic Wand", "W", "wand"), ("Pen", "P", "pen"),
+    ("Freeform Pen", "Shift+P", "freeform_pen"),
+    ("Path Select", "A", "path_select"), ("Crop", "C", "crop"),
+    ("Brush", "B", "brush"), ("Eraser", "E", "eraser"),
+    ("Magic Eraser", "Shift+E", "magic_eraser"), ("Clone", "S", "clone"),
+    ("Heal", "J", "heal"), ("Smudge", "", "smudge"), ("Blur", "", "blur"),
+    ("Sharpen", "", "sharpen"), ("Dodge", "O", "dodge"),
+    ("Burn", "Shift+O", "burn"),
+    ("Sponge", "", "sponge"), ("Text", "T", "text"),
+    ("Eyedropper", "I", "eyedropper"), ("Bucket", "G", "bucket"),
+    ("Gradient", "Shift+G", "gradient"), ("Line", "N", "line"),
+    ("Rect", "U", "shape"), ("Zoom", "Z", "zoom"), ("Hand", "H", "pan"),
+]
+
+
+class ToolOrderDialog(QDialog):
+    """Move the tool buttons up or down, hide some, or go back to the default order."""
+
+    def __init__(self, app_ref):
+        super().__init__(app_ref)
+        self.app_ref = app_ref
+        self.setWindowTitle("Workstation — tool layout")
+        self.setMinimumWidth(360)
+
+        layout = QVBoxLayout(self)
+        info = QLabel("Select a tool, then move it up or down. "
+                      "Clear a tick to hide the tool. The shortcuts still work.")
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(info)
+
+        self.list = QListWidget()
+        self.list.setMinimumHeight(320)
+        layout.addWidget(self.list)
+        self._fill()
+
+        row = QHBoxLayout()
+        b_up = QPushButton("Move Up")
+        b_up.clicked.connect(lambda: self._move(-1))
+        b_down = QPushButton("Move Down")
+        b_down.clicked.connect(lambda: self._move(1))
+        b_reset = QPushButton("Reset Order")
+        b_reset.clicked.connect(self._reset)
+        row.addWidget(b_up)
+        row.addWidget(b_down)
+        row.addWidget(b_reset)
+        row.addStretch()
+        layout.addLayout(row)
+
+        buttons = QHBoxLayout()
+        b_cancel = QPushButton("Cancel")
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("Apply")
+        b_ok.setObjectName("primary")
+        b_ok.clicked.connect(self.accept)
+        buttons.addStretch()
+        buttons.addWidget(b_cancel)
+        buttons.addWidget(b_ok)
+        layout.addLayout(buttons)
+
+    def _fill(self, order=None, hidden=None):
+        if order is None:
+            order = list(self.app_ref.tool_order)
+        if hidden is None:
+            hidden = set(self.app_ref.tool_hidden)
+        names = {t[2]: t[0] for t in DEFAULT_TOOLS}
+        self.list.clear()
+        for key in order:
+            item = QListWidgetItem(names.get(key, key))
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Unchecked if key in hidden
+                               else Qt.CheckState.Checked)
+            self.list.addItem(item)
+
+    def _move(self, step):
+        row = self.list.currentRow()
+        new = row + step
+        if row < 0 or new < 0 or new >= self.list.count():
+            return
+        item = self.list.takeItem(row)
+        self.list.insertItem(new, item)
+        self.list.setCurrentRow(new)
+
+    def _reset(self):
+        self._fill([t[2] for t in DEFAULT_TOOLS], set())
+        self.list.setCurrentRow(0)
+
+    def result_layout(self):
+        order = []
+        hidden = set()
+        for i in range(self.list.count()):
+            item = self.list.item(i)
+            key = item.data(Qt.ItemDataRole.UserRole)
+            order.append(key)
+            if item.checkState() != Qt.CheckState.Checked:
+                hidden.add(key)
+        return order, hidden
+
+
+OBJECT_HEIGHT_SOURCES = [
+    ("Brightness", "bright"), ("Darkness", "dark"),
+    ("Red channel", "red"), ("Green channel", "green"), ("Blue channel", "blue"),
+    ("Clear channel (transparency)", "alpha"),
+]
+
+
+def object_grid_size(width, height, cells):
+    """Number of cells across and down for a picture of this size."""
+    cols = int(max(4, min(int(cells), int(width))))
+    rows = int(max(4, min(int(cells), round(cols * height / max(1, width)))))
+    return cols, rows
+
+
+def object_height_map(rgb, cells, source="bright", alpha=None):
+    """Small grey map from the picture: one height number for each mesh corner."""
+    h, w = rgb.shape[:2]
+    cols, rows = object_grid_size(w, h, cells)
+    small = cv2.resize(np.asarray(rgb, dtype=np.uint8), (cols, rows),
+                       interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    clear = None
+    if alpha is not None:
+        clear = cv2.resize(np.asarray(alpha, dtype=np.uint8), (cols, rows),
+                           interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+    if source == "dark":
+        grey = 1.0 - small.mean(axis=2)
+    elif source == "red":
+        grey = small[:, :, 0]
+    elif source == "green":
+        grey = small[:, :, 1]
+    elif source == "blue":
+        grey = small[:, :, 2]
+    elif source == "alpha" and clear is not None and float(clear.max()) > 0.01:
+        grey = clear
+    else:
+        grey = small[:, :, 0] * 0.299 + small[:, :, 1] * 0.587 + small[:, :, 2] * 0.114
+    return np.clip(grey, 0.0, 1.0)
+
+
+def object_cut_mask(alpha, cols, rows):
+    """Cells of the picture that have paint, for the cut-out shape.
+
+    Thin lines stay. Tiny specks go. Returns None when no shape is left.
+    """
+    try:
+        clear = cv2.resize(np.asarray(alpha, dtype=np.uint8), (cols, rows),
+                           interpolation=cv2.INTER_AREA)
+    except Exception:
+        return None
+    mask = (clear >= 128).astype(np.uint8)
+    if int(mask.sum()) == 0:
+        return None
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    min_area = max(4, int(int(mask.sum()) * 0.005))
+    for label in range(1, count):
+        if int(stats[label, cv2.CC_STAT_AREA]) < min_area:
+            mask[labels == label] = 0
+    # Cells that touch only at a corner make a bad wall, so remove them.
+    for _ in range(4):
+        changed = False
+        for mi in range(rows - 1):
+            for mj in range(cols - 1):
+                a = (mask[mi, mj] and mask[mi + 1, mj + 1]
+                     and not mask[mi, mj + 1] and not mask[mi + 1, mj])
+                b = (mask[mi, mj + 1] and mask[mi + 1, mj]
+                     and not mask[mi, mj] and not mask[mi + 1, mj + 1])
+                if a:
+                    mask[mi + 1, mj + 1] = 0
+                    changed = True
+                elif b:
+                    mask[mi, mj + 1] = 0
+                    changed = True
+        if not changed:
+            break
+    if int(mask.sum()) == 0:
+        return None
+    return mask.astype(bool)
+
+
+def build_relief_mesh(rgb, cells=160, depth=20.0, width_mm=100.0, base_mm=3.0,
+                      source="bright", invert=False, close_bottom=True, flat=False,
+                      alpha=None, stretch=True, cutout=False, same_thickness=False):
+    """Make a solid relief object from a picture.
+
+    The picture becomes the top face. Walls and a flat bottom close the shape.
+    With cutout the clear parts of the picture are removed, so the object keeps
+    the outline of the picture. With same_thickness every part has the base
+    thickness: the back follows the top, and a flat plate is exactly that
+    thick. Units are millimetres.
+    Returns (vertices, faces, texture coordinates).
+    """
+    grey = object_height_map(rgb, cells, source, alpha)
+    if stretch and grey.size:
+        low, high = float(grey.min()), float(grey.max())
+        if high - low > 0.02:
+            # Share the whole depth between the lightest and the darkest spot.
+            grey = (grey - low) / (high - low)
+    if invert:
+        grey = 1.0 - grey
+    if flat:
+        # One height for the whole object: a flat slab, not a relief.
+        grey = np.ones_like(grey)
+    rows, cols = grey.shape
+    keep = None
+    if cutout and alpha is not None:
+        keep = object_cut_mask(alpha, cols, rows)
+    scale = float(width_mm) / max(1, cols)
+    height_mm = rows * scale
+    depth = max(0.0, float(depth))
+    base = max(0.0, float(base_mm))
+    # One thickness for the whole object, set by the base value.
+    shell = bool(same_thickness)
+    shell_mm = max(0.2, base)
+    verts, uvs = [], []
+
+    def top_z(i, j):
+        if shell and flat:
+            # A flat plate that is exactly one thickness tall.
+            return shell_mm
+        return base + float(grey[min(i, rows - 1), min(j, cols - 1)]) * depth
+
+    def top_index(i, j):
+        return i * (cols + 1) + j
+
+    for i in range(rows + 1):
+        for j in range(cols + 1):
+            verts.append((j * scale, i * scale, top_z(i, j)))
+            uvs.append((j / max(1, cols), 1.0 - i / max(1, rows)))
+    top_count = len(verts)
+
+    def bottom_index(i, j):
+        return top_count + i * (cols + 1) + j
+
+    for i in range(rows + 1):
+        for j in range(cols + 1):
+            z = top_z(i, j) - shell_mm if shell else 0.0
+            verts.append((j * scale, i * scale, z))
+            uvs.append((j / max(1, cols), 1.0 - i / max(1, rows)))
+
+    faces = []
+    for i in range(rows):
+        for j in range(cols):
+            if keep is not None and not keep[i, j]:
+                continue
+            a, b = top_index(i, j), top_index(i, j + 1)
+            c, d = top_index(i + 1, j + 1), top_index(i + 1, j)
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+    if close_bottom:
+        for i in range(rows):
+            for j in range(cols):
+                if keep is not None and not keep[i, j]:
+                    continue
+                a, b = bottom_index(i, j), bottom_index(i, j + 1)
+                c, d = bottom_index(i + 1, j + 1), bottom_index(i + 1, j)
+                faces.append((a, c, b))
+                faces.append((a, d, c))
+    # Walls: a vertical face at every outer edge, in both modes.
+    def wall_left(i, j):
+        faces.append((top_index(i, j), top_index(i + 1, j), bottom_index(i + 1, j)))
+        faces.append((top_index(i, j), bottom_index(i + 1, j), bottom_index(i, j)))
+
+    def wall_right(i, j):
+        faces.append((top_index(i, j + 1), bottom_index(i, j + 1), bottom_index(i + 1, j + 1)))
+        faces.append((top_index(i, j + 1), bottom_index(i + 1, j + 1), top_index(i + 1, j + 1)))
+
+    def wall_front(i, j):
+        faces.append((top_index(i, j), bottom_index(i, j), bottom_index(i, j + 1)))
+        faces.append((top_index(i, j), bottom_index(i, j + 1), top_index(i, j + 1)))
+
+    def wall_back(i, j):
+        faces.append((top_index(i + 1, j), top_index(i + 1, j + 1), bottom_index(i + 1, j + 1)))
+        faces.append((top_index(i + 1, j), bottom_index(i + 1, j + 1), bottom_index(i + 1, j)))
+
+    for i in range(rows):
+        for j in range(cols):
+            if keep is not None and not keep[i, j]:
+                continue
+            if j == 0 or (keep is not None and not keep[i, j - 1]):
+                wall_left(i, j)
+            if j == cols - 1 or (keep is not None and not keep[i, j + 1]):
+                wall_right(i, j)
+            if i == 0 or (keep is not None and not keep[i - 1, j]):
+                wall_front(i, j)
+            if i == rows - 1 or (keep is not None and not keep[i + 1, j]):
+                wall_back(i, j)
+    # Keep only the vertices that a face uses (a cut shape leaves most unused).
+    used = sorted({index for face in faces for index in face})
+    remap = {old: new for new, old in enumerate(used)}
+    verts = [verts[k] for k in used]
+    uvs = [uvs[k] for k in used]
+    faces = [(remap[a], remap[b], remap[c]) for a, b, c in faces]
+    if keep is None:
+        size = (cols * scale, height_mm)
+    else:
+        rows_used = np.where(keep.any(axis=1))[0]
+        cols_used = np.where(keep.any(axis=0))[0]
+        size = ((cols_used[-1] - cols_used[0] + 1) * scale,
+                (rows_used[-1] - rows_used[0] + 1) * scale)
+    return verts, faces, uvs, size
+
+
+def mesh_normals(verts, faces):
+    """One smooth normal for each vertex."""
+    normals = [[0.0, 0.0, 0.0] for _ in verts]
+    for face in faces:
+        a, b, c = verts[face[0]], verts[face[1]], verts[face[2]]
+        ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+        vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+        nx = uy * vz - uz * vy
+        ny = uz * vx - ux * vz
+        nz = ux * vy - uy * vx
+        length = (nx * nx + ny * ny + nz * nz) ** 0.5
+        if length < 1e-12:
+            continue
+        nx, ny, nz = nx / length, ny / length, nz / length
+        for index in face:
+            n = normals[index]
+            n[0] += nx
+            n[1] += ny
+            n[2] += nz
+    for n in normals:
+        length = (n[0] ** 2 + n[1] ** 2 + n[2] ** 2) ** 0.5 or 1.0
+        n[0] /= length
+        n[1] /= length
+        n[2] /= length
+    return normals
+
+
+def _face_normal(verts, face):
+    a, b, c = verts[face[0]], verts[face[1]], verts[face[2]]
+    ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+    vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+    nx = uy * vz - uz * vy
+    ny = uz * vx - ux * vz
+    nz = ux * vy - uy * vx
+    length = (nx * nx + ny * ny + nz * nz) ** 0.5 or 1.0
+    return (nx / length, ny / length, nz / length)
+
+
+def write_obj_file(path, verts, faces, uvs, texture_file=None,
+                   smooth=True, object_name="OmniPixel Relief"):
+    """Write a Wavefront OBJ file, with normals, texture coordinates and an MTL."""
+    base = os.path.splitext(path)[0]
+    mtl_name = os.path.basename(base) + ".mtl"
+    lines = ["# OmniPixel Studio 3D object", f"# {len(verts)} vertices, {len(faces)} faces",
+             f"mtllib {mtl_name}", f"o {object_name}"]
+    lines += [f"v {v[0]:.5f} {v[1]:.5f} {v[2]:.5f}" for v in verts]
+    lines += [f"vt {t[0]:.6f} {t[1]:.6f}" for t in uvs]
+    lines.append("usemtl picture")
+    if smooth:
+        normals = mesh_normals(verts, faces)
+        lines += [f"vn {n[0]:.5f} {n[1]:.5f} {n[2]:.5f}" for n in normals]
+        lines.append("s 1")
+        for face in faces:
+            parts = [f"{index + 1}/{index + 1}/{index + 1}" for index in face]
+            lines.append("f " + " ".join(parts))
+    else:
+        # One normal for each face keeps every corner sharp.
+        lines.append("s off")
+        for number, face in enumerate(faces, start=1):
+            n = _face_normal(verts, face)
+            lines.append(f"vn {n[0]:.5f} {n[1]:.5f} {n[2]:.5f}")
+            parts = [f"{index + 1}/{index + 1}/{number}" for index in face]
+            lines.append("f " + " ".join(parts))
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(lines) + "\n")
+    mtl = ["# OmniPixel Studio material", "newmtl picture",
+           "Ka 1.000 1.000 1.000", "Kd 1.000 1.000 1.000",
+           "Ks 0.000 0.000 0.000", "Ns 10.0", "d 1.0", "illum 1"]
+    if texture_file:
+        mtl.append(f"map_Kd {texture_file}")
+    with open(base + ".mtl", "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(mtl) + "\n")
+    return path
+
+
+def write_stl_file(path, verts, faces, name="OmniPixel Relief"):
+    """Write a binary STL mesh."""
+    with open(path, "wb") as fh:
+        fh.write(name.encode("ascii", "replace")[:80].ljust(80, b" "))
+        fh.write(struct.pack("<I", len(faces)))
+        for face in faces:
+            a, b, c = verts[face[0]], verts[face[1]], verts[face[2]]
+            ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+            nx = uy * vz - uz * vy
+            ny = uz * vx - ux * vz
+            nz = ux * vy - uy * vx
+            length = (nx * nx + ny * ny + nz * nz) ** 0.5 or 1.0
+            fh.write(struct.pack("<3f", nx / length, ny / length, nz / length))
+            for point in (a, b, c):
+                fh.write(struct.pack("<3f", point[0], point[1], point[2]))
+            fh.write(struct.pack("<H", 0))
+    return path
+
+
+class ObjectExportDialog(QDialog):
+    """Ask how the picture becomes a 3D object file."""
+
+    def __init__(self, width, height, has_clear=False, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Image to 3D Object")
+        self.setMinimumWidth(380)
+        self._has_clear = bool(has_clear)
+        self._aspect = float(height) / max(1.0, float(width))
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.combo_format = QComboBox()
+        self.combo_format.addItem("OBJ with texture (best for 3D apps)", "obj")
+        self.combo_format.addItem("STL mesh (3D printing)", "stl")
+        form.addRow("File type:", self.combo_format)
+        self.combo_source = QComboBox()
+        for label, key in OBJECT_HEIGHT_SOURCES:
+            self.combo_source.addItem(label, key)
+        self.combo_source.setToolTip("Which part of the picture becomes the height")
+        form.addRow("Height from:", self.combo_source)
+        self.spin_cells = QSpinBox()
+        self.spin_cells.setRange(16, 400)
+        self.spin_cells.setValue(160)
+        self.spin_cells.setToolTip("More cells give more detail and a larger file")
+        form.addRow("Detail (cells):", self.spin_cells)
+        self.spin_depth = QDoubleSpinBox()
+        self.spin_depth.setRange(0.0, 500.0)
+        self.spin_depth.setDecimals(2)
+        self.spin_depth.setValue(20.0)
+        self.spin_depth.setSuffix(" mm")
+        form.addRow("Height of the relief:", self.spin_depth)
+        self.spin_width = QDoubleSpinBox()
+        self.spin_width.setRange(1.0, 5000.0)
+        self.spin_width.setDecimals(2)
+        self.spin_width.setValue(100.0)
+        self.spin_width.setSuffix(" mm")
+        self.spin_width.valueChanged.connect(self._sync_size_label)
+        form.addRow("Width:", self.spin_width)
+        self.lbl_size = QLabel("")
+        self.lbl_size.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        form.addRow("", self.lbl_size)
+        self.spin_base = QDoubleSpinBox()
+        self.spin_base.setRange(0.0, 200.0)
+        self.spin_base.setDecimals(2)
+        self.spin_base.setValue(3.0)
+        self.spin_base.setSuffix(" mm")
+        self.spin_base.setToolTip("A flat floor under the relief, so the object is solid")
+        self.lbl_base = QLabel("Base thickness:")
+        form.addRow(self.lbl_base, self.spin_base)
+        self.chk_stretch = QCheckBox("Use the full height range")
+        self.chk_stretch.setChecked(True)
+        self.chk_stretch.setToolTip(
+            "Share the whole depth between the lightest and the darkest spot, "
+            "so a low-contrast picture still makes a relief")
+        form.addRow("", self.chk_stretch)
+        self.chk_flat = QCheckBox("Flat top (same height everywhere)")
+        self.chk_flat.setToolTip(
+            "The whole object has one height. The picture shows only as a texture.")
+        self.chk_flat.toggled.connect(self._sync_flat)
+        form.addRow("", self.chk_flat)
+        self.chk_same = QCheckBox("Same thickness")
+        self.chk_same.toggled.connect(self._sync_flat)
+        form.addRow("", self.chk_same)
+        self.lbl_flat_note = QLabel("")
+        self.lbl_flat_note.setWordWrap(True)
+        self.lbl_flat_note.setStyleSheet("color: #71717a; font-size: 11px;")
+        self.lbl_flat_note.setVisible(False)
+        form.addRow("", self.lbl_flat_note)
+        self.chk_cut = QCheckBox("Cut away the clear parts")
+        self.chk_cut.setToolTip(
+            "Follow the outline of the picture, so the object is the shape of "
+            "the picture and not a rectangle")
+        self.chk_cut.setChecked(self._has_clear)
+        self.chk_cut.setEnabled(self._has_clear)
+        if not self._has_clear:
+            self.chk_cut.setToolTip("This picture has no clear parts")
+        form.addRow("", self.chk_cut)
+        self.chk_invert = QCheckBox("Invert the height")
+        form.addRow("", self.chk_invert)
+        self.chk_bottom = QCheckBox("Close the bottom")
+        self.chk_bottom.setChecked(True)
+        form.addRow("", self.chk_bottom)
+        self.chk_smooth = QCheckBox("Smooth shading")
+        self.chk_smooth.setChecked(True)
+        self.chk_smooth.setToolTip(
+            "Rounded shading. Flat top objects always keep sharp edges")
+        form.addRow("", self.chk_smooth)
+        self.chk_texture = QCheckBox("Write the picture as a texture (OBJ only)")
+        self.chk_texture.setChecked(True)
+        form.addRow("", self.chk_texture)
+        layout.addLayout(form)
+        note = QLabel("The object is built from the picture you see now, at full size.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #71717a; font-size: 11px;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.combo_format.currentIndexChanged.connect(self._sync_format)
+        self.chk_cut.toggled.connect(self._sync_flat)
+        self._sync_format()
+        self._sync_flat()
+        self._sync_size_label()
+
+    def _sync_format(self):
+        is_obj = str(self.combo_format.currentData()) == "obj"
+        self.chk_texture.setEnabled(is_obj)
+        self.chk_smooth.setEnabled(is_obj)
+
+    def _sync_flat(self):
+        flat = bool(self.chk_flat.isChecked())
+        same = bool(self.chk_same.isChecked())
+        self.combo_source.setEnabled(not flat)
+        self.chk_invert.setEnabled(not flat)
+        self.chk_stretch.setEnabled(not flat)
+        if flat:
+            self.chk_stretch.setToolTip(
+                "Flat top has one height, so the height range does not matter")
+        else:
+            self.chk_stretch.setToolTip(
+                "Share the whole depth between the lightest and the darkest "
+                "spot, so a low-contrast picture still makes a relief")
+        one_plate = flat and same
+        self.spin_depth.setEnabled(not one_plate)
+        if one_plate:
+            self.spin_depth.setToolTip(
+                "The whole plate is one thickness, so the relief height is not used")
+        else:
+            self.spin_depth.setToolTip("How high the relief rises above the base")
+        self._sync_same()
+
+    def _sync_same(self):
+        on = bool(self.chk_same.isChecked())
+        self.lbl_base.setText("Thickness:" if on else "Base thickness:")
+        self.spin_base.setMinimum(0.2 if on else 0.0)
+        if on:
+            self.chk_same.setToolTip(
+                "The object has this thickness everywhere. With Flat top the "
+                "plate is exactly this thick.")
+            self.spin_base.setToolTip(
+                "Every part of the object gets this thickness. Flat top makes "
+                "a plate of this thickness. With a relief the back follows the top.")
+        else:
+            self.chk_same.setToolTip(
+                "Keep one thickness for the whole object. Flat top makes a plate "
+                "of the Thickness value. With a relief the back follows the top.")
+            self.spin_base.setToolTip(
+                "A flat floor under the relief, so the object is solid")
+        self._sync_note()
+
+    def _sync_note(self):
+        if not self.chk_flat.isChecked():
+            self.lbl_flat_note.setVisible(False)
+            return
+        if self.chk_same.isChecked():
+            thick = "The plate is as thick as the Thickness value (0.2 mm minimum)."
+        else:
+            thick = ("The thickness is the Base thickness plus the Height of "
+                     "the relief.")
+        if self.chk_cut.isChecked():
+            self.lbl_flat_note.setText(
+                "Flat top: a plate in the outline of the picture. " + thick)
+        else:
+            self.lbl_flat_note.setText(
+                "Flat top: a rectangle plate. A slicer cannot show the picture, "
+                "so it looks like a plain box. " + thick)
+        self.lbl_flat_note.setVisible(True)
+
+    def _sync_size_label(self):
+        height = self.spin_width.value() * self._aspect
+        self.lbl_size.setText(f"The object will be {self.spin_width.value():.1f} x {height:.1f} mm")
+
+    def result_values(self):
+        return {
+            "format": str(self.combo_format.currentData() or "obj"),
+            "source": str(self.combo_source.currentData() or "bright"),
+            "cells": int(self.spin_cells.value()),
+            "depth": float(self.spin_depth.value()),
+            "width": float(self.spin_width.value()),
+            "base": float(self.spin_base.value()),
+            "invert": bool(self.chk_invert.isChecked()),
+            "flat": bool(self.chk_flat.isChecked()),
+            "stretch": bool(self.chk_stretch.isChecked()),
+            "bottom": bool(self.chk_bottom.isChecked()),
+            "smooth": bool(self.chk_smooth.isChecked()),
+            "texture": bool(self.chk_texture.isChecked()),
+            "cut": bool(self.chk_cut.isChecked()) and self.chk_cut.isEnabled(),
+            "same": bool(self.chk_same.isChecked()),
+        }
+
+
+class NewAnimationDialog(QDialog):
+    """Ask for the size, frame count and rate of a new animation."""
+
+    def __init__(self, width, height, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("New Animation")
+        self.setMinimumWidth(340)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.spin_w = QSpinBox()
+        self.spin_w.setRange(8, 8192)
+        self.spin_w.setValue(int(max(8, min(8192, width))))
+        form.addRow("Width:", self.spin_w)
+        self.spin_h = QSpinBox()
+        self.spin_h.setRange(8, 8192)
+        self.spin_h.setValue(int(max(8, min(8192, height))))
+        form.addRow("Height:", self.spin_h)
+        self.spin_frames = QSpinBox()
+        self.spin_frames.setRange(1, 2000)
+        self.spin_frames.setValue(24)
+        form.addRow("Frames:", self.spin_frames)
+        self.spin_fps = QDoubleSpinBox()
+        self.spin_fps.setRange(1.0, 60.0)
+        self.spin_fps.setDecimals(2)
+        self.spin_fps.setValue(12.0)
+        form.addRow("Frames per second:", self.spin_fps)
+        self.combo_type = QComboBox()
+        for label, key in ANIMATION_EXPORT_TYPES:
+            self.combo_type.addItem(label, key)
+        self.combo_type.setToolTip("File type used when you export the animation")
+        form.addRow("File type:", self.combo_type)
+        self.chk_transparent = QCheckBox("Transparent background")
+        form.addRow("", self.chk_transparent)
+        layout.addLayout(form)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def result_values(self):
+        return (int(self.spin_w.value()), int(self.spin_h.value()),
+                int(self.spin_frames.value()), float(self.spin_fps.value()),
+                bool(self.chk_transparent.isChecked()),
+                str(self.combo_type.currentData() or "gif"))
+
+
+class DocumentState:
+    """One open project: its picture, its history and its frame mode."""
+
+    def __init__(self):
+        self.engine = None
+        self.history = []
+        self.redo_stack = []
+        self.doc_name = "Untitled"
+        self.dirty = False
+        self.selection_outline = []
+        self.zoom = 1.0
+        self.fit_mode = True
+        self.pan = QPointF(0.0, 0.0)
+        self.rotation = 0.0
+        self.frame_mode = None
+        self.frame_items = []
+        self.video_index = 0
+        self.video = None
+        self.anim = None
+        self.anim_export_type = "gif"
+        self.fps = 12.0
+        self.video_frame_version = -1
+        self.autosaved_version = -1
+        self.pen_paths = []
+        self.pen_active = -1
+        self.path_points = []
+
+    def title(self):
+        name = self.doc_name or "Untitled"
+        if len(name) > 18:
+            name = name[:17] + "…"
+        return name
+
+
+class LayerListWidget(QListWidget):
+    """A layer list with a clickable eye at the start of each row."""
+
+    eye_clicked = pyqtSignal(int)
+
+    def eye_zone_width(self, item):
+        """Width of this row's own eye mark, in pixels."""
+        marker = str(item.data(Qt.ItemDataRole.UserRole + 1) or "[👁]")
+        metrics = QFontMetrics(self.font())
+        return (metrics.horizontalAdvance(marker) +
+                metrics.horizontalAdvance(" ") + 8)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            item = self.itemAt(pos)
+            if item is not None:
+                rect = self.visualItemRect(item)
+                if rect.left() <= pos.x() <= rect.left() + self.eye_zone_width(item):
+                    index = item.data(Qt.ItemDataRole.UserRole)
+                    if index is not None:
+                        self.eye_clicked.emit(int(index))
+                        return
+        super().mousePressEvent(event)
+
+
+class OmniPixelApp(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("OmniPixel Studio — Photoshop-Class Image Editor")
+        self.resize(1560, 940)
+        self.engine = PhotoshopEngine()
+        self.sliders = {}
+        self.slider_labels = {}
+        self.checkboxes = {}
+        self.history = []
+        self.redo_stack = []
+        self.selection_outline = []
+        self.clip_layer = None
+        self.clip_patch = None
+        self._move_layer_start = None
+        self.png_filter = "PNG (*.png)"
+        self.brush_presets = [list(p) for p in BRUSH_PRESETS]
+        self.pen_mode = "Path"
+        self.recent_path = os.path.join(os.path.expanduser("~"), ".omnipixel_recent.json")
+        self.recent_files = self._load_recent()
+        self._preview_thread = None
+        self._preview_composite = None
+        self._preview_fingerprint = None
+        self._preview_job_scale = 0.0
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.timeout.connect(self._run_preview_job)
+        self._pending_preview = None
+        self._preview_cache = None
+        self.recorded_steps = []
+        self.recording = False
+        self.recent_colors = []
+        self.docs = []
+        self.current_doc = 0
+        self._syncing_tabs = False
+        self._autosaved_version = -1
+        self._doc_name = "Untitled"
+        self.autosave_path = os.path.join(os.path.expanduser("~"), ".omnipixel_autosave.omp")
+        self.autosave_meta_path = self.autosave_path + ".json"
+        self._dirty = False
+        self.tools_path = os.path.join(os.path.expanduser("~"), ".omnipixel_tools.json")
+        self.tool_order = [t[2] for t in DEFAULT_TOOLS]
+        self.tool_hidden = set()
+        self.tool_cols = 1
+        self.tool_place = "left"
+        self._tool_last_width = -1
+        self._load_tool_layout()
+        self.video = None
+        self.anim = None
+        self._thumb_cache = {}
+        self._thumb_source = None
+        self._thumb_count = -1
+        self.anim_export_type = "gif"
+        self.frame_mode = None
+        self.video_index = 0
+        self.frame_items = []
+        self.strip_move_mode = False
+        self.strip_sel = set()
+        self.strip_drag = False
+        self._strip_slot = -1
+        self._strip_press_global = None
+        self._strip_anchor = None
+        self._strip_from_selected = False
+        self._shake_phase = 0
+        self.drag_ghost = None
+        self._drop_slot = -1
+        self.hold_timer = QTimer(self)
+        self.hold_timer.setSingleShot(True)
+        self.hold_timer.setInterval(400)
+        self.hold_timer.timeout.connect(self._strip_enter_move)
+        self.shake_timer = QTimer(self)
+        self.shake_timer.setInterval(90)
+        self.shake_timer.timeout.connect(self._shake_tick)
+        self.play_timer = QTimer(self)
+        self.play_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.play_timer.timeout.connect(self._play_next)
+        self._video_slider_guard = False
+        self._video_frame_version = -1
+
+        self._setup_ui()
+        self._setup_menu()
+        self._apply_dark_theme()
+        self._update_tool_options(getattr(self.canvas, "active_tool", "brush"))
+        self._make_new_document(1280, 800)
+        self.docs = [self._capture_doc()]
+        self.current_doc = 0
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.addTab(self.docs[0].title())
+        self.tab_bar.blockSignals(False)
+        self.tab_name_timer = QTimer(self)
+        self.tab_name_timer.setInterval(400)
+        self.tab_name_timer.timeout.connect(self._sync_tab_name)
+        self.tab_name_timer.start()
+        self.update_swatches()
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setInterval(120000)
+        self.autosave_timer.timeout.connect(self._autosave)
+        self.autosave_timer.start()
+        QTimer.singleShot(900, self._check_recovery)
+
+    # ---------- UI ----------
+    def _apply_dark_theme(self):
+        self.setStyleSheet("""
+            QMainWindow, QWidget { background-color: #18181b; color: #f4f4f5;
+                font-family: 'Segoe UI', sans-serif; }
+            QMenuBar { background-color: #18181b; }
+            QMenuBar::item:selected { background-color: #27272a; }
+            QMenu { background-color: #1f1f23; border: 1px solid #3f3f46; }
+            QMenu::item:selected { background-color: #2563eb; }
+            QPushButton { background-color: #27272a; border: 1px solid #3f3f46;
+                padding: 6px 10px; border-radius: 5px; font-weight: bold; }
+            QPushButton:hover { background-color: #3f3f46; }
+            QPushButton:checked { background-color: #2563eb; border-color: #3b82f6; color: white; }
+            QPushButton#primary { background-color: #2563eb; border: none; color: white; }
+            QPushButton#primary:hover { background-color: #1d4ed8; }
+            QGroupBox { border: 1px solid #27272a; border-radius: 6px; margin-top: 10px;
+                padding-top: 8px; font-weight: bold; color: #a1a1aa; }
+            QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
+            QComboBox, QListWidget, QLineEdit, QSpinBox, QDoubleSpinBox {
+                background-color: #27272a; border: 1px solid #3f3f46; border-radius: 4px;
+                padding: 4px; }
+            QTabWidget::pane { border: 1px solid #27272a; }
+            QTabBar::tab { background: #27272a; padding: 6px 10px; }
+            QTabBar::tab:selected { background: #2563eb; }
+            QScrollArea { border: none; }
+        """)
+
+    def _setup_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root_layout = QHBoxLayout(central)
+        root_layout.setContentsMargins(4, 4, 4, 4)
+
+        # LEFT TOOL DOCK
+        tool_dock = QWidget()
+        tool_dock.setMinimumWidth(150)
+        tool_layout = QVBoxLayout(tool_dock)
+        tool_layout.setContentsMargins(2, 2, 2, 2)
+        tool_layout.setSpacing(3)
+
+        lbl_tools = QLabel("TOOLS")
+        lbl_tools.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_tools.setStyleSheet("color: #a1a1aa; font-weight: bold;")
+        tool_layout.addWidget(lbl_tools)
+
+        self.tool_group = QButtonGroup(self)
+        self.tool_group.setExclusive(True)
+        self.tool_buttons = {}
+        self.tool_buttons_box = QWidget()
+        self.tool_buttons_layout = QGridLayout(self.tool_buttons_box)
+        self.tool_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self.tool_buttons_layout.setSpacing(3)
+        for name, shortcut, key in DEFAULT_TOOLS:
+            btn = QPushButton(name)
+            btn.setIcon(make_tool_icon(key))
+            btn.setIconSize(QSize(16, 16))
+            btn.setCheckable(True)
+            btn.setMinimumHeight(28)
+            btn.setToolTip(f"{name} ({shortcut})" if shortcut else name)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.setStyleSheet("font-size: 11px; padding: 3px 4px; text-align: left;")
+            if key == "brush":
+                btn.setChecked(True)
+            btn.clicked.connect(lambda checked, k=key: self._select_tool(k))
+            self.tool_group.addButton(btn)
+            self.tool_buttons[key] = btn
+        tool_layout.addWidget(self.tool_buttons_box)
+        self._apply_tool_layout()
+
+        # Colors
+        color_row = QHBoxLayout()
+        self.btn_fg = QPushButton()
+        self.btn_fg.setFixedSize(38, 28)
+        self.btn_fg.clicked.connect(self._pick_foreground)
+        self.btn_bg = QPushButton()
+        self.btn_bg.setFixedSize(38, 28)
+        self.btn_bg.clicked.connect(self._pick_background)
+        btn_swap = QPushButton("⇄")
+        btn_swap.setFixedSize(34, 28)
+        btn_swap.clicked.connect(self._swap_colors)
+        color_row.addWidget(self.btn_fg)
+        color_row.addWidget(self.btn_bg)
+        color_row.addWidget(btn_swap)
+        tool_layout.addLayout(color_row)
+
+        swatch_row = QHBoxLayout()
+        swatch_row.setSpacing(2)
+        for rgb in ((0, 0, 0), (255, 255, 255), (229, 57, 53), (251, 140, 0),
+                    (253, 216, 53), (67, 160, 71), (30, 136, 229), (57, 73, 171),
+                    (142, 36, 170), (216, 27, 96)):
+            b = QPushButton()
+            b.setFixedSize(16, 16)
+            b.setStyleSheet(
+                f"background-color: rgb({rgb[0]}, {rgb[1]}, {rgb[2]});"
+                " border: 1px solid #3f3f46; border-radius: 3px;")
+            b.setToolTip("%02X%02X%02X" % rgb)
+            b.clicked.connect(lambda checked=False, c=rgb: self._use_swatch(c))
+            swatch_row.addWidget(b)
+        tool_layout.addLayout(swatch_row)
+
+        self.recent_row = QHBoxLayout()
+        self.recent_row.setSpacing(2)
+        self.recent_buttons = []
+        for _i in range(10):
+            b = QPushButton()
+            b.setFixedSize(16, 16)
+            b.setStyleSheet("background-color: #27272a; border: 1px dashed #3f3f46;"
+                            " border-radius: 3px;")
+            b.setEnabled(False)
+            b.clicked.connect(lambda checked=False, w=b: self._use_recent(w))
+            self.recent_row.addWidget(b)
+            self.recent_buttons.append(b)
+        tool_layout.addLayout(self.recent_row)
+
+        self.lbl_brush_size = QLabel("Size: 25px")
+        self.slider_brush = QSlider(Qt.Orientation.Horizontal)
+        self.slider_brush.setRange(1, 400)
+        self.slider_brush.setValue(25)
+        self.slider_brush.valueChanged.connect(self.set_brush_size)
+        tool_layout.addWidget(self.lbl_brush_size)
+        tool_layout.addWidget(self.slider_brush)
+
+        self.lbl_hardness = QLabel("Hardness: 80%")
+        self.slider_hardness = QSlider(Qt.Orientation.Horizontal)
+        self.slider_hardness.setRange(0, 100)
+        self.slider_hardness.setValue(80)
+        self.slider_hardness.valueChanged.connect(self._change_hardness)
+        tool_layout.addWidget(self.lbl_hardness)
+        tool_layout.addWidget(self.slider_hardness)
+
+        self.lbl_flow = QLabel("Opacity: 100%")
+        self.slider_flow = QSlider(Qt.Orientation.Horizontal)
+        self.slider_flow.setRange(1, 100)
+        self.slider_flow.setValue(100)
+        self.slider_flow.valueChanged.connect(self._change_flow)
+        tool_layout.addWidget(self.lbl_flow)
+        tool_layout.addWidget(self.slider_flow)
+
+        brush_group = QGroupBox("BRUSH PRESET")
+        brush_layout = QVBoxLayout(brush_group)
+        self.combo_preset = QComboBox()
+        self.combo_preset.setMinimumWidth(130)
+        self.combo_preset.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_preset.setMinimumContentsLength(10)
+        for preset in self.brush_presets:
+            self.combo_preset.addItem(preset[0])
+        self.combo_preset.currentIndexChanged.connect(self.apply_brush_preset)
+        brush_layout.addWidget(self.combo_preset)
+
+        brush_layout.addWidget(QLabel("Mode:"))
+        self.combo_brush_mode = QComboBox()
+        self.combo_brush_mode.addItems(BRUSH_MODES)
+        self.combo_brush_mode.setCurrentText("Normal")
+        self.combo_brush_mode.setMinimumWidth(112)
+        self.combo_brush_mode.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_brush_mode.setMinimumContentsLength(8)
+        self.combo_brush_mode.currentTextChanged.connect(self._change_brush_mode)
+        brush_layout.addWidget(self.combo_brush_mode)
+
+        self.lbl_spacing = QLabel("Spacing: 10%")
+        self.slider_spacing = QSlider(Qt.Orientation.Horizontal)
+        self.slider_spacing.setRange(1, 200)
+        self.slider_spacing.setValue(10)
+        self.slider_spacing.valueChanged.connect(self._change_spacing)
+        brush_layout.addWidget(self.lbl_spacing)
+        brush_layout.addWidget(self.slider_spacing)
+
+        self.lbl_scatter = QLabel("Scatter: 0%")
+        self.slider_scatter = QSlider(Qt.Orientation.Horizontal)
+        self.slider_scatter.setRange(0, 100)
+        self.slider_scatter.setValue(0)
+        self.slider_scatter.valueChanged.connect(self._change_scatter)
+        brush_layout.addWidget(self.lbl_scatter)
+        brush_layout.addWidget(self.slider_scatter)
+
+        self.lbl_roundness = QLabel("Roundness: 100%")
+        self.slider_roundness = QSlider(Qt.Orientation.Horizontal)
+        self.slider_roundness.setRange(10, 100)
+        self.slider_roundness.setValue(100)
+        self.slider_roundness.valueChanged.connect(self._change_roundness)
+        brush_layout.addWidget(self.lbl_roundness)
+        brush_layout.addWidget(self.slider_roundness)
+
+        self.lbl_angle = QLabel("Angle: 0 deg")
+        self.slider_angle = QSlider(Qt.Orientation.Horizontal)
+        self.slider_angle.setRange(0, 180)
+        self.slider_angle.setValue(0)
+        self.slider_angle.valueChanged.connect(self._change_angle)
+        brush_layout.addWidget(self.lbl_angle)
+        brush_layout.addWidget(self.slider_angle)
+
+        self.lbl_taper = QLabel("Taper: 0%")
+        self.slider_taper = QSlider(Qt.Orientation.Horizontal)
+        self.slider_taper.setRange(0, 100)
+        self.slider_taper.setValue(0)
+        self.slider_taper.valueChanged.connect(self._change_taper)
+        brush_layout.addWidget(self.lbl_taper)
+        brush_layout.addWidget(self.slider_taper)
+
+        self.chk_pressure = QCheckBox("Use pen pressure")
+        self.chk_pressure.toggled.connect(self._toggle_pressure)
+        brush_layout.addWidget(self.chk_pressure)
+
+        self.chk_dual = QCheckBox("Dual tip")
+        self.chk_dual.toggled.connect(self._toggle_dual)
+        brush_layout.addWidget(self.chk_dual)
+
+        self.lbl_dual_size = QLabel("Dual size: 50%")
+        self.slider_dual_size = QSlider(Qt.Orientation.Horizontal)
+        self.slider_dual_size.setRange(5, 100)
+        self.slider_dual_size.setValue(50)
+        self.slider_dual_size.valueChanged.connect(self._change_dual_size)
+        brush_layout.addWidget(self.lbl_dual_size)
+        brush_layout.addWidget(self.slider_dual_size)
+
+        self.lbl_dual_opacity = QLabel("Dual opacity: 60%")
+        self.slider_dual_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.slider_dual_opacity.setRange(5, 100)
+        self.slider_dual_opacity.setValue(60)
+        self.slider_dual_opacity.valueChanged.connect(self._change_dual_opacity)
+        brush_layout.addWidget(self.lbl_dual_opacity)
+        brush_layout.addWidget(self.slider_dual_opacity)
+
+        self.lbl_stab = QLabel("Stabilizer: 0%")
+        self.slider_stab = QSlider(Qt.Orientation.Horizontal)
+        self.slider_stab.setRange(0, 95)
+        self.slider_stab.setValue(0)
+        self.slider_stab.valueChanged.connect(self._change_stab)
+        brush_layout.addWidget(self.lbl_stab)
+        brush_layout.addWidget(self.slider_stab)
+
+        self.lbl_pcurve = QLabel("Pressure curve: 1.0")
+        self.slider_pcurve = QSlider(Qt.Orientation.Horizontal)
+        self.slider_pcurve.setRange(30, 300)
+        self.slider_pcurve.setValue(100)
+        self.slider_pcurve.valueChanged.connect(self._change_pcurve)
+        brush_layout.addWidget(self.lbl_pcurve)
+        brush_layout.addWidget(self.slider_pcurve)
+
+        btn_save_preset = QPushButton("Save Preset...")
+        btn_save_preset.clicked.connect(self.save_brush_preset)
+        brush_layout.addWidget(btn_save_preset)
+        tool_layout.addWidget(brush_group)
+
+        pen_group = QGroupBox("PEN && PATHS")
+        pen_layout = QVBoxLayout(pen_group)
+        pen_layout.addWidget(QLabel("Mode:"))
+        self.combo_pen_mode = QComboBox()
+        self.combo_pen_mode.addItems(["Path", "Shape", "Selection"])
+        self.combo_pen_mode.setMinimumWidth(112)
+        self.combo_pen_mode.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_pen_mode.setMinimumContentsLength(8)
+        self.combo_pen_mode.currentTextChanged.connect(self._change_pen_mode)
+        pen_layout.addWidget(self.combo_pen_mode)
+        self.btn_pen_color = QPushButton("Pen Color...")
+        self.btn_pen_color.setToolTip(
+            "Choose the color for the pen fill and stroke.")
+        self.btn_pen_color.clicked.connect(self._pick_pen_color)
+        pen_layout.addWidget(self.btn_pen_color)
+        btn_pen_new = QPushButton("New Path")
+        btn_pen_new.setToolTip("Finish this line and start another one.")
+        btn_pen_new.clicked.connect(self.path_new)
+        pen_layout.addWidget(btn_pen_new)
+        btn_path_sel = QPushButton("Make Selection")
+        btn_path_sel.clicked.connect(self.path_make_selection)
+        btn_path_fill = QPushButton("Fill Path")
+        btn_path_fill.clicked.connect(self.path_fill)
+        btn_path_stroke = QPushButton("Stroke Path")
+        btn_path_stroke.clicked.connect(self.path_stroke)
+        btn_path_del = QPushButton("Delete Path")
+        btn_path_del.clicked.connect(self.path_delete)
+        btn_path_del_all = QPushButton("Delete All Paths")
+        btn_path_del_all.clicked.connect(self.path_delete_all)
+        for b in (btn_path_sel, btn_path_fill, btn_path_stroke, btn_path_del,
+                  btn_path_del_all):
+            pen_layout.addWidget(b)
+        btn_pen_del_point = QPushButton("Delete Point")
+        btn_pen_del_point.setToolTip("Remove the selected pen point (Delete key)")
+        btn_pen_del_point.clicked.connect(self.pen_delete_point)
+        pen_layout.addWidget(btn_pen_del_point)
+        lbl_pen_hint = QLabel("Each line is a separate path. Press New Path or "
+                              "Enter to start another. Click a line to select it.")
+        lbl_pen_hint.setStyleSheet("color: #71717a; font-size: 10px;")
+        lbl_pen_hint.setWordWrap(True)
+        pen_layout.addWidget(lbl_pen_hint)
+        tool_layout.addWidget(pen_group)
+
+        # Options that belong to one kind of tool. They hide for other tools.
+        self.brush_option_widgets = [
+            self.lbl_brush_size, self.slider_brush, self.lbl_hardness,
+            self.slider_hardness, self.lbl_flow, self.slider_flow, brush_group]
+        self.pen_option_widgets = [pen_group]
+
+        self.combo_crop_ratio = QComboBox()
+        self.combo_crop_ratio.addItems(["Crop: Free", "Crop: 1:1", "Crop: 4:3",
+                                        "Crop: 3:2", "Crop: 16:9", "Crop: 5:4"])
+        self.combo_crop_ratio.currentTextChanged.connect(self._change_crop_ratio)
+        tool_layout.addWidget(self.combo_crop_ratio)
+
+        btn_apply_crop = QPushButton("Apply Crop")
+        btn_apply_crop.clicked.connect(self._apply_crop)
+        tool_layout.addWidget(btn_apply_crop)
+        self.crop_option_widgets = [self.combo_crop_ratio, btn_apply_crop]
+
+        btn_clear_sel = QPushButton("Deselect")
+        btn_clear_sel.clicked.connect(self._deselect)
+        tool_layout.addWidget(btn_clear_sel)
+
+        btn_magic_bg = QPushButton("Magic Cutout")
+        btn_magic_bg.setIcon(make_tool_icon("cutout"))
+        btn_magic_bg.clicked.connect(self._magic_remove_bg)
+        tool_layout.addWidget(btn_magic_bg)
+
+        btn_remove_bg = QPushButton("Remove BG...")
+        btn_remove_bg.setIcon(make_tool_icon("cutout"))
+        btn_remove_bg.clicked.connect(self.remove_background)
+        tool_layout.addWidget(btn_remove_bg)
+
+        # The two converters live in the menus, not in this panel.
+        tool_layout.addStretch()
+        tool_scroll = QScrollArea()
+        tool_scroll.setWidgetResizable(True)
+        tool_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tool_scroll.setMinimumWidth(190)
+        tool_scroll.setWidget(tool_dock)
+        tool_layout.activate()
+        self.tool_scroll = tool_scroll
+        tool_scroll.viewport().installEventFilter(self)
+
+        # The tool panel sits in a dock, so it can go left, right, bottom or float.
+        self.tool_dock_widget = QDockWidget("Tools", self)
+        self.tool_dock_widget.setObjectName("toolDock")
+        self.tool_dock_widget.setFeatures(
+            QDockWidget.DockWidgetFeature.DockWidgetMovable |
+            QDockWidget.DockWidgetFeature.DockWidgetFloatable)
+        self.tool_dock_widget.setAllowedAreas(
+            Qt.DockWidgetArea.LeftDockWidgetArea |
+            Qt.DockWidgetArea.RightDockWidgetArea |
+            Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.tool_dock_widget.setWidget(tool_scroll)
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.tool_dock_widget)
+        self._apply_tool_placement(self.tool_place, save=False)
+
+        # CENTER
+        center_layout = QVBoxLayout()
+        # One row for every top button.
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(4)
+
+        btn_open = QPushButton("Open")
+        btn_open.setToolTip("Open an image or a RAW file (Ctrl+O)")
+        btn_open.clicked.connect(self.open_image)
+        btn_new = QPushButton("New")
+        btn_new.setToolTip("Start a new blank canvas")
+        btn_new.clicked.connect(self.new_blank_canvas)
+        btn_add_layer = QPushButton("+ Layer")
+        btn_add_layer.setToolTip("Add an image as a new layer")
+        btn_add_layer.clicked.connect(self.import_image_as_layer)
+        btn_size = QPushButton("Size")
+        btn_size.setToolTip("Change the image size (Ctrl+Alt+I)")
+        btn_size.clicked.connect(self._image_size)
+        self.btn_split = QPushButton("Before/After")
+        self.btn_split.setToolTip("Show the picture before and after the edits")
+        self.btn_split.setCheckable(True)
+        self.btn_split.toggled.connect(self.toggle_split_view)
+        btn_reset = QPushButton("Reset")
+        btn_reset.setToolTip("Reset all edits")
+        btn_reset.clicked.connect(self.reset_edits)
+        btn_undo = QPushButton("Undo")
+        btn_undo.setToolTip("Undo the last change (Ctrl+Z)")
+        btn_undo.clicked.connect(self.undo)
+        btn_redo = QPushButton("Redo")
+        btn_redo.setToolTip("Redo the change (Ctrl+Shift+Z or Ctrl+Y)")
+        btn_redo.clicked.connect(self.redo)
+        btn_export = QPushButton("Export...")
+        btn_export.setObjectName("primary")
+        btn_export.clicked.connect(self.export_image)
+
+        for wid in (btn_open, btn_new, btn_add_layer, btn_size, self.btn_split,
+                    btn_reset, btn_undo, btn_redo):
+            top_bar.addWidget(wid)
+        top_bar.addStretch()
+        top_bar.addWidget(btn_export)
+        # PROJECT TABS — one tab for each open project. Tabs stay above the buttons.
+        self.tab_bar = QTabBar()
+        self.tab_bar.setExpanding(False)
+        self.tab_bar.setMovable(True)
+        self.tab_bar.setTabsClosable(True)
+        self.tab_bar.setDrawBase(False)
+        self.tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tab_bar.currentChanged.connect(self._tab_changed)
+        self.tab_bar.tabCloseRequested.connect(self.close_tab)
+        self.tab_bar.customContextMenuRequested.connect(self._tab_menu)
+        btn_new_tab = QPushButton("+")
+        btn_new_tab.setFixedWidth(36)
+        btn_new_tab.setToolTip("Start another project in a new tab")
+        btn_new_tab.clicked.connect(lambda: self.add_tab())
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(4)
+        tab_row.addWidget(self.tab_bar, stretch=1)
+        tab_row.addWidget(btn_new_tab)
+        center_layout.addLayout(tab_row)
+        center_layout.addLayout(top_bar)
+
+        self.canvas = PhotoshopCanvas(self)
+        center_layout.addWidget(self.canvas, stretch=1)
+
+        # VIDEO FRAME MODE
+        self.video_panel = QWidget()
+        panel_col = QVBoxLayout(self.video_panel)
+        panel_col.setContentsMargins(0, 0, 0, 0)
+        panel_col.setSpacing(2)
+        video_row = QHBoxLayout()
+        video_row.setContentsMargins(0, 0, 0, 0)
+        video_row.setSpacing(4)
+        btn_video_open = QPushButton("Open Video")
+        btn_video_open.setToolTip("Open a video and edit it frame by frame")
+        btn_video_open.clicked.connect(self.open_video_frames)
+        self.btn_video_play = QPushButton("Play")
+        self.btn_video_play.setToolTip("Play the frames at this frame rate")
+        self.btn_video_play.clicked.connect(self.toggle_play)
+        self.onion_combo = QComboBox()
+        for text, key in ONION_MODES:
+            self.onion_combo.addItem(text, key)
+        self.onion_combo.setToolTip(
+            "Show the frames before or after this one, faint, while you edit")
+        self.onion_combo.setMinimumWidth(200)
+        self.onion_combo.setCurrentIndex(1)
+        self.onion_combo.setItemData(
+            1, "Show the frame before this one, faint", Qt.ItemDataRole.ToolTipRole)
+        self.onion_combo.setItemData(
+            2, "Show the frames before and after this one, faint", Qt.ItemDataRole.ToolTipRole)
+        self.onion_combo.setItemData(
+            3, "As Both, with red for the frame before and green for the frame after",
+            Qt.ItemDataRole.ToolTipRole)
+        self.onion_combo.currentIndexChanged.connect(self._update_onion)
+        self.btn_frame_add = QPushButton("Add Frame")
+        self.btn_frame_add.setToolTip("Put a plain white frame after this one")
+        self.btn_frame_add.clicked.connect(self.add_frame)
+        self.btn_frame_copy = QPushButton("Copy Frame")
+        self.btn_frame_copy.setToolTip("Copy this frame and put the copy after it")
+        self.btn_frame_copy.clicked.connect(self.copy_frame)
+        self.video_slider = QSlider(Qt.Orientation.Horizontal)
+        self.video_slider.setRange(0, 0)
+        self.video_slider.setMinimumWidth(120)
+        self.video_slider.valueChanged.connect(self._video_seek)
+        self.video_label = QLabel("No video open")
+        self.video_label.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        # A fixed width stops the bar from growing when the frame number gains a digit.
+        self.video_label.setFixedWidth(170)
+        self.video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        btn_video_save = QPushButton("Save Frame...")
+        btn_video_save.setToolTip("Save the frame on the canvas as a picture")
+        btn_video_save.clicked.connect(self._video_save_frame)
+        self.video_fps = QDoubleSpinBox()
+        self.video_fps.setRange(1.0, 120.0)
+        self.video_fps.setDecimals(2)
+        self.video_fps.setSingleStep(1.0)
+        self.video_fps.setValue(24.0)
+        self.video_fps.setFixedWidth(74)
+        self.video_fps.setToolTip("Frames per second of the exported video")
+        btn_video_export = QPushButton("Export Video")
+        btn_video_export.setToolTip("Write the video again with your edited frames")
+        btn_video_export.clicked.connect(self._video_export)
+        for wid in (btn_video_open, self.btn_video_play, self.onion_combo,
+                    self.btn_frame_add, self.btn_frame_copy):
+            video_row.addWidget(wid)
+        video_row.addWidget(self.video_slider, stretch=1)
+        video_row.addWidget(self.video_label)
+        video_row.addWidget(QLabel("FPS:"))
+        video_row.addWidget(self.video_fps)
+        video_row.addWidget(btn_video_save)
+        video_row.addWidget(btn_video_export)
+        btn_video_close = QPushButton("Close")
+        btn_video_close.setToolTip("Leave the animation or video mode")
+        btn_video_close.clicked.connect(self.close_video_frames)
+        video_row.addWidget(btn_video_close)
+        panel_col.addLayout(video_row)
+
+        # Frame film strip: the frames before and after the current one.
+        self.filmstrip = QWidget()
+        strip_row = QHBoxLayout(self.filmstrip)
+        strip_row.setContentsMargins(0, 0, 0, 0)
+        strip_row.setSpacing(4)
+        strip_row.addStretch(1)
+        self.thumb_buttons = []
+        for slot in range(9):
+            thumb = QPushButton()
+            thumb.setFixedSize(86, 62)
+            thumb.setIconSize(QSize(80, 54))
+            thumb.setCheckable(True)
+            thumb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            thumb.clicked.connect(lambda checked=False, s=slot: self._filmstrip_pick(s))
+            thumb.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            thumb.customContextMenuRequested.connect(
+                lambda pos, s=slot: self._filmstrip_menu(s, pos))
+            thumb.setMouseTracking(True)
+            thumb.installEventFilter(self)
+            strip_row.addWidget(thumb)
+            self.thumb_buttons.append(thumb)
+        strip_row.addStretch(1)
+        panel_col.addWidget(self.filmstrip)
+        self.video_panel.setVisible(False)
+        center_layout.addWidget(self.video_panel)
+
+        bottom_bar = QHBoxLayout()
+        self.status_label = QLabel("Ready — Brush active. Alt+Click samples a color.")
+        self.status_label.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        self.zoom_label = QLabel("Zoom: fit")
+        self.zoom_label.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        btn_zoom_out = QPushButton("−")
+        btn_zoom_out.setFixedWidth(34)
+        btn_zoom_out.clicked.connect(lambda: self.canvas.zoom_by(1 / 1.25))
+        btn_zoom_in = QPushButton("+")
+        btn_zoom_in.setFixedWidth(34)
+        btn_zoom_in.clicked.connect(lambda: self.canvas.zoom_by(1.25))
+        btn_fit = QPushButton("Fit")
+        btn_fit.setFixedWidth(58)
+        btn_fit.clicked.connect(self.canvas.fit_to_window)
+        bottom_bar.addWidget(self.status_label, stretch=1)
+        bottom_bar.addWidget(btn_zoom_out)
+        bottom_bar.addWidget(btn_zoom_in)
+        bottom_bar.addWidget(self.zoom_label)
+        bottom_bar.addWidget(btn_fit)
+        center_layout.addLayout(bottom_bar)
+
+        root_layout.addLayout(center_layout, stretch=1)
+
+        # RIGHT PANEL
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(380)
+        panel = QWidget()
+        panel_layout = QVBoxLayout(panel)
+
+        # LAYERS
+        layer_group = QGroupBox("LAYERS && BLEND MODES")
+        layer_layout = QVBoxLayout(layer_group)
+
+        self.layer_list = LayerListWidget()
+        self.layer_list.setFixedHeight(150)
+        self.layer_list.setToolTip(
+            "Click the eye at the start of a row to show or hide that layer")
+        self.layer_list.currentRowChanged.connect(self._on_layer_selected)
+        self.layer_list.eye_clicked.connect(self._toggle_layer_from_eye)
+        layer_layout.addWidget(self.layer_list)
+
+        blend_row = QHBoxLayout()
+        self.combo_blend = QComboBox()
+        self.combo_blend.addItems(BLEND_MODES)
+        self.combo_blend.currentTextChanged.connect(self._on_blend_changed)
+        blend_row.addWidget(QLabel("Blend:"))
+        blend_row.addWidget(self.combo_blend, stretch=1)
+        layer_layout.addLayout(blend_row)
+
+        op_row = QHBoxLayout()
+        self.lbl_layer_op = QLabel("100%")
+        self.slider_layer_op = QSlider(Qt.Orientation.Horizontal)
+        self.slider_layer_op.setRange(0, 100)
+        self.slider_layer_op.setValue(100)
+        self.slider_layer_op.sliderPressed.connect(lambda: self._push_history())
+        self.slider_layer_op.valueChanged.connect(self._on_opacity_changed)
+        op_row.addWidget(QLabel("Opacity:"))
+        op_row.addWidget(self.slider_layer_op, stretch=1)
+        op_row.addWidget(self.lbl_layer_op)
+        layer_layout.addLayout(op_row)
+
+        row1 = QHBoxLayout()
+        btn_new_layer = QPushButton("+ Layer")
+        btn_new_layer.clicked.connect(self._create_blank_layer)
+        btn_dup_layer = QPushButton("Duplicate")
+        btn_dup_layer.clicked.connect(self._duplicate_layer)
+        btn_del_layer = QPushButton("Delete")
+        btn_del_layer.clicked.connect(self._delete_layer)
+        row1.addWidget(btn_new_layer)
+        row1.addWidget(btn_dup_layer)
+        row1.addWidget(btn_del_layer)
+        layer_layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        btn_vis_layer = QPushButton("Eye")
+        btn_vis_layer.clicked.connect(self._toggle_layer_visibility)
+        btn_up = QPushButton("▲")
+        btn_up.clicked.connect(lambda: self._move_layer(1))
+        btn_down = QPushButton("▼")
+        btn_down.clicked.connect(lambda: self._move_layer(-1))
+        btn_merge = QPushButton("Merge")
+        btn_merge.setToolTip("Merge Down (Ctrl+E)")
+        btn_merge.clicked.connect(self._merge_down)
+        for w in (btn_vis_layer, btn_up, btn_down, btn_merge):
+            row2.addWidget(w)
+        layer_layout.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        btn_mask = QPushButton("Mask Sel.")
+        btn_mask.setToolTip("Add a layer mask from the selection")
+        btn_mask.clicked.connect(self._add_mask)
+        btn_rm_mask = QPushButton("Drop Mask")
+        btn_rm_mask.clicked.connect(self._remove_mask)
+        btn_apply_mask = QPushButton("Apply Mask")
+        btn_apply_mask.clicked.connect(self._apply_mask)
+        for w in (btn_mask, btn_rm_mask, btn_apply_mask):
+            row3.addWidget(w)
+        layer_layout.addLayout(row3)
+
+        group_row = QHBoxLayout()
+        self.combo_group = QComboBox()
+        self.combo_group.addItem("No Group")
+        self.combo_group.currentTextChanged.connect(self._assign_group)
+        group_row.addWidget(QLabel("Group:"))
+        group_row.addWidget(self.combo_group, stretch=1)
+        btn_group_new = QPushButton("+ Group")
+        btn_group_new.clicked.connect(self._new_group)
+        group_row.addWidget(btn_group_new)
+        layer_layout.addLayout(group_row)
+
+        group_row2 = QHBoxLayout()
+        btn_group_hide = QPushButton("Hide / Show")
+        btn_group_hide.clicked.connect(self._toggle_group_visible)
+        btn_group_rename = QPushButton("Rename")
+        btn_group_rename.clicked.connect(self._rename_group)
+        btn_group_del = QPushButton("Ungroup")
+        btn_group_del.clicked.connect(self._delete_group)
+        for b in (btn_group_hide, btn_group_rename, btn_group_del):
+            group_row2.addWidget(b)
+        layer_layout.addLayout(group_row2)
+
+        self.chk_clip = QCheckBox("Clip to layer below")
+        self.chk_clip.toggled.connect(self._toggle_clip)
+        layer_layout.addWidget(self.chk_clip)
+
+        gop_row = QHBoxLayout()
+        gop_row.addWidget(QLabel("Group opacity:"))
+        self.slider_group_op = QSlider(Qt.Orientation.Horizontal)
+        self.slider_group_op.setRange(0, 100)
+        self.slider_group_op.setValue(100)
+        self.slider_group_op.valueChanged.connect(self._change_group_opacity)
+        gop_row.addWidget(self.slider_group_op, stretch=1)
+        layer_layout.addLayout(gop_row)
+
+        gblend_row = QHBoxLayout()
+        gblend_row.addWidget(QLabel("Group blend:"))
+        self.combo_group_blend = QComboBox()
+        self.combo_group_blend.addItems(BLEND_MODES)
+        self.combo_group_blend.currentTextChanged.connect(self._change_group_blend)
+        gblend_row.addWidget(self.combo_group_blend, stretch=1)
+        layer_layout.addLayout(gblend_row)
+
+        panel_layout.addWidget(layer_group)
+
+        # ADJUSTMENT TABS
+        tabs = QTabWidget()
+        tone_tab = QWidget()
+        tone_layout = QVBoxLayout(tone_tab)
+        self._add_slider(tone_layout, "Exposure", "exposure", -300, 300, 0, 0.01)
+        self._add_slider(tone_layout, "Contrast", "contrast", 20, 300, 100, 0.01)
+        self._add_slider(tone_layout, "Highlights", "highlights", -100, 100, 0, 0.01)
+        self._add_slider(tone_layout, "Shadows", "shadows", -100, 100, 0, 0.01)
+        self._add_slider(tone_layout, "Whites", "whites", -100, 100, 0, 0.01)
+        self._add_slider(tone_layout, "Blacks", "blacks", -100, 100, 0, 0.01)
+        self._add_slider(tone_layout, "Gamma", "gamma", 20, 300, 100, 0.01)
+        self._add_slider(tone_layout, "Clarity", "clarity", 0, 200, 0, 0.01)
+        tabs.addTab(tone_tab, "Tone")
+
+        color_tab = QWidget()
+        color_layout = QVBoxLayout(color_tab)
+        self._add_slider(color_layout, "Temperature", "temperature", -100, 100, 0, 0.01)
+        self._add_slider(color_layout, "Tint", "tint", -100, 100, 0, 0.01)
+        self._add_slider(color_layout, "Hue Shift", "hue", -180, 180, 0, 1)
+        self._add_slider(color_layout, "Saturation", "saturation", 0, 300, 100, 0.01)
+        self._add_slider(color_layout, "Vibrance", "vibrance", -100, 100, 0, 0.01)
+        self._add_slider(color_layout, "Lightness", "lightness", -100, 100, 0, 0.01)
+        self._add_slider(color_layout, "Dehaze", "dehaze", 0, 100, 0, 0.01)
+        tabs.addTab(color_tab, "Color")
+
+        detail_tab = QWidget()
+        detail_layout = QVBoxLayout(detail_tab)
+        self._add_slider(detail_layout, "Sharpness", "sharpness", 0, 200, 0, 0.01)
+        self._add_slider(detail_layout, "Noise Reduction", "noise_reduction", 0, 100, 0, 0.01)
+        self._add_slider(detail_layout, "Micro De-Blur", "deblur_strength", 0, 100, 0, 0.01)
+        self._add_slider(detail_layout, "Vignette", "vignette", -100, 100, 0, 0.01)
+        self._add_slider(detail_layout, "Film Grain", "grain", 0, 100, 0, 0.01)
+        self._add_slider(detail_layout, "Posterize Levels", "posterize_levels", 0, 32, 0, 1)
+        tabs.addTab(detail_tab, "Effects")
+
+        labs_tab = QWidget()
+        labs_layout = QVBoxLayout(labs_tab)
+        self._add_slider(labs_layout, "3D Relight", "relight_intensity", 0, 150, 0, 0.01)
+        self._add_slider(labs_layout, "Light X", "relight_x", 0, 100, 50, 0.01)
+        self._add_slider(labs_layout, "Light Y", "relight_y", 0, 100, 50, 0.01)
+        btn_style = QPushButton("Load 'Style DNA' Reference")
+        btn_style.clicked.connect(self.load_style_ref)
+        labs_layout.addWidget(btn_style)
+        self._add_slider(labs_layout, "Style DNA Strength", "style_dna_strength", 0, 100, 0, 0.01)
+        labs_layout.addStretch()
+        tabs.addTab(labs_tab, "Labs")
+
+        panel_layout.addWidget(tabs)
+
+        # TOGGLES
+        fx_group = QGroupBox("COLOR MODES && EXPORT MAPS")
+        fx_layout = QVBoxLayout(fx_group)
+        for key, label in (("grayscale", "Monochrome / B&W"),
+                           ("invert", "Invert Negative"),
+                           ("sepia", "Sepia Tone")):
+            cb = QCheckBox(label)
+            cb.stateChanged.connect(lambda s, k=key: self._toggle_param(k, s == 2))
+            self.checkboxes[key] = cb
+            fx_layout.addWidget(cb)
+        btn_normal = QPushButton("Export Normal Map (.PNG)")
+        btn_normal.setToolTip("Export a 3D normal map as PNG")
+        btn_normal.clicked.connect(self.export_normal_map)
+        btn_height = QPushButton("Export Height Map (.PNG)")
+        btn_height.setToolTip("Export a height / depth map as PNG")
+        btn_height.clicked.connect(self.export_height_map)
+        fx_layout.addWidget(btn_normal)
+        fx_layout.addWidget(btn_height)
+        panel_layout.addWidget(fx_group)
+
+        panel_layout.addStretch()
+        scroll.setWidget(panel)
+        panel_layout.activate()
+        scroll.setFixedWidth(min(520, max(400, panel.minimumSizeHint().width() + 26)))
+        root_layout.addWidget(scroll)
+        self.right_scroll = scroll
+        # The mouse wheel must not change the sliders, numbers or lists here.
+        self.right_wheel_guard = WheelGuard(scroll, self)
+        self._no_wheel_widgets = set()
+        for kind in (QSlider, QSpinBox, QDoubleSpinBox, QComboBox):
+            for widget in panel.findChildren(kind):
+                widget.installEventFilter(self.right_wheel_guard)
+                self._no_wheel_widgets.add(widget)
+        QTimer.singleShot(0, self._apply_tool_layout)
+
+    def _setup_menu(self):
+        bar = self.menuBar()
+
+        m_file = bar.addMenu("&File")
+        self._action(m_file, "New Canvas", self.new_blank_canvas, "Ctrl+N")
+        self._action(m_file, "Open Image / RAW...", self.open_image, "Ctrl+O")
+        self._action(m_file, "Import Image as Layer...", self.import_image_as_layer, "Ctrl+Shift+O")
+        m_file.addSeparator()
+        self.m_recent = m_file.addMenu("Open Recent")
+        self._refresh_recent_menu()
+        m_file.addSeparator()
+        self._action(m_file, "Open Project (.omp)...", self.open_project, "Ctrl+Alt+O")
+        self._action(m_file, "Save Project (.omp)...", self.save_project, "Ctrl+S")
+        m_file.addSeparator()
+        self._action(m_file, "Export As...", self.export_image, "Ctrl+Shift+E")
+        self._action(m_file, "Export Layers as PSD...", self.export_psd, "Ctrl+Shift+S")
+        self._action(m_file, "Export Normal Map...", self.export_normal_map)
+        self._action(m_file, "Export Height Map...", self.export_height_map)
+        self._action(m_file, "Image Converter...", self.open_converter, "Ctrl+Shift+C")
+        self._action(m_file, "Batch Process...", self.open_batch, "Ctrl+Alt+B")
+        m_file.addSeparator()
+        self._action(m_file, "Quit", self.close, "Ctrl+Q")
+
+        m_file = [a for a in bar.actions() if a.text() == "&File"][0].menu()
+        if m_file is not None:
+            m_file.addSeparator()
+            self._action(m_file, "New Project Tab", self.add_tab)
+            self._action(m_file, "Close This Tab", lambda: self.close_tab(self.current_doc))
+
+        m_edit = bar.addMenu("&Edit")
+        self._action(m_edit, "Undo", self.undo, "Ctrl+Z")
+        self._action(m_edit, "Redo", self.redo, "Ctrl+Shift+Z")
+        self._action(m_edit, "Redo (Ctrl+Y)", self.redo, "Ctrl+Y")
+        m_edit.addSeparator()
+        self._action(m_edit, "Cut to New Layer", self._cut_to_layer, "Ctrl+X")
+        self._action(m_edit, "Copy", lambda: self.copy_layer(), "Ctrl+C")
+        self._action(m_edit, "Paste", self.paste_layer, "Ctrl+V")
+        m_edit.addSeparator()
+        self._action(m_edit, "Fill with Foreground", self._fill_fg, "Alt+Backspace")
+        self._action(m_edit, "Fill with Background", self._fill_bg)
+        self._action(m_edit, "Content-Aware Fill", self._content_aware)
+        self._action(m_edit, "Stroke Selection...", self._stroke_selection)
+        m_edit.addSeparator()
+        self._action(m_edit, "Actions...", self.open_actions, "Ctrl+Alt+A")
+        self._action(m_edit, "Free Transform...", self._free_transform, "Ctrl+T")
+        self._action(m_edit, "Flip Layer Horizontal", lambda: self._flip_layer(True))
+        self._action(m_edit, "Flip Layer Vertical", lambda: self._flip_layer(False))
+
+        m_image = bar.addMenu("&Image")
+        m_adj = m_image.addMenu("Adjustments")
+        self._action(m_adj, "Auto Tone", lambda: self._adjust("auto_tone"), "Ctrl+Shift+L")
+        self._action(m_adj, "Auto Contrast", lambda: self._adjust("auto_contrast"))
+        self._action(m_adj, "Auto Color", lambda: self._adjust("auto_color"))
+        m_adj.addSeparator()
+        self._action(m_adj, "Brightness / Contrast...", self._brightness_contrast)
+        self._action(m_adj, "Hue / Saturation...", self._hue_sat, "Ctrl+U")
+        self._action(m_adj, "Color Balance...", self._color_balance, "Ctrl+B")
+        self._action(m_adj, "Levels...", self._levels, "Ctrl+L")
+        self._action(m_adj, "Posterize...", self._posterize_dialog)
+        self._action(m_adj, "Threshold...", self._threshold_dialog)
+        m_adj.addSeparator()
+        self._action(m_adj, "Desaturate", lambda: self._adjust("desaturate"), "Ctrl+Shift+U")
+        self._action(m_adj, "Invert", lambda: self._adjust("invert"), "Ctrl+I")
+        self._action(m_adj, "Sepia", lambda: self._adjust("sepia"))
+        m_image.addSeparator()
+        self._action(m_image, "Image Size...", self._image_size, "Ctrl+Alt+I")
+        self._action(m_image, "Canvas Size...", self._canvas_size, "Ctrl+Alt+C")
+        m_rot = m_image.addMenu("Image Rotation")
+        self._action(m_rot, "90° Clockwise", lambda: self._rotate(3))
+        self._action(m_rot, "90° Counter Clockwise", lambda: self._rotate(1))
+        self._action(m_rot, "180°", lambda: self._rotate(2))
+        m_image.addSeparator()
+        self._action(m_image, "Flip Canvas Horizontal", lambda: self._flip_canvas(True))
+        self._action(m_image, "Flip Canvas Vertical", lambda: self._flip_canvas(False))
+        self._action(m_image, "Trim Transparent Edges", self._trim)
+        self._action(m_image, "Crop to Selection", self._apply_crop)
+        m_image.addSeparator()
+        self._action(m_image, "Remove Background...", self.remove_background)
+
+        m_layer = bar.addMenu("&Layer")
+        self._action(m_layer, "New Layer", self._create_blank_layer, "Ctrl+Shift+N")
+        self._action(m_layer, "New Solid Color Layer", self._solid_layer)
+        self._action(m_layer, "Layer Style (Effects)...", self.layer_style)
+        self._action(m_layer, "Edit Text...", self.edit_text_layer)
+        self._action(m_layer, "New Group...", self._new_group)
+        self._action(m_layer, "Duplicate Layer", self._duplicate_layer, "Ctrl+J")
+        self._action(m_layer, "Delete Layer", self._delete_layer)
+        m_layer.addSeparator()
+        self._action(m_layer, "Bring Forward", lambda: self._move_layer(1), "Ctrl+]")
+        self._action(m_layer, "Send Backward", lambda: self._move_layer(-1), "Ctrl+[")
+        self._action(m_layer, "Merge Down", self._merge_down, "Ctrl+E")
+        self._action(m_layer, "Flatten Image", self._flatten)
+        m_layer.addSeparator()
+        self._action(m_layer, "Add Mask from Selection", self._add_mask)
+        self._action(m_layer, "Apply Mask", self._apply_mask)
+        self._action(m_layer, "Remove Mask", self._remove_mask)
+        self._action(m_layer, "Toggle Layer Lock", self._toggle_lock)
+        m_layer.addSeparator()
+        self._action(m_layer, "Remove Background...", self.remove_background, "Ctrl+Shift+B")
+
+        m_select = bar.addMenu("&Select")
+        self._action(m_select, "All", self._select_all, "Ctrl+A")
+        self._action(m_select, "Deselect", self._deselect, "Ctrl+D")
+        self._action(m_select, "Inverse", self._invert_selection, "Ctrl+Shift+I")
+        m_select.addSeparator()
+        self._action(m_select, "Feather...", self._feather_dialog)
+        self._action(m_select, "Grow", lambda: self._grow(4))
+        self._action(m_select, "Select Subject (AI cutout)", self._select_subject)
+        self._action(m_select, "Magic Cutout (remove BG)", self._magic_remove_bg)
+        self._action(m_select, "Remove Background... (dialog)", self.remove_background)
+
+        m_filter = bar.addMenu("F&ilter")
+        blur_menu = m_filter.addMenu("Blur")
+        self._action(blur_menu, "Gaussian Blur...", lambda: self._filter("gaussian", True))
+        self._action(blur_menu, "Box Blur...", lambda: self._filter("box", True))
+        self._action(blur_menu, "Motion Blur...", lambda: self._filter("motion", True))
+        self._action(blur_menu, "Radial / Zoom Blur...", lambda: self._filter("radial", True))
+        focus_menu = m_filter.addMenu("Sharpen")
+        self._action(focus_menu, "Unsharp Mask...", lambda: self._filter("unsharp", True))
+        self._action(focus_menu, "Sharpen", lambda: self._filter("sharpen", False))
+        self._action(focus_menu, "High Pass...", lambda: self._filter("high_pass", True))
+        self._action(focus_menu, "Edge Enhance", lambda: self._filter("edge_enhance", False))
+        noise_menu = m_filter.addMenu("Noise")
+        self._action(noise_menu, "Add Noise...", lambda: self._filter("noise", True))
+        self._action(noise_menu, "Median...", lambda: self._filter("median", True))
+        self._action(noise_menu, "Reduce Noise...", lambda: self._filter("reduce_noise", True))
+        self._action(noise_menu, "Film Grain...", lambda: self._filter("grain", True))
+        dist_menu = m_filter.addMenu("Distort")
+        self._action(dist_menu, "Ripple...", lambda: self._filter("ripple", True))
+        self._action(dist_menu, "Twirl...", lambda: self._filter("twirl", True))
+        self._action(dist_menu, "Pixelate / Mosaic...", lambda: self._filter("pixelate", True))
+        stylize_menu = m_filter.addMenu("Stylize")
+        self._action(stylize_menu, "Oil Paint...", lambda: self._filter("oil", True))
+        self._action(stylize_menu, "Cartoon...", lambda: self._filter("cartoon", True))
+        self._action(stylize_menu, "Pencil Sketch...", lambda: self._filter("sketch", True))
+        self._action(stylize_menu, "Emboss", lambda: self._filter("emboss", False))
+        self._action(stylize_menu, "Find Edges", lambda: self._filter("find_edges", False))
+        self._action(stylize_menu, "Soft Glow...", lambda: self._filter("glow", True))
+        self._action(m_filter, "Vignette...", lambda: self._filter("vignette", True))
+
+        m_view = bar.addMenu("&View")
+        self._action(m_view, "Zoom In", lambda: self.canvas.zoom_by(1.25), "Ctrl++")
+        self._action(m_view, "Zoom Out", lambda: self.canvas.zoom_by(1 / 1.25), "Ctrl+-")
+        self._action(m_view, "Fit on Screen", self.canvas.fit_to_window, "Ctrl+0")
+        self._action(m_view, "Actual Pixels (100%)", self.canvas.actual_size, "Ctrl+1")
+        self._action(m_view, "Rotate View Left", lambda: self.canvas.rotate_view(-15.0), "Ctrl+,")
+        self._action(m_view, "Rotate View Right", lambda: self.canvas.rotate_view(15.0), "Ctrl+.")
+        self._action(m_view, "Reset Rotation and Pan", self.canvas.reset_view)
+        self._action(m_view, "Clear Guides", self.canvas.clear_guides)
+        self._action(m_view, "Show Rulers", self._toggle_rulers, checkable=True, checked=True)
+        self._action(m_view, "Show Guides", self._toggle_guides, checkable=True, checked=True)
+        m_view.addSeparator()
+        self.split_action = self._action(m_view, "Before / After Split", self.toggle_split_view,
+                                         "Ctrl+\\", checkable=True)
+        self._action(m_view, "Show Transparency Checker", self._toggle_checker, checkable=True,
+                     checked=True)
+        self._action(m_view, "Show / Hide Panels", self._toggle_panels, "Tab")
+
+        m_tools = bar.addMenu("&Tools")
+        tool_menu = [
+            ("Move", "move", "V"), ("Rectangular Marquee", "marquee", "M"),
+            ("Elliptical Marquee", "ellipse", "Shift+M"), ("Lasso", "lasso", "L"),
+            ("Magic Wand", "wand", "W"), ("Pen", "pen", "P"),
+            ("Freeform Pen", "freeform_pen", "Shift+P"),
+            ("Path Select", "path_select", "A"), ("Crop", "crop", "C"),
+            ("Brush", "brush", "B"), ("Eraser", "eraser", "E"),
+            ("Magic Eraser", "magic_eraser", "Shift+E"), ("Clone Stamp", "clone", "S"),
+            ("Healing Brush", "heal", "J"), ("Smudge", "smudge", None),
+            ("Blur", "blur", None), ("Sharpen", "sharpen", None),
+            ("Dodge", "dodge", "O"), ("Burn", "burn", "Shift+O"),
+            ("Sponge", "sponge", None), ("Text", "text", "T"),
+            ("Eyedropper", "eyedropper", "I"), ("Paint Bucket", "bucket", "G"),
+            ("Gradient", "gradient", "Shift+G"), ("Line", "line", "N"),
+            ("Rectangle", "shape", "U"), ("Zoom", "zoom", "Z"), ("Hand", "pan", "H"),
+        ]
+        for label, key, shortcut in tool_menu:
+            self._action(m_tools, label,
+                         lambda checked=False, k=key: self._select_tool(k), shortcut)
+
+        m_convert = bar.addMenu("&Convert")
+        self._action(m_convert, "Image File Type Converter...", self.open_converter)
+        self._action(m_convert, "Image to 3D Object...", self.open_object_converter)
+        self._action(m_convert, "Video Style Converter...", self.open_video_converter)
+
+        m_work = bar.addMenu("&Workstation")
+        self._action(m_work, "Arrange Tools...", self.open_tool_layout)
+        m_place = m_work.addMenu("Put the Tool Panel")
+        self._place_group = QActionGroup(self)
+        self._place_group.setExclusive(True)
+        self.place_actions = {}
+        for label, key in (("On the Left", "left"), ("On the Right", "right"),
+                           ("At the Bottom", "bottom"),
+                           ("In a Floating Window", "float")):
+            act = self._action(
+                m_place, label,
+                lambda checked=False, p=key: bool(checked) and self._apply_tool_placement(p),
+                checkable=True)
+            self._place_group.addAction(act)
+            self.place_actions[key] = act
+        self._sync_place_actions()
+        self._action(m_work, "Reset Tool Layout", self.reset_tool_layout)
+        m_work.addSeparator()
+        m_anim = m_work.addMenu("Animation")
+        self._action(m_anim, "Open Animation...", self.open_animation)
+        self._action(m_anim, "New Animation...", self.new_animation)
+        self._action(m_work, "Video Mode...", self.open_video_frames)
+
+        m_help = bar.addMenu("&Help")
+        self._action(m_help, "Shortcuts & Tool Guide", self._show_help)
+        self._action(m_help, "About OmniPixel", self._show_about)
+
+    def _action(self, menu, label, slot, shortcut=None, checkable=False, checked=False):
+        act = QAction(label, self)
+        if shortcut:
+            act.setShortcut(QKeySequence(shortcut))
+        if checkable:
+            act.setCheckable(True)
+            act.setChecked(checked)
+            act.toggled.connect(slot)
+        else:
+            act.triggered.connect(slot)
+        menu.addAction(act)
+        return act
+
+    # ---------- right-click menu ----------
+    def _pick_canvas_color(self, img_pt, background=False):
+        """Take the color under a point as the foreground or background color."""
+        color = self.canvas._sample_color(img_pt)
+        if background:
+            self.canvas.bg_color = color
+        else:
+            self.canvas.brush_color = color
+        self.update_swatches()
+        self.status_label.setText(
+            f"{'Background' if background else 'Foreground'} color set to {color}")
+
+    def _set_clone_source(self, img_pt):
+        self.canvas.clone_source = img_pt
+        self.canvas.clone_offset = None
+        self.status_label.setText(f"Clone source set at {img_pt}")
+
+    def _copy_color_at(self, img_pt):
+        r, g, b = self.canvas._sample_color(img_pt)
+        QApplication.clipboard().setText(f"#{r:02x}{g:02x}{b:02x}")
+        self.status_label.setText(f"Copied color #{r:02x}{g:02x}{b:02x}.")
+
+    def _cancel_crop(self):
+        self.canvas.selection_rect = None
+        self.canvas.update()
+        self.status_label.setText("Crop box removed.")
+
+    def _clear_selection_pixels(self):
+        layer = self.engine.active_layer()
+        if self.engine.selection is None:
+            self.status_label.setText("Make a selection first.")
+            return
+        if layer is None or layer.locked:
+            self.status_label.setText("The layer is locked. Nothing was cleared.")
+            return
+        self._push_history()
+        self.engine.clear_active_pixels()
+        self.update_preview()
+        self.status_label.setText("Cleared the selected pixels.")
+
+    def _magic_erase_here(self, img_pt):
+        self._push_history()
+        self.canvas._magic_erase(img_pt)
+        self.update_preview()
+        self.status_label.setText("Erased the similar area.")
+
+    def _bucket_fill_here(self, img_pt):
+        self._push_history()
+        self.canvas._bucket_fill(img_pt)
+        self.update_preview()
+        self.status_label.setText("Filled the similar area.")
+
+    def _magic_wand_here(self, img_pt):
+        self._push_history()
+        self.engine.magic_wand_selection(img_pt[0], img_pt[1], tolerance=30)
+        self.after_selection_change()
+        self.status_label.setText("Selected the similar area.")
+
+    def build_canvas_context_menu(self, img_pt):
+        """Build the right-click menu for the picture. It follows the active tool."""
+        canvas = self.canvas
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+        menu.setMinimumWidth(250)
+        menu.setStyleSheet(
+            "QMenu::item { padding: 5px 26px 5px 26px; }"
+            "QMenu::separator { height: 1px; background: #3f3f46; margin: 4px 8px; }")
+        tool = canvas.active_tool
+        tool_label = next((t[0] for t in DEFAULT_TOOLS if t[2] == tool),
+                          tool.replace("_", " ").title())
+        layer = self.engine.active_layer()
+        count = len(self.engine.layers)
+        index = self.engine.active_layer_idx
+        has_sel = self.engine.selection is not None
+        has_clip = self.clip_layer is not None or self.clip_patch is not None
+        locked = layer is not None and layer.locked
+
+        def add(target, label, slot=None, enabled=True, tip=None):
+            act = QAction(label, menu)
+            act.setEnabled(enabled)
+            if tip:
+                act.setToolTip(tip)
+            if slot is not None:
+                act.triggered.connect(lambda _checked=False, s=slot: s())
+            target.addAction(act)
+            return act
+
+        def add_check(target, label, slot, checked, tip=None):
+            act = QAction(label, menu)
+            act.setCheckable(True)
+            act.setChecked(bool(checked))
+            if tip:
+                act.setToolTip(tip)
+            act.toggled.connect(slot)
+            target.addAction(act)
+            return act
+
+        header = QAction(f"{tool_label}  ·  {img_pt[0]}, {img_pt[1]} px", menu)
+        button = self.tool_buttons.get(tool)
+        if button is not None and not button.icon().isNull():
+            header.setIcon(button.icon())
+        header.setEnabled(False)
+        header.setToolTip("This menu changes with the active tool.")
+        menu.addAction(header)
+        menu.addSeparator()
+
+        add(menu, "Undo (Ctrl+Z)", self.undo, enabled=bool(self.history),
+            tip="Undo the last change")
+        add(menu, "Redo (Ctrl+Shift+Z)", self.redo, enabled=bool(self.redo_stack),
+            tip="Redo the last undone change")
+        menu.addSeparator()
+
+        # Clipboard and fill work the same for every tool.
+        add(menu, "Copy Selection (Ctrl+C)" if has_sel else "Copy Layer (Ctrl+C)",
+            lambda: self.copy_layer(), enabled=layer is not None,
+            tip="Copy the selected pixels. With no selection, copy the whole layer.")
+        lock_tip = "The layer is locked. Unlock it in Layer > Toggle Lock."
+        if has_sel:
+            add(menu, "Cut to New Layer (Ctrl+X)", self._cut_to_layer,
+                enabled=not locked,
+                tip=lock_tip if locked else
+                "Move the selected pixels to a new layer above this one.")
+        if has_clip:
+            add(menu, "Paste as Layer (Ctrl+V)", self.paste_layer,
+                tip="Paste the copied pixels as a new layer.")
+        add(menu, "Fill Selection with Foreground (Alt+Backspace)" if has_sel
+            else "Fill Layer with Foreground (Alt+Backspace)", self._fill_fg,
+            enabled=layer is not None and not locked,
+            tip=lock_tip if locked else
+            "Fill the selection or the layer with the foreground color.")
+        if has_sel:
+            add(menu, "Clear Selected Pixels", self._clear_selection_pixels,
+                enabled=not locked,
+                tip=lock_tip if locked else "Make the selected pixels clear.")
+        menu.addSeparator()
+
+        # The active tool decides this part.
+        section_mark = len(menu.actions())
+        if tool == "move":
+            add(menu, "Free Transform... (Ctrl+T)", self._free_transform,
+                enabled=layer is not None)
+            add(menu, "Flip Layer Horizontal", lambda: self._flip_layer(True),
+                enabled=layer is not None)
+            add(menu, "Flip Layer Vertical", lambda: self._flip_layer(False),
+                enabled=layer is not None)
+        elif tool in ("marquee", "ellipse", "lasso", "wand"):
+            if tool == "wand":
+                add(menu, "Select Similar Area Here",
+                    lambda: self._magic_wand_here(img_pt),
+                    tip="Select the area of similar color under this point.")
+            add(menu, "Select All (Ctrl+A)", self._select_all)
+            add(menu, "Deselect (Ctrl+D)", self._deselect, enabled=has_sel)
+            add(menu, "Invert Selection (Ctrl+Shift+I)", self._invert_selection)
+            add(menu, "Feather Selection...", self._feather_dialog, enabled=has_sel)
+            add(menu, "Grow Selection", lambda: self._grow(4), enabled=has_sel)
+            add(menu, "Add Mask from Selection", self._add_mask, enabled=has_sel)
+            add(menu, "Crop to Selection", self._apply_crop, enabled=has_sel)
+            if tool == "wand":
+                add(menu, "Select Subject", self._select_subject)
+        elif tool == "crop":
+            box = canvas.selection_rect is not None
+            add(menu, "Apply Crop (Enter)", self._apply_crop, enabled=box or has_sel)
+            add(menu, "Cancel Crop", self._cancel_crop, enabled=box)
+            ratio_menu = menu.addMenu("Crop Ratio")
+            for label, text in (("Free", "Crop: Free"), ("1:1", "Crop: 1:1"),
+                                ("4:3", "Crop: 4:3"), ("3:2", "Crop: 3:2"),
+                                ("16:9", "Crop: 16:9"), ("5:4", "Crop: 5:4")):
+                act = QAction(label, ratio_menu)
+                act.setCheckable(True)
+                act.setChecked(self.combo_crop_ratio.currentText() == text)
+                act.triggered.connect(
+                    lambda _checked=False, t=text: self.combo_crop_ratio.setCurrentText(t))
+                ratio_menu.addAction(act)
+        elif tool in self.BRUSH_TOOLS:
+            if tool == "magic_eraser":
+                add(menu, "Erase Similar Area Here",
+                    lambda: self._magic_erase_here(img_pt),
+                    tip="Erase the area of similar color under this point.")
+            else:
+                add(menu, "Larger Brush",
+                    lambda: self.set_brush_size(canvas.brush_size + 5),
+                    tip="Use a brush 5 px larger.")
+                add(menu, "Smaller Brush",
+                    lambda: self.set_brush_size(canvas.brush_size - 5),
+                    tip="Use a brush 5 px smaller.")
+                presets = menu.addMenu("Brush Presets")
+                for preset_index, preset in enumerate(self.brush_presets):
+                    name = str(preset[0]) if preset else f"Preset {preset_index + 1}"
+                    act = QAction(name, presets)
+                    act.triggered.connect(
+                        lambda _checked=False, i=preset_index: self.apply_brush_preset(i))
+                    presets.addAction(act)
+            if tool in ("clone", "heal"):
+                add(menu, "Set Clone Source Here",
+                    lambda: self._set_clone_source(img_pt),
+                    tip="Use this point as the clone or heal source.")
+        elif tool == "text":
+            add(menu, "Add Text Here...", lambda: canvas._add_text_at(img_pt))
+            add(menu, "Edit Text Layer...", self.edit_text_layer,
+                enabled=bool(layer is not None and layer.text_info))
+        elif tool in ("pen", "freeform_pen", "path_select"):
+            has_path = canvas.has_path()
+            add(menu, "New Path", self.path_new,
+                tip="Finish this line and start another one. The first line stays.")
+            add(menu, "Finish Path", self.path_finish,
+                enabled=bool(canvas.pen_nodes),
+                tip="Close this path. Click again to start a new line.")
+            color_act = add(menu, "Pen Color...", self._pick_pen_color,
+                            tip="Choose the color for the pen fill and stroke.")
+            swatch = QPixmap(14, 14)
+            swatch.fill(QColor(*canvas.brush_color))
+            color_act.setIcon(QIcon(swatch))
+            add(menu, "Pick Pen Color Here",
+                lambda: self._pick_canvas_color(img_pt),
+                tip="Use this pixel's color for the pen fill and stroke.")
+            add(menu, "Swap Foreground and Background", self._swap_colors)
+            add(menu, "Fill Path", self.path_fill, enabled=has_path,
+                tip="Fill the pen path with the pen color.")
+            add(menu, "Stroke Path", self.path_stroke, enabled=has_path,
+                tip="Stroke the pen path with the current brush size.")
+            add(menu, "Make Selection from Path", self.path_make_selection,
+                enabled=has_path)
+            add(menu, "Delete Path", self.path_delete, enabled=has_path)
+            add(menu, "Delete All Paths", self.path_delete_all, enabled=has_path)
+            mode_menu = menu.addMenu("Pen Mode")
+            for label in ("Path", "Shape", "Selection"):
+                act = QAction(label, mode_menu)
+                act.setCheckable(True)
+                act.setChecked(self.pen_mode == label)
+                act.triggered.connect(
+                    lambda _checked=False, t=label: self.combo_pen_mode.setCurrentText(t))
+                mode_menu.addAction(act)
+        elif tool == "eyedropper":
+            add(menu, "Swap Foreground and Background", self._swap_colors)
+            add(menu, "Copy Color as Hex", lambda: self._copy_color_at(img_pt),
+                tip="Copy this pixel's color as text, like #ff8800.")
+        elif tool == "bucket":
+            add(menu, "Fill Similar Area Here",
+                lambda: self._bucket_fill_here(img_pt),
+                tip="Fill the area of similar color under this point.")
+            add(menu, "Swap Foreground and Background", self._swap_colors)
+        elif tool in ("gradient", "shape"):
+            add(menu, "Swap Foreground and Background", self._swap_colors)
+        elif tool == "line":
+            add(menu, "Thicker Line",
+                lambda: self.set_brush_size(canvas.brush_size + 5))
+            add(menu, "Thinner Line",
+                lambda: self.set_brush_size(canvas.brush_size - 5))
+            add(menu, "Swap Foreground and Background", self._swap_colors)
+        elif tool in ("zoom", "pan"):
+            add(menu, "Zoom In", lambda: canvas.zoom_by(1.25))
+            add(menu, "Zoom Out", lambda: canvas.zoom_by(1 / 1.25))
+            add(menu, "Fit on Screen (Ctrl+0)", canvas.fit_to_window)
+            add(menu, "Actual Pixels (Ctrl+1)", canvas.actual_size)
+            add(menu, "Reset Rotation and Pan", canvas.reset_view)
+        if len(menu.actions()) > section_mark:
+            menu.addSeparator()
+
+        # These commands stay in the same place for every tool.
+        sel_menu = menu.addMenu("Select")
+        add(sel_menu, "All (Ctrl+A)", self._select_all)
+        add(sel_menu, "Deselect (Ctrl+D)", self._deselect, enabled=has_sel)
+        add(sel_menu, "Inverse (Ctrl+Shift+I)", self._invert_selection)
+        sel_menu.addSeparator()
+        add(sel_menu, "Feather Selection...", self._feather_dialog, enabled=has_sel)
+        add(sel_menu, "Grow Selection", lambda: self._grow(4), enabled=has_sel)
+        add(sel_menu, "Make Selection from Path", self.path_make_selection,
+            enabled=canvas.has_path())
+        sel_menu.addSeparator()
+        add(sel_menu, "Add Mask from Selection", self._add_mask, enabled=has_sel)
+        add(sel_menu, "Select Subject", self._select_subject)
+
+        layer_menu = menu.addMenu("Layer")
+        add(layer_menu, "New Layer (Ctrl+Shift+N)", self._create_blank_layer)
+        add(layer_menu, "Duplicate Layer (Ctrl+J)", self._duplicate_layer,
+            enabled=layer is not None)
+        add(layer_menu, "Delete Layer", self._delete_layer, enabled=count > 1)
+        layer_menu.addSeparator()
+        add(layer_menu, "Bring Forward (Ctrl+])", lambda: self._move_layer(1),
+            enabled=layer is not None and index < count - 1)
+        add(layer_menu, "Send Backward (Ctrl+[)", lambda: self._move_layer(-1),
+            enabled=layer is not None and index > 0)
+        add(layer_menu, "Merge Down (Ctrl+E)", self._merge_down,
+            enabled=layer is not None and index > 0)
+        layer_menu.addSeparator()
+        add(layer_menu, "Toggle Lock", self._toggle_lock, enabled=layer is not None)
+        add(layer_menu, "Show / Hide Layer", self._toggle_layer_visibility,
+            enabled=layer is not None)
+        layer_menu.addSeparator()
+        add(layer_menu, "Layer Style...", self.layer_style, enabled=layer is not None)
+        add(layer_menu, "Edit Text...", self.edit_text_layer,
+            enabled=bool(layer is not None and layer.text_info))
+
+        view_menu = menu.addMenu("View")
+        add(view_menu, "Zoom In", lambda: canvas.zoom_by(1.25))
+        add(view_menu, "Zoom Out", lambda: canvas.zoom_by(1 / 1.25))
+        add(view_menu, "Fit on Screen", canvas.fit_to_window)
+        add(view_menu, "Actual Pixels", canvas.actual_size)
+        add(view_menu, "Reset Rotation and Pan", canvas.reset_view)
+        view_menu.addSeparator()
+        add_check(view_menu, "Show Rulers", self._toggle_rulers, canvas.show_rulers)
+        add_check(view_menu, "Show Guides", self._toggle_guides, canvas.show_guides)
+        add_check(view_menu, "Show Transparency Checker", self._toggle_checker,
+                  canvas.show_checker)
+        add(view_menu, "Clear Guides", canvas.clear_guides)
+
+        menu.addSeparator()
+        add(menu, "Pick Foreground Color Here",
+            lambda: self._pick_canvas_color(img_pt, False),
+            tip="Use the color under this point as the foreground color.")
+        add(menu, "Pick Background Color Here",
+            lambda: self._pick_canvas_color(img_pt, True),
+            tip="Use the color under this point as the background color.")
+        return menu
+
+    def show_canvas_context_menu(self, global_pos, img_pt):
+        """Open the picture menu. It follows the tool that is active now."""
+        if not self.engine.layers or img_pt is None:
+            return
+        menu = self.build_canvas_context_menu(img_pt)
+        try:
+            menu.exec(global_pos)
+        finally:
+            menu.deleteLater()
+
+    # ---------- brush presets / pen paths ----------
+    @staticmethod
+    def _set_slider(slider, value):
+        slider.blockSignals(True)
+        slider.setValue(int(max(slider.minimum(), min(slider.maximum(), value))))
+        slider.blockSignals(False)
+
+    def apply_brush_preset(self, index):
+        if index < 0 or index >= len(self.brush_presets):
+            return
+        preset = list(self.brush_presets[index])
+        while len(preset) < 13:
+            preset.append(0)
+        (_name, size, hardness, opacity, spacing, scatter, mode,
+         roundness, angle, taper, dual_size, dual_opacity, dual_distance) = preset[:13]
+        if roundness <= 0:
+            roundness = 100
+        if dual_opacity <= 0:
+            dual_opacity = 60
+        if dual_distance <= 0:
+            dual_distance = 55
+        c = self.canvas
+        c.brush_size = int(size)
+        c.brush_hardness = float(hardness)
+        c.brush_opacity = float(opacity)
+        c.spacing = int(spacing)
+        c.scatter = int(scatter)
+        c.brush_mode = mode
+        c.brush_roundness = float(roundness) / 100.0
+        c.brush_angle = float(angle)
+        c.taper = int(taper)
+        c.dual_enabled = bool(dual_size) > 0
+        c.dual_size = int(dual_size) if dual_size else 50
+        c.dual_opacity = int(dual_opacity)
+        c.dual_distance = int(dual_distance)
+        self._set_slider(self.slider_brush, int(size))
+        self._set_slider(self.slider_hardness, int(round(hardness * 100)))
+        self._set_slider(self.slider_flow, int(round(opacity * 100)))
+        self._set_slider(self.slider_spacing, int(spacing))
+        self._set_slider(self.slider_scatter, int(scatter))
+        self._set_slider(self.slider_roundness, int(roundness))
+        self._set_slider(self.slider_angle, int(angle))
+        self._set_slider(self.slider_taper, int(taper))
+        self._set_slider(self.slider_dual_size, int(c.dual_size))
+        self._set_slider(self.slider_dual_opacity, int(dual_opacity))
+        self.lbl_brush_size.setText(f"Size: {int(size)}px")
+        self.lbl_hardness.setText(f"Hardness: {int(round(hardness * 100))}%")
+        self.lbl_flow.setText(f"Opacity: {int(round(opacity * 100))}%")
+        self.lbl_spacing.setText(f"Spacing: {int(spacing)}%")
+        self.lbl_scatter.setText(f"Scatter: {int(scatter)}%")
+        self.lbl_roundness.setText(f"Roundness: {int(roundness)}%")
+        self.lbl_angle.setText(f"Angle: {int(angle)} deg")
+        self.lbl_taper.setText(f"Taper: {int(taper)}%")
+        self.lbl_dual_size.setText(f"Dual size: {int(c.dual_size)}%")
+        self.lbl_dual_opacity.setText(f"Dual opacity: {int(dual_opacity)}%")
+        self.chk_dual.blockSignals(True)
+        self.chk_dual.setChecked(c.dual_enabled)
+        self.chk_dual.blockSignals(False)
+        self.combo_brush_mode.blockSignals(True)
+        self.combo_brush_mode.setCurrentText(mode)
+        self.combo_brush_mode.blockSignals(False)
+        self.status_label.setText(f"Brush preset: {preset[0]} (mode {mode})")
+        c.update()
+
+    def save_brush_preset(self):
+        name, ok = QInputDialog.getText(self, "Save Brush Preset", "Preset name:",
+                                        text=f"Brush {len(self.brush_presets) + 1}")
+        if not ok or not name.strip():
+            return
+        c = self.canvas
+        self.brush_presets.append([name.strip(), c.brush_size, c.brush_hardness,
+                                   c.brush_opacity, c.spacing, c.scatter, c.brush_mode,
+                                   int(round(c.brush_roundness * 100)), int(c.brush_angle),
+                                   int(c.taper),
+                                   int(c.dual_size) if c.dual_enabled else 0,
+                                   int(c.dual_opacity), int(c.dual_distance)])
+        self.combo_preset.blockSignals(True)
+        self.combo_preset.addItem(name.strip())
+        self.combo_preset.setCurrentIndex(self.combo_preset.count() - 1)
+        self.combo_preset.blockSignals(False)
+        self.status_label.setText(f"Saved brush preset: {name.strip()}")
+
+    def _change_spacing(self, val):
+        self.canvas.spacing = int(val)
+        self.lbl_spacing.setText(f"Spacing: {int(val)}%")
+
+    def _change_scatter(self, val):
+        self.canvas.scatter = int(val)
+        self.lbl_scatter.setText(f"Scatter: {int(val)}%")
+
+    def _change_brush_mode(self, text):
+        self.canvas.brush_mode = text
+
+    def _change_roundness(self, val):
+        self.canvas.brush_roundness = val / 100.0
+        self.lbl_roundness.setText(f"Roundness: {val}%")
+
+    def _change_angle(self, val):
+        self.canvas.brush_angle = float(val)
+        self.lbl_angle.setText(f"Angle: {val} deg")
+
+    def _change_taper(self, val):
+        self.canvas.taper = int(val)
+        self.lbl_taper.setText(f"Taper: {val}%")
+
+    def _toggle_pressure(self, checked):
+        self.canvas.use_pressure = bool(checked)
+        self.status_label.setText("Pen pressure is on." if checked
+                                  else "Pen pressure is off. The brush keeps one size.")
+
+    def _toggle_dual(self, checked):
+        self.canvas.dual_enabled = bool(checked)
+
+    def _change_dual_size(self, val):
+        self.canvas.dual_size = int(val)
+        self.lbl_dual_size.setText(f"Dual size: {val}%")
+
+    def _change_dual_opacity(self, val):
+        self.canvas.dual_opacity = int(val)
+        self.lbl_dual_opacity.setText(f"Dual opacity: {val}%")
+
+    def _change_dual_distance(self, val):
+        self.canvas.dual_distance = int(val)
+
+    def _change_pen_mode(self, text):
+        self.pen_mode = text
+
+    def _current_path_or_none(self):
+        pts = self.canvas.current_path_points(closed=True)
+        if len(pts) < 3:
+            QMessageBox.information(self, "Path", "Draw a path with the Pen tool first.")
+            return None
+        return pts
+
+    def path_make_selection(self):
+        pts = self._current_path_or_none()
+        if pts is None:
+            return
+        self._push_history()
+        self.engine.set_polygon_selection(pts)
+        self.after_selection_change()
+        self.canvas._remove_active_path()
+        self.status_label.setText("Path turned into a selection. "
+                                  f"{len(self.canvas.pen_paths)} path(s) still on the picture.")
+
+    def _path_layer_ready(self, action):
+        layer = self.engine.active_layer()
+        if layer is None or layer.locked:
+            self.status_label.setText(f"Path not {action}. The layer is locked.")
+            return False
+        return True
+
+    def path_fill(self):
+        pts = self._current_path_or_none()
+        if pts is None or not self._path_layer_ready("filled"):
+            return
+        self._push_history()
+        self.canvas.fill_polygon(pts)
+        self.refresh_layer_list()
+        self.update_preview()
+        self.canvas._remove_active_path()
+        self.status_label.setText("Path filled. "
+                                  f"{len(self.canvas.pen_paths)} path(s) still on the picture.")
+
+    def path_stroke(self):
+        pts = self._current_path_or_none()
+        if pts is None or not self._path_layer_ready("stroked"):
+            return
+        self._push_history()
+        self.canvas.stroke_polygon(pts, closed=True)
+        self.refresh_layer_list()
+        self.update_preview()
+        self.canvas._remove_active_path()
+        self.status_label.setText("Path stroked with the current brush size. "
+                                  f"{len(self.canvas.pen_paths)} path(s) still on the picture.")
+
+    def path_new(self):
+        self.canvas.new_pen_path()
+
+    def path_finish(self):
+        self.canvas.finish_current_path(True)
+
+    def path_delete(self):
+        self.canvas._remove_active_path()
+        self.status_label.setText("Path deleted. "
+                                  f"{len(self.canvas.pen_paths)} path(s) left.")
+
+    def path_delete_all(self):
+        self.canvas._clear_path()
+        self.status_label.setText("All pen paths deleted.")
+
+    def _toggle_panels(self):
+        dock = getattr(self, "tool_dock_widget", None)
+        panel = dock if dock is not None else self.tool_scroll
+        show = not panel.isVisible()
+        panel.setVisible(show)
+        self.right_scroll.setVisible(show)
+        self.status_label.setText("Panels shown." if show
+                                  else "Panels hidden. Press Tab to show them.")
+
+    # ---------- swatches and recent colours ----------
+    def _use_swatch(self, rgb):
+        self.canvas.brush_color = tuple(int(c) for c in rgb)
+        self.update_swatches()
+
+    def _use_recent(self, btn):
+        rgb = btn.property("rgb")
+        if rgb:
+            self._use_swatch(tuple(rgb))
+
+    def _push_recent_color(self, rgb):
+        if not hasattr(self, "recent_buttons"):
+            return
+        rgb = [int(rgb[0]), int(rgb[1]), int(rgb[2])]
+        if rgb in self.recent_colors:
+            self.recent_colors.remove(rgb)
+        self.recent_colors.insert(0, rgb)
+        self.recent_colors = self.recent_colors[:len(self.recent_buttons)]
+        for i, btn in enumerate(self.recent_buttons):
+            if i < len(self.recent_colors):
+                c = self.recent_colors[i]
+                btn.setProperty("rgb", list(c))
+                btn.setStyleSheet(
+                    f"background-color: rgb({c[0]}, {c[1]}, {c[2]});"
+                    " border: 1px solid #3f3f46; border-radius: 3px;")
+                btn.setToolTip("%02X%02X%02X" % (c[0], c[1], c[2]))
+                btn.setEnabled(True)
+            else:
+                btn.setProperty("rgb", None)
+                btn.setStyleSheet("background-color: #27272a; border: 1px dashed #3f3f46;"
+                                  " border-radius: 3px;")
+                btn.setToolTip("")
+                btn.setEnabled(False)
+
+    # ---------- brush extras ----------
+    def _change_stab(self, val):
+        self.canvas.stab_amount = int(val)
+        self.lbl_stab.setText(f"Stabilizer: {val}%")
+
+    def _change_pcurve(self, val):
+        self.canvas.pressure_curve = val / 100.0
+        self.lbl_pcurve.setText(f"Pressure curve: {val / 100.0:.2f}")
+
+    # ---------- groups ----------
+    def _refresh_group_controls(self):
+        if not hasattr(self, "combo_group"):
+            return
+        names = self.engine.group_names()
+        layer = self.engine.active_layer()
+        self.combo_group.blockSignals(True)
+        self.combo_group.clear()
+        self.combo_group.addItem("No Group")
+        for name in names:
+            self.combo_group.addItem(name)
+        current = layer.group if layer is not None and layer.group in names else "No Group"
+        self.combo_group.setCurrentText(current or "No Group")
+        self.combo_group.blockSignals(False)
+        if hasattr(self, "chk_clip"):
+            self.chk_clip.blockSignals(True)
+            self.chk_clip.setChecked(bool(layer is not None and layer.clipped))
+            self.chk_clip.blockSignals(False)
+        info = self.engine.group_info(current) if current != "No Group" else None
+        if hasattr(self, "slider_group_op"):
+            self.slider_group_op.blockSignals(True)
+            self.slider_group_op.setEnabled(info is not None)
+            self.slider_group_op.setValue(int(round(100 * (info or {}).get("opacity", 1.0))))
+            self.slider_group_op.blockSignals(False)
+            self.combo_group_blend.blockSignals(True)
+            self.combo_group_blend.setEnabled(info is not None)
+            self.combo_group_blend.setCurrentText((info or {}).get("blend", "Normal"))
+            self.combo_group_blend.blockSignals(False)
+
+    def _change_group_opacity(self, val):
+        info = self.engine.group_info(self.combo_group.currentText())
+        if info is None:
+            return
+        info["opacity"] = max(0.0, min(1.0, val / 100.0))
+        self.engine.version = getattr(self.engine, "version", 0) + 1
+        self.update_preview()
+
+    def _change_group_blend(self, text):
+        info = self.engine.group_info(self.combo_group.currentText())
+        if info is None:
+            return
+        info["blend"] = text
+        self.engine.version = getattr(self.engine, "version", 0) + 1
+        self.update_preview()
+
+    def _change_crop_ratio(self, text):
+        ratios = {"Crop: 1:1": (1, 1), "Crop: 4:3": (4, 3), "Crop: 3:2": (3, 2),
+                  "Crop: 16:9": (16, 9), "Crop: 5:4": (5, 4)}
+        self.canvas.crop_aspect = ratios.get(text)
+        if self.canvas.crop_aspect:
+            self._select_tool("crop")
+
+    def _assign_group(self, text):
+        layer = self.engine.active_layer()
+        if layer is None:
+            return
+        self._push_history()
+        layer.group = None if text in ("", "No Group") else text
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _new_group(self):
+        name, ok = QInputDialog.getText(self, "New Group", "Group name:",
+                                        text=f"Group {len(self.engine.groups) + 1}")
+        if not ok or not name.strip():
+            return
+        self._push_history()
+        created = self.engine.add_group(name.strip())
+        layer = self.engine.active_layer()
+        if layer is not None:
+            layer.group = created
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _toggle_group_visible(self):
+        info = self.engine.group_info(self.combo_group.currentText())
+        if info is None:
+            self.status_label.setText("Choose a group first.")
+            return
+        self._push_history()
+        info["visible"] = not bool(info.get("visible", True))
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _rename_group(self):
+        name = self.combo_group.currentText()
+        if self.engine.group_info(name) is None:
+            return
+        new, ok = QInputDialog.getText(self, "Rename Group", "New name:", text=name)
+        if not ok or not new.strip():
+            return
+        self._push_history()
+        self.engine.rename_group(name, new.strip())
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _delete_group(self):
+        name = self.combo_group.currentText()
+        if self.engine.group_info(name) is None:
+            return
+        self._push_history()
+        self.engine.delete_group(name)
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _toggle_clip(self, checked):
+        layer = self.engine.active_layer()
+        if layer is None:
+            return
+        self._push_history()
+        layer.clipped = bool(checked)
+        self.update_preview()
+
+    # ---------- text ----------
+    def edit_text_layer(self):
+        layer = self.engine.active_layer()
+        if layer is None or not layer.text_info:
+            QMessageBox.information(self, "Edit Text", "Select a text layer first.")
+            return
+        dlg = TextLayerDialog(layer.text_info, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._push_history()
+        self.engine.update_text_layer(layer, dlg.result_info())
+        self.refresh_layer_list()
+        self.update_preview()
+        self.status_label.setText("Text layer updated.")
+
+    # ---------- view toggles ----------
+    def _toggle_rulers(self, on):
+        self.canvas.show_rulers = bool(on)
+        self.canvas.update()
+
+    def _toggle_guides(self, on):
+        self.canvas.show_guides = bool(on)
+        self.canvas.update()
+
+    # ---------- batch ----------
+    def open_batch(self):
+        BatchDialog(self).exec()
+
+    # ---------- actions ----------
+    def open_actions(self):
+        dlg = getattr(self, "_actions_dialog", None)
+        if dlg is None:
+            dlg = ActionsDialog(self)
+            self._actions_dialog = dlg
+        dlg.refresh()
+        dlg.show()
+        dlg.raise_()
+
+    def _record(self, step):
+        if not getattr(self, "recording", False):
+            return
+        self.recorded_steps.append(step)
+        dlg = getattr(self, "_actions_dialog", None)
+        if dlg is not None:
+            dlg.refresh()
+        self.status_label.setText(f"Recorded {len(self.recorded_steps)} step(s).")
+
+    def play_actions(self, steps):
+        if not steps or not self.engine.layers:
+            return 0
+        self._push_history()
+        done = 0
+        for step in steps:
+            op = step.get("op")
+            try:
+                if op == "filter":
+                    self.engine.apply_filter_to_active(step.get("key", "gaussian"),
+                                                       float(step.get("amount", 1.0)))
+                elif op == "adjust":
+                    self.engine.adjust_active_layer(step.get("kind", "auto_tone"),
+                                                    **step.get("args", {}))
+                elif op == "rotate":
+                    self.engine.rotate_canvas(int(step.get("k", 3)))
+                elif op == "flip_canvas":
+                    self.engine.flip_canvas(bool(step.get("h", True)))
+                elif op == "flip_layer":
+                    layer = self.engine.active_layer()
+                    if layer is not None:
+                        axis = 1 if step.get("h", True) else 0
+                        layer.rgba = np.ascontiguousarray(np.flip(layer.rgba, axis))
+                        if layer.mask is not None:
+                            layer.mask = np.ascontiguousarray(np.flip(layer.mask, axis))
+                elif op == "trim":
+                    self.engine.trim()
+                else:
+                    continue
+                done += 1
+            except Exception:
+                continue
+        self.after_selection_change()
+        self.refresh_layer_list()
+        self.update_preview()
+        self.status_label.setText(f"Played {done} action step(s).")
+        return done
+
+    # ---------- autosave ----------
+    def _tab_autosave_path(self, index):
+        """Recovery file for one tab. Tab 1 uses the old name."""
+        if index <= 0:
+            return self.autosave_path
+        root, ext = os.path.splitext(self.autosave_path)
+        return f"{root}.tab{index}{ext or '.omp'}"
+
+    def _autosave_entries(self):
+        """One entry for each tab that has a recovery file."""
+        entries = []
+        for index, doc in enumerate(self.docs):
+            path = self._tab_autosave_path(index)
+            if os.path.exists(path):
+                entries.append({"index": index, "name": doc.doc_name,
+                                "file": path, "active": index == self.current_doc})
+        return entries
+
+    def _write_autosave_index(self):
+        entries = self._autosave_entries()
+        if not entries:
+            try:
+                if os.path.exists(self.autosave_meta_path):
+                    os.remove(self.autosave_meta_path)
+            except OSError:
+                pass
+            return
+        with open(self.autosave_meta_path, "w", encoding="utf-8") as fh:
+            json.dump({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "count": len(entries), "entries": entries}, fh)
+
+    def _autosave(self):
+        """Save a recovery copy of every open tab."""
+        if not self.docs or not hasattr(self, "tab_bar"):
+            return False
+        try:
+            self.docs[self.current_doc] = self._capture_doc()
+        except Exception:
+            pass
+        wrote = False
+        for index, doc in enumerate(self.docs):
+            if doc.engine is None or not doc.engine.layers:
+                continue
+            path = self._tab_autosave_path(index)
+            version = getattr(doc.engine, "version", 0)
+            if doc.autosaved_version == version and os.path.exists(path):
+                continue
+            try:
+                doc.engine.save_project(path)
+                doc.autosaved_version = version
+                if index == self.current_doc:
+                    self._autosaved_version = version
+                wrote = True
+            except Exception:
+                pass
+        try:
+            self._write_autosave_index()
+        except Exception:
+            return False
+        if wrote:
+            count = len(self._autosave_entries())
+            self.status_label.setText(f"Auto-saved {count} tab(s) for recovery.")
+            self._update_title()
+        return wrote
+
+    def _drop_autosave(self, index):
+        """Forget the recovery copy of one tab, after a real save."""
+        try:
+            path = self._tab_autosave_path(index)
+            if os.path.exists(path):
+                os.remove(path)
+            self._write_autosave_index()
+        except Exception:
+            pass
+
+    def _clear_autosave(self):
+        paths = [self.autosave_path, self.autosave_meta_path]
+        root, ext = os.path.splitext(self.autosave_path)
+        paths += glob.glob(root + ".tab*" + (ext or ".omp"))
+        for path in paths:
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                pass
+
+    def _check_recovery(self):
+        """Offer the recovery copies of the last session."""
+        entries = []
+        when = "an earlier session"
+        try:
+            with open(self.autosave_meta_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            when = data.get("time", when)
+            entries = [e for e in data.get("entries", [])
+                       if isinstance(e, dict) and os.path.exists(e.get("file", ""))]
+        except Exception:
+            entries = []
+        if not entries and os.path.exists(self.autosave_path):
+            entries = [{"name": "Auto-saved document", "file": self.autosave_path}]
+        if not entries:
+            return
+        if len(entries) == 1:
+            head = f"Found 1 auto-saved project from {when}."
+        else:
+            head = f"Found {len(entries)} auto-saved projects from {when}."
+        names = "\n".join("• " + str(e.get("name") or "Untitled")
+                          for e in entries[:6])
+        ans = QMessageBox.question(
+            self, "Recover Projects",
+            f"{head}\n\n{names}\n\nDo you want to open them in tabs?")
+        if ans == QMessageBox.StandardButton.Yes:
+            self._recover_tabs(entries)
+        self._clear_autosave()
+
+    def _recover_tabs(self, entries):
+        """Open each recovery copy in its own tab."""
+        reused = False
+        active_index = -1
+        for entry in entries:
+            path = entry.get("file", "")
+            if not path or not os.path.exists(path):
+                continue
+            if not reused and not self._dirty:
+                reused = True
+            else:
+                self.add_tab()
+            self._load_project_file(path, quiet=True,
+                                    doc_name=entry.get("name") or "Untitled")
+            self.docs[self.current_doc] = self._capture_doc()
+            self.docs[self.current_doc].dirty = False
+            self._dirty = False
+            if entry.get("active"):
+                active_index = self.current_doc
+        if 0 <= active_index < self.tab_bar.count():
+            self.tab_bar.setCurrentIndex(active_index)
+        self._sync_tab_name()
+        self._update_title()
+        self.status_label.setText(f"Recovered {self.tab_bar.count()} tab(s).")
+
+    # ---------- recent files ----------
+    def _load_recent(self):
+        try:
+            with open(self.recent_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, list):
+                return [str(p) for p in data if isinstance(p, str)][:8]
+        except Exception:
+            pass
+        return []
+
+    def _save_recent(self):
+        try:
+            with open(self.recent_path, "w", encoding="utf-8") as fh:
+                json.dump(self.recent_files[:8], fh)
+        except Exception:
+            pass
+
+    def _add_recent(self, path):
+        path = os.path.abspath(path)
+        self.recent_files = [path] + [p for p in self.recent_files if p != path]
+        self.recent_files = self.recent_files[:8]
+        self._save_recent()
+        self._refresh_recent_menu()
+
+    def _refresh_recent_menu(self):
+        menu = getattr(self, "m_recent", None)
+        if menu is None:
+            return
+        menu.clear()
+        live = [p for p in self.recent_files if os.path.exists(p)]
+        if live != self.recent_files:
+            self.recent_files = live
+        if not self.recent_files:
+            empty = menu.addAction("No recent files")
+            empty.setEnabled(False)
+            return
+        for path in self.recent_files:
+            act = menu.addAction(os.path.basename(path))
+            act.setToolTip(path)
+            act.triggered.connect(lambda checked=False, p=path: self._open_recent(p))
+        menu.addSeparator()
+        menu.addAction("Clear Recent").triggered.connect(self._clear_recent)
+
+    def _clear_recent(self):
+        self.recent_files = []
+        self._save_recent()
+        self._refresh_recent_menu()
+        self.status_label.setText("Recent file list cleared.")
+
+    def _open_recent(self, path):
+        if not os.path.exists(path):
+            QMessageBox.warning(self, "Open Recent", f"File not found:\n{path}")
+            self._refresh_recent_menu()
+            return
+        self.open_path(path)
+
+    def open_path(self, path):
+        """Open an image, a PSD or a project by path."""
+        if not path or not os.path.isfile(path):
+            return False
+        if path.lower().endswith(".omp"):
+            self._load_project_file(path)
+            return True
+        try:
+            self.engine.load_base_image(path)
+            self.engine.params = dict(DEFAULT_PARAMS)
+            self._doc_name = os.path.basename(path)
+            self.history = []
+            self.redo_stack = []
+            self.canvas._clear_path()
+            self._push_history()
+            self._sync_controls()
+            self.refresh_layer_list()
+            self.after_selection_change()
+            self.update_preview()
+            self.canvas.fit_to_window()
+            self._add_recent(path)
+            layers = len(self.engine.layers)
+            self.status_label.setText(
+                f"Opened {os.path.basename(path)} with {layers} layer(s).")
+            return True
+        except Exception as e:
+            QMessageBox.critical(self, "Load Error", f"Could not open file:\n{e}")
+            return False
+
+    def pen_delete_point(self):
+        """Delete the selected pen point, or the last one when none is selected."""
+        c = self.canvas
+        idx = c.pen_selected
+        if idx is None and c.pen_nodes:
+            idx = len(c.pen_nodes) - 1
+        if idx is None:
+            self.status_label.setText("Pen: no point to delete. Draw a path first.")
+            return
+        c.pen_delete_node(idx)
+
+    # ---------- workstation: tool layout ----------
+    def _load_tool_layout(self):
+        """Read the saved tool order and the hidden tools."""
+        keys = [t[2] for t in DEFAULT_TOOLS]
+        order = None
+        hidden = []
+        place = "left"
+        try:
+            with open(self.tools_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            order = data.get("order")
+            hidden = data.get("hidden") or []
+            place = data.get("place") or "left"
+        except Exception:
+            pass
+        if not isinstance(order, list):
+            order = list(keys)
+        order = [k for k in order if k in keys]
+        order += [k for k in keys if k not in order]
+        self.tool_order = order
+        self.tool_hidden = {k for k in hidden if k in keys}
+        self.tool_place = place if place in ("left", "right", "bottom", "float") else "left"
+
+    def _save_tool_layout(self):
+        try:
+            with open(self.tools_path, "w", encoding="utf-8") as f:
+                json.dump({"order": list(self.tool_order),
+                           "hidden": sorted(self.tool_hidden),
+                           "place": getattr(self, "tool_place", "left")}, f, indent=1)
+        except Exception:
+            pass
+
+    def _tool_available_width(self):
+        scroll = getattr(self, "tool_scroll", None)
+        if scroll is None:
+            return 0
+        return max(0, int(scroll.viewport().width()))
+
+    def _apply_tool_layout(self):
+        """Put the tool buttons in the saved order.
+
+        Short names go two in a row when the panel is wide enough;
+        a long name keeps the full width so its text is not cut.
+        """
+        layout = getattr(self, "tool_buttons_layout", None)
+        if layout is None:
+            return
+        for key, btn in self.tool_buttons.items():
+            layout.removeWidget(btn)
+            btn.setVisible(key not in self.tool_hidden)
+        available = self._tool_available_width()
+        self._tool_last_width = available
+        spacing = layout.spacing() if layout.spacing() >= 0 else 3
+        side = getattr(self, "tool_place", "left") in ("left", "right")
+        if side:
+            cols = 2 if available >= 120 else 1
+        else:
+            cols = max(1, int(getattr(self, "tool_cols", 1)))
+        half = (available - spacing) / 2.0
+        if available < 120:
+            half = 0.0
+        half -= 2
+        visible = [self.tool_buttons[key] for key in self.tool_order
+                   if key in self.tool_buttons and key not in self.tool_hidden]
+        if cols < 2 or half <= 0:
+            for row, btn in enumerate(visible):
+                layout.addWidget(btn, row, 0, 1, cols)
+            return
+        if cols != 2:
+            # Bottom panel: a plain grid of equal cells.
+            for index, btn in enumerate(visible):
+                layout.addWidget(btn, index // cols, index % cols)
+            return
+        # Freeform Pen has a long name: give it its own row at the bottom,
+        # so the panel can be narrower.
+        bottom = self.tool_buttons.get("freeform_pen")
+        if bottom is not None and "freeform_pen" in self.tool_hidden:
+            bottom = None
+        if bottom is not None:
+            visible = [btn for btn in visible if btn is not bottom]
+        # A row holds two short names, or one long name at full width.
+        row = 0
+        i = 0
+        while i < len(visible):
+            first = visible[i]
+            second = visible[i + 1] if i + 1 < len(visible) else None
+            if (second is not None and first.sizeHint().width() <= half
+                    and second.sizeHint().width() <= half):
+                layout.addWidget(first, row, 0)
+                layout.addWidget(second, row, 1)
+                i += 2
+            else:
+                layout.addWidget(first, row, 0, 1, cols)
+                i += 1
+            row += 1
+        if bottom is not None:
+            layout.addWidget(bottom, row, 0, 1, cols)
+
+    def _maybe_relayout_tools(self):
+        """Re-check the tool grid when the tool panel changes width."""
+        if abs(self._tool_available_width() - self._tool_last_width) < 2:
+            return
+        self._apply_tool_layout()
+
+    def eventFilter(self, obj, event):
+        thumbs = getattr(self, "thumb_buttons", None)
+        if thumbs and obj in thumbs:
+            handled = self._strip_event(obj, event)
+            if handled is not None:
+                return handled
+        if (event.type() == QEvent.Type.KeyPress and self.strip_move_mode
+                and event.key() == Qt.Key.Key_Escape):
+            self._strip_exit_move()
+            return True
+        scroll = getattr(self, "tool_scroll", None)
+        if (event.type() == QEvent.Type.Resize and scroll is not None
+                and obj is scroll.viewport()):
+            self._maybe_relayout_tools()
+        return super().eventFilter(obj, event)
+
+    def _sync_place_actions(self):
+        actions = getattr(self, "place_actions", None)
+        if not actions:
+            return
+        act = actions.get(getattr(self, "tool_place", "left"))
+        if act is not None:
+            act.setChecked(True)
+
+    def _apply_tool_placement(self, place, save=True):
+        """Put the tool panel on the left, right or bottom, or float it."""
+        if place not in ("left", "right", "bottom", "float"):
+            place = "left"
+        self.tool_place = place
+        self.tool_cols = 6 if place == "bottom" else 1
+        dock = getattr(self, "tool_dock_widget", None)
+        if dock is not None:
+            self._apply_tool_layout()
+            dock.setMaximumHeight(340 if place == "bottom" else 16777215)
+            if place == "float":
+                dock.setFloating(True)
+                dock.resize(270, 640)
+            else:
+                dock.setFloating(False)
+                area = {"left": Qt.DockWidgetArea.LeftDockWidgetArea,
+                        "right": Qt.DockWidgetArea.RightDockWidgetArea,
+                        "bottom": Qt.DockWidgetArea.BottomDockWidgetArea}[place]
+                self.addDockWidget(area, dock)
+            dock.show()
+            QTimer.singleShot(0, self._apply_tool_layout)
+        self._sync_place_actions()
+        if save:
+            self._save_tool_layout()
+        label = {"left": "left side", "right": "right side",
+                 "bottom": "bottom", "float": "floating window"}[place]
+        if hasattr(self, "status_label"):
+            self.status_label.setText(f"Tool panel moved to the {label}.")
+
+    def open_tool_layout(self):
+        dlg = ToolOrderDialog(self)
+        if not dlg.exec():
+            return
+        order, hidden = dlg.result_layout()
+        self.tool_order = order
+        self.tool_hidden = set(hidden)
+        self._apply_tool_layout()
+        self._save_tool_layout()
+        self.status_label.setText("Tool layout saved.")
+
+    def reset_tool_layout(self):
+        self.tool_order = [t[2] for t in DEFAULT_TOOLS]
+        self.tool_hidden = set()
+        self._apply_tool_placement("left", save=False)
+        self._save_tool_layout()
+        self.status_label.setText("Tool layout is back to the default order, on the left.")
+
+    # ---------- video frames ----------
+    def open_video_frames(self):
+        """Open a video and edit it one frame at a time."""
+        path, _ = QFileDialog.getOpenFileName(self, "Open Video for Frame Editing", "",
+                                              VIDEO_INPUT_FILTER)
+        if not path:
+            return
+        try:
+            src = VideoSource(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Video", f"Could not open the video:\n{exc}")
+            return
+        self._close_video()
+        self.video = src
+        self.frame_mode = "video"
+        self.frame_items = [("src", i) for i in range(max(1, src.count))]
+        self.video_fps.setValue(min(120.0, max(1.0, src.fps)))
+        self.video_slider.setRange(0, max(0, src.count - 1))
+        self.video_panel.setVisible(True)
+        self._video_show_frame(0)
+        self.status_label.setText(
+            f"Video mode: {os.path.basename(path)} — {src.count} frames at {src.fps:.0f} fps."
+            " Edit the frame, then press Next.")
+
+    def open_animation(self):
+        """Open an animated picture or a video and edit it one frame at a time."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Animation", "",
+            "Animations and videos (*.gif *.webp *.apng *.png *.mp4 *.mov *.avi "
+            "*.mkv *.webm *.m4v *.mpg *.mpeg *.wmv);;Animated images (*.gif *.webp *.apng "
+            "*.png);;Videos (*.mp4 *.mov *.avi *.mkv *.webm *.m4v *.mpg *.mpeg *.wmv);;"
+            "All Files (*)")
+        if not path:
+            return
+        try:
+            if os.path.splitext(path)[1].lower() in VIDEO_EXTS:
+                src = VideoSource(path)
+            else:
+                src = AnimationSource(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Animation", f"Could not open the animation:\n{exc}")
+            return
+        self._close_video()
+        self.anim = src
+        found_ext = os.path.splitext(path)[1].lower().lstrip(".")
+        self.anim_export_type = found_ext if found_ext in ANIMATION_TYPE_LABELS else "gif"
+        self.frame_mode = "animation"
+        self.frame_items = [("src", i) for i in range(max(1, src.count))]
+        self.video_fps.setValue(min(60.0, max(1.0, src.fps)))
+        self.video_slider.setRange(0, max(0, src.count - 1))
+        self.video_panel.setVisible(True)
+        self._video_show_frame(0)
+        self.status_label.setText(
+            f"Animation mode: {os.path.basename(path)} — {src.count} frames. "
+            "Edit the frame, then press Next. Export writes a new GIF.")
+
+    def new_animation(self):
+        """Start a new, empty animation."""
+        cw, ch = self.engine.canvas_size or (1280, 800)
+        dlg = NewAnimationDialog(cw, ch, self)
+        if not dlg.exec():
+            return
+        width, height, count, fps, transparent, kind = dlg.result_values()
+        self.add_tab()  # A new animation gets its own tab.
+        self._close_video()
+        self.anim = AnimationSource.blank(width, height, count, fps, transparent)
+        self.anim_export_type = kind
+        self.frame_mode = "animation"
+        self.frame_items = [("src", i) for i in range(max(1, count))]
+        self.video_fps.setValue(min(60.0, max(1.0, fps)))
+        self.video_slider.setRange(0, max(0, count - 1))
+        self.video_panel.setVisible(True)
+        self._video_show_frame(0)
+        self.status_label.setText(
+            f"New animation: {width} x {height}, {count} frames at {fps:.1f} fps "
+            f"(.{kind}). Paint on the frame, then press Next.")
+        self._sync_tab_name()
+
+    def close_video_frames(self):
+        self._close_video()
+        self.status_label.setText("Frame mode closed.")
+
+    def _close_video(self):
+        self.stop_play()
+        if getattr(self, "strip_move_mode", False):
+            self._strip_exit_move()
+        if self.video is not None:
+            self.video.close()
+        if self.anim is not None:
+            self.anim.close()
+        self.video = None
+        self.anim = None
+        self.frame_mode = None
+        self.frame_items = []
+        self._thumb_cache = {}
+        self._thumb_source = None
+        self._video_frame_version = -1
+        if getattr(self, "canvas", None) is not None:
+            self.canvas.onion_pixmaps = []
+        if hasattr(self, "video_panel"):
+            self.video_panel.setVisible(False)
+
+    def _frame_source(self):
+        """The video or animation that the frame bar is working on."""
+        return self.video if self.video is not None else self.anim
+
+    def _update_onion(self):
+        """Draw the frames around this one, faint, over this picture."""
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return
+        canvas.onion_pixmaps = []
+        combo = getattr(self, "onion_combo", None)
+        mode = combo.currentData() if combo is not None else "off"
+        if (mode in (None, "off") or self._frame_source() is None
+                or not self.frame_items):
+            canvas.update()
+            return
+        here = self._frame_rgb_at(self.video_index)
+        steps = (-1,) if mode == "before" else (-1, 1)
+        tinted = mode == "tint"
+        parts = []
+        for step in steps:
+            other = self.video_index + step
+            if not 0 <= other < self._frame_count():
+                continue
+            ghost = self._frame_rgb_at(other)
+            if ghost is None:
+                continue
+            if here is not None and here.shape == ghost.shape:
+                # Keep the neighbour only where it differs from this frame.
+                diff = np.abs(ghost.astype(np.int16) - here.astype(np.int16)).max(axis=2)
+                mask = np.clip((diff.astype(np.float32) - 8.0) / 24.0, 0.0, 1.0)
+            else:
+                mask = np.ones(ghost.shape[:2], np.float32)
+            tint = None
+            if tinted:
+                # Red for the frame before, green for the frame after.
+                tint = (232, 64, 64) if step < 0 else (64, 208, 112)
+            parts.append((ghost.astype(np.float32), mask, tint))
+        if not parts:
+            canvas.update()
+            return
+        h, w = parts[0][0].shape[:2]
+        colour = parts[0][0].copy()
+        if parts[0][2] is not None:
+            colour[:] = parts[0][2]
+        alpha = parts[0][1].copy()
+        if len(parts) > 1:
+            # Take the stronger mark of the two neighbours, not both at once.
+            stronger = parts[1][1] > alpha
+            nxt = parts[1][0] if parts[1][2] is None else np.full_like(parts[1][0], parts[1][2])
+            colour[stronger] = nxt[stronger]
+            alpha = np.maximum(alpha, parts[1][1])
+        rgba = np.empty((h, w, 4), np.uint8)
+        rgba[:, :, :3] = np.clip(colour, 0, 255).astype(np.uint8)
+        rgba[:, :, 3] = (alpha * 255.0).astype(np.uint8)
+        qimg = QImage(rgba.data, w, h, 4 * w, QImage.Format.Format_RGBA8888).copy()
+        canvas.onion_pixmaps.append((QPixmap.fromImage(qimg), 0.4))
+        canvas.update()
+
+    def _frame_count(self):
+        return len(self.frame_items)
+
+    def _frame_rgba_at(self, index):
+        """RGBA picture of a frame slot. Slots hold a file frame or a new picture."""
+        if index < 0 or index >= len(self.frame_items):
+            return None
+        kind, value = self.frame_items[index]
+        if kind == "img":
+            rgba = np.ones(value.shape[:2] + (4,), np.float32)
+            rgba[:, :, :3] = value.astype(np.float32) / 255.0
+            return rgba
+        src = self._frame_source()
+        if src is None:
+            return None
+        return src.frame_rgba(int(value))
+
+    def _frame_rgb_at(self, index):
+        """uint8 RGB picture of a frame slot."""
+        if index < 0 or index >= len(self.frame_items):
+            return None
+        kind, value = self.frame_items[index]
+        if kind == "img":
+            return value
+        rgba = self._frame_rgba_at(index)
+        if rgba is None:
+            return None
+        return np.clip(rgba[:, :, :3] * 255.0, 0, 255).astype(np.uint8)
+
+    def _video_show_frame(self, index):
+        """Put one frame on the canvas as its own picture."""
+        src = self._frame_source()
+        if src is None or not self.frame_items:
+            return
+        last = max(0, self._frame_count() - 1)
+        index = max(0, min(last, int(index)))
+        rgba = self._frame_rgba_at(index)
+        if rgba is None:
+            self.status_label.setText("Could not read that frame.")
+            return
+        self.video_index = index
+        h, w = rgba.shape[:2]
+        self.engine.canvas_size = (w, h)
+        self.engine.layers = [Layer(f"Frame {index + 1}", rgba)]
+        self.engine.active_layer_idx = 0
+        self.engine.selection = None
+        self.history = []
+        self.redo_stack = []
+        self._doc_name = f"{os.path.basename(getattr(src, 'path', '') or 'Animation')} frame {index + 1}"
+        self._video_frame_version = getattr(self.engine, "version", 0)
+        self._sync_controls()
+        self.refresh_layer_list()
+        self.after_selection_change()
+        self.update_preview(0)
+        self.canvas.fit_to_window()
+        self._video_slider_guard = True
+        self.video_slider.setValue(index)
+        self._video_slider_guard = False
+        self.video_label.setText(f"Frame {index + 1} / {self._frame_count()}")
+        self.video_panel.setVisible(True)
+        self._update_filmstrip()
+        self._update_onion()
+
+    def video_step(self, step):
+        """Move to another frame. The edit stays with the frame you leave."""
+        if self._frame_source() is None:
+            return
+        self.stop_play()
+        self._video_keep()
+        self._video_show_frame(self.video_index + int(step))
+
+    def toggle_play(self):
+        """Play the frames at the frame rate, or stop the playback."""
+        if self._frame_source() is None or not self.frame_items:
+            return
+        if self.play_timer.isActive():
+            self.stop_play()
+            return
+        fps = float(self.video_fps.value()) or 12.0
+        fps = max(1.0, min(60.0, fps))
+        self._video_keep()
+        self.play_timer.start(max(16, int(round(1000.0 / fps))))
+        self.btn_video_play.setText("Stop")
+        self.btn_video_play.setToolTip("Stop the playback")
+        self.status_label.setText(f"Playing {self._frame_count()} frames at {fps:.2f} fps.")
+
+    def stop_play(self):
+        timer = getattr(self, "play_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        if getattr(self, "btn_video_play", None) is not None:
+            self.btn_video_play.setText("Play")
+            self.btn_video_play.setToolTip("Play the frames at this frame rate")
+
+    def _play_next(self):
+        """Show the next frame while playing."""
+        if self._frame_source() is None or not self.frame_items:
+            self.stop_play()
+            return
+        nxt = self.video_index + 1
+        if nxt >= self._frame_count():
+            nxt = 0
+        self._video_keep()
+        self._video_show_frame(nxt)
+
+    def _video_seek(self, value):
+        if self._frame_source() is None or self._video_slider_guard:
+            return
+        if int(value) == self.video_index:
+            return
+        self.stop_play()
+        self._video_keep()
+        self._video_show_frame(int(value))
+
+    def _frame_thumb(self, index):
+        """Small picture of one frame, kept for the film strip."""
+        if self._frame_source() is None or index < 0 or index >= self._frame_count():
+            return None
+        cached = self._thumb_cache.get(index)
+        if cached is not None:
+            return cached
+        arr = self._frame_rgb_at(index)
+        if arr is None:
+            return None
+        pix = self._numpy_to_pixmap(np.ascontiguousarray(arr))
+        pix = pix.scaled(80, 54, Qt.AspectRatioMode.KeepAspectRatio,
+                         Qt.TransformationMode.SmoothTransformation)
+        self._thumb_cache[index] = pix
+        return pix
+
+    def _update_filmstrip(self):
+        """Show the frames around the current one, current frame in the middle."""
+        src = self._frame_source()
+        if src is None or not getattr(self, "thumb_buttons", None):
+            return
+        if self._thumb_source is not src or self._thumb_count != self._frame_count():
+            self._thumb_cache = {}
+            self._thumb_source = src
+            self._thumb_count = self._frame_count()
+        centre = len(self.thumb_buttons) // 2
+        for slot, thumb in enumerate(self.thumb_buttons):
+            index = self.video_index - centre + slot
+            inside = 0 <= index < self._frame_count()
+            pix = self._frame_thumb(index) if inside else None
+            thumb.setProperty("base_pix", pix if pix is not None else QPixmap())
+            if not self.strip_move_mode:
+                thumb.setIcon(QIcon(pix) if pix is not None else QIcon())
+            thumb.setEnabled(inside)
+            thumb.setChecked(index == self.video_index)
+            thumb.setToolTip(f"Frame {index + 1}" if inside else "")
+        self._strip_refresh_selection()
+
+    def _filmstrip_pick(self, slot):
+        """Jump to the frame shown in that film strip slot."""
+        src = self._frame_source()
+        if src is None:
+            return
+        centre = len(self.thumb_buttons) // 2
+        target = self.video_index - centre + slot
+        if target < 0 or target >= self._frame_count() or target == self.video_index:
+            return
+        self.stop_play()
+        self._video_keep()
+        self._video_show_frame(target)
+
+    def _slot_to_frame(self, slot):
+        """Frame shown in a strip slot, or None if the slot is empty."""
+        if slot is None or slot < 0 or not self.thumb_buttons:
+            return None
+        centre = len(self.thumb_buttons) // 2
+        index = self.video_index - centre + slot
+        if 0 <= index < self._frame_count():
+            return index
+        return None
+
+    def _strip_slot_at_global(self, here):
+        """Strip slot that covers one screen point, or -1."""
+        for slot, thumb in enumerate(getattr(self, "thumb_buttons", [])):
+            if thumb.isVisible() and thumb.rect().contains(thumb.mapFromGlobal(here)):
+                return slot
+        return -1
+
+    def _strip_event(self, thumb, event):
+        """Press, hold and drag on a film strip frame. None means: let it pass."""
+        kind = event.type()
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            slot = self.thumb_buttons.index(thumb)
+            index = self._slot_to_frame(slot)
+            if index is None:
+                return None
+            self._strip_slot = slot
+            self._strip_anchor = index
+            self._strip_press_global = event.globalPosition().toPoint()
+            self.strip_drag = False
+            self._strip_from_selected = (self.strip_move_mode
+                                         and index in self.strip_sel)
+            if not self.strip_move_mode:
+                self.hold_timer.start()
+            return True if self.strip_move_mode else None
+        if kind == QEvent.Type.MouseMove and self._strip_press_global is not None:
+            if not self.strip_move_mode:
+                self.hold_timer.stop()
+                return None
+            here = event.globalPosition().toPoint()
+            if (here - self._strip_press_global).manhattanLength() >= 10:
+                self.strip_drag = True
+            if self.strip_drag and not self._strip_from_selected:
+                target = self._slot_to_frame(self._strip_slot_at_global(here))
+                if target is not None and self._strip_anchor is not None:
+                    low, high = sorted((self._strip_anchor, target))
+                    self.strip_sel = set(range(low, high + 1))
+                    self._strip_refresh_selection()
+            elif self.strip_drag:
+                # The chosen frames follow the mouse until they are dropped.
+                self._strip_carry(here)
+            return True
+        if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self.hold_timer.stop()
+            pressed = self._strip_slot
+            dragged = self.strip_drag
+            just_held = getattr(self, "_strip_just_held", False)
+            self._strip_just_held = False
+            self._strip_press_global = None
+            self.strip_drag = False
+            if not self.strip_move_mode:
+                return None
+            slot = self._strip_slot_at_global(event.globalPosition().toPoint())
+            self._strip_drop_carry()
+            if dragged and self._strip_from_selected and slot >= 0:
+                self._strip_reorder(self._slot_to_frame(slot))
+            elif not dragged and not just_held:
+                index = self._slot_to_frame(pressed)
+                if index is not None:
+                    if index in self.strip_sel:
+                        self.strip_sel.discard(index)
+                    else:
+                        self.strip_sel.add(index)
+                    self._strip_refresh_selection()
+                    if not self.strip_sel:
+                        self._strip_exit_move()
+            return True
+        return None
+
+    def _strip_enter_move(self):
+        """After a long press: moving mode with a small shake."""
+        self.hold_timer.stop()
+        if self._frame_source() is None or not self.frame_items:
+            return
+        self.stop_play()
+        self.strip_move_mode = True
+        self._strip_just_held = True
+        index = self._slot_to_frame(self._strip_slot)
+        if index is not None:
+            self.strip_sel = {index}
+        self._strip_anchor = index
+        self._strip_refresh_selection()
+        self.shake_timer.start()
+        # Escape leaves moving mode while it is on.
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._esc_shortcut.activated.connect(self._strip_exit_move)
+        self.status_label.setText(
+            "Move mode: drag a chosen frame to move it, drag over other frames to pick more, "
+            "Esc to stop.")
+
+    def _strip_exit_move(self):
+        self.hold_timer.stop()
+        self.shake_timer.stop()
+        self._strip_drop_carry()
+        shortcut = getattr(self, "_esc_shortcut", None)
+        if shortcut is not None:
+            shortcut.setEnabled(False)
+            shortcut.deleteLater()
+            self._esc_shortcut = None
+        self.strip_move_mode = False
+        self.strip_sel = set()
+        self.strip_drag = False
+        self._strip_press_global = None
+        self._strip_refresh_selection()
+        self._update_filmstrip()
+
+    def _shake_tick(self):
+        """Nudge the frame pictures a little, so moving mode is easy to see."""
+        if not self.strip_move_mode:
+            self.shake_timer.stop()
+            return
+        self._shake_phase = 1 - self._shake_phase
+        turn = QTransform().rotate(1.5 if self._shake_phase else -1.5)
+        for thumb in self.thumb_buttons:
+            base = thumb.property("base_pix")
+            if isinstance(base, QPixmap) and not base.isNull():
+                thumb.setIcon(QIcon(base.transformed(
+                    turn, Qt.TransformationMode.SmoothTransformation)))
+            else:
+                thumb.setIcon(QIcon())
+
+    def _strip_carry_pixmap(self, index):
+        """Picture of the frames being carried, with a count for groups."""
+        base = self._frame_thumb(index)
+        canvas = QPixmap(92, 68)
+        canvas.fill(QColor(24, 24, 27, 230))
+        painter = QPainter(canvas)
+        painter.setPen(QPen(QColor("#f59e0b"), 2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(1, 1, 89, 65)
+        if base is not None:
+            small = base.scaled(82, 56, Qt.AspectRatioMode.KeepAspectRatio,
+                                Qt.TransformationMode.SmoothTransformation)
+            painter.drawPixmap((92 - small.width()) // 2, (68 - small.height()) // 2, small)
+        count = len(self.strip_sel)
+        if count > 1:
+            painter.setBrush(QColor("#2563eb"))
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            painter.drawEllipse(66, 42, 22, 20)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(QRect(66, 42, 22, 20), Qt.AlignmentFlag.AlignCenter, str(count))
+        painter.end()
+        return canvas
+
+    def _strip_carry(self, global_pos):
+        """Move the floating picture of the chosen frames to the mouse."""
+        index = self._strip_anchor
+        if index is None or index >= self._frame_count():
+            index = min(self.strip_sel) if self.strip_sel else None
+        if index is None:
+            return
+        if self.drag_ghost is None:
+            self.drag_ghost = QLabel(self)
+            self.drag_ghost.setAttribute(
+                Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self.drag_ghost.setFixedSize(92, 68)
+        self.drag_ghost.setPixmap(self._strip_carry_pixmap(index))
+        spot = self.mapFromGlobal(global_pos)
+        self.drag_ghost.move(spot.x() - 46, spot.y() - 40)
+        self.drag_ghost.show()
+        self.drag_ghost.raise_()
+        self._strip_drop_marker(self._strip_slot_at_global(global_pos))
+
+    def _strip_drop_marker(self, slot):
+        """Mark the slot where the frames will land."""
+        if slot == getattr(self, "_drop_slot", -1):
+            return
+        self._drop_slot = slot
+        self._strip_refresh_selection()
+        if 0 <= slot < len(self.thumb_buttons):
+            self.thumb_buttons[slot].setStyleSheet(
+                "QPushButton { border: 2px dashed #2563eb; background: #1e3a8a; }")
+
+    def _strip_drop_carry(self):
+        """Put the carried picture away after the drop."""
+        if self.drag_ghost is not None:
+            self.drag_ghost.hide()
+            self.drag_ghost.deleteLater()
+            self.drag_ghost = None
+        self._drop_slot = -1
+        self._strip_refresh_selection()
+
+    def _strip_refresh_selection(self):
+        centre = len(getattr(self, "thumb_buttons", [])) // 2
+        for slot, thumb in enumerate(getattr(self, "thumb_buttons", [])):
+            index = self.video_index - centre + slot
+            chosen = self.strip_move_mode and index in self.strip_sel
+            thumb.setStyleSheet("QPushButton { border: 2px solid #f59e0b; }" if chosen else "")
+
+    def _strip_reorder(self, target):
+        """Put the chosen frames where the cursor is."""
+        sel = sorted(i for i in self.strip_sel if 0 <= i < self._frame_count())
+        if not sel or target is None:
+            return
+        if len(sel) == 1 and sel[0] == target:
+            return
+        self.stop_play()
+        self._video_keep()
+        moving = [self.frame_items[i] for i in sel]
+        chosen = set(sel)
+        rest = [item for i, item in enumerate(self.frame_items) if i not in chosen]
+        at = target - sum(1 for i in sel if i < target)
+        at = max(0, min(at, len(rest)))
+        first = at
+        for item in moving:
+            rest.insert(at, item)
+            at += 1
+        self.frame_items = rest
+        self._thumb_cache = {}
+        self._thumb_count = -1
+        self.video_slider.setRange(0, max(0, self._frame_count() - 1))
+        self._video_show_frame(first)
+        self.strip_sel = set(range(first, first + len(moving)))
+        self._strip_refresh_selection()
+        self.status_label.setText(
+            f"Moved {len(moving)} frame(s) to position {first + 1} of {self._frame_count()}.")
+
+    def _filmstrip_menu(self, slot, pos):
+        """Right-click menu for one frame in the film strip."""
+        if self._frame_source() is None:
+            return
+        centre = len(self.thumb_buttons) // 2
+        index = self.video_index - centre + slot
+        if index < 0 or index >= self._frame_count():
+            return
+        menu = self._frame_menu(index)
+        menu.exec(self.thumb_buttons[slot].mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _frame_menu(self, index):
+        """The actions offered for one frame."""
+        menu = QMenu(self)
+        edit = menu.addAction("Edit This Frame")
+        edit.triggered.connect(lambda: self._filmstrip_edit(index))
+        copy = menu.addAction("Copy This Frame After It")
+        copy.triggered.connect(lambda: self._frame_duplicate(index))
+        blank = menu.addAction("Insert Blank Frame After")
+        blank.triggered.connect(lambda: self._frame_insert_after(index))
+        remove = menu.addAction("Delete This Frame")
+        remove.triggered.connect(lambda: self._frame_delete(index))
+        menu.addSeparator()
+        info = menu.addAction("Frame Info...")
+        info.triggered.connect(lambda: self._show_frame_info(index))
+        return menu
+
+    def _filmstrip_edit(self, index):
+        """Put that frame on the canvas so it can be changed."""
+        if self._frame_source() is None or not 0 <= index < self._frame_count():
+            return
+        self.stop_play()
+        if index != self.video_index:
+            self._video_keep()
+            self._video_show_frame(index)
+        self.status_label.setText(
+            f"Editing frame {index + 1} of {self._frame_count()}.")
+
+    def _frame_picture(self, index):
+        """uint8 RGB picture of a frame, with the canvas edit if it is that frame."""
+        if index == self.video_index and getattr(self.engine, "version", 0) != self._video_frame_version:
+            self._video_keep()
+            return self._video_capture()
+        return self._frame_rgb_at(index)
+
+    def _frame_duplicate(self, index):
+        """Copy one frame and put the copy right after it."""
+        if self._frame_source() is None or not 0 <= index < self._frame_count():
+            return
+        self.stop_play()
+        arr = self._frame_picture(index)
+        if arr is None:
+            return
+        at = index + 1
+        self.frame_items.insert(at, ("img", np.ascontiguousarray(np.array(arr, copy=True))))
+        self._after_frames_change(at, f"Copied frame {index + 1}.")
+
+    def _frame_insert_after(self, index):
+        """Put a plain white frame after one frame."""
+        if self._frame_source() is None or not 0 <= index < self._frame_count():
+            return
+        w, h = self.engine.canvas_size or (0, 0)
+        if not w or not h:
+            return
+        self.stop_play()
+        self._video_keep()
+        blank = np.full((h, w, 3), 255, np.uint8)
+        at = index + 1
+        self.frame_items.insert(at, ("img", blank))
+        self._after_frames_change(at, f"Added a frame after {index + 1}.")
+
+    def _frame_delete(self, index):
+        """Remove one frame from the animation or video."""
+        if self._frame_source() is None or not 0 <= index < self._frame_count():
+            return
+        if self._frame_count() <= 1:
+            QMessageBox.information(
+                self, "Frames", "An animation must keep at least one frame.")
+            return
+        ans = QMessageBox.question(
+            self, "Delete Frame",
+            f"Delete frame {index + 1} of {self._frame_count()}?")
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.stop_play()
+        self._video_keep()
+        del self.frame_items[index]
+        at = min(index, self._frame_count() - 1)
+        self._after_frames_change(at, f"Deleted frame {index + 1}.")
+
+    def _frame_info_text(self, index):
+        """Words about one frame: size, source and timing."""
+        arr = self._frame_rgb_at(index)
+        if arr is None:
+            return None
+        src = self._frame_source()
+        h, w = arr.shape[:2]
+        kind = self.frame_items[index][0]
+        how = ("made in OmniPixel (edited, copied or new)" if kind == "img"
+               else "read from the file")
+        fps = float(self.video_fps.value()) if hasattr(self, "video_fps") else 0.0
+        if fps <= 0:
+            fps = float(getattr(src, "fps", 0) or 0)
+        path = getattr(src, "path", "") or ""
+        lines = [f"Frame {index + 1} of {self._frame_count()}",
+                 f"Pixel size: {w} x {h}",
+                 f"Picture: {how}",
+                 f"Rate: {fps:.2f} fps"]
+        if fps > 0:
+            lines.append(f"Time in the animation: {index / fps:.2f} s")
+        lines.append(f"File: {os.path.basename(path) if path else 'new animation'}")
+        if kind == "img":
+            kb = arr.nbytes / 1024.0
+            lines.append(f"Picture memory: {kb / 1024:.1f} MB" if kb >= 1024
+                         else f"Picture memory: {kb:.0f} KB")
+        return "\n".join(lines)
+
+    def _show_frame_info(self, index):
+        """Show the frame facts in a small window."""
+        text = self._frame_info_text(index)
+        if text is None:
+            QMessageBox.information(self, "Frame Info", "That frame has no picture.")
+            return
+        QMessageBox.information(self, "Frame Info", text)
+
+    def _video_capture(self):
+        """The picture on the canvas now, as uint8 RGB."""
+        if not self.engine.layers:
+            return None
+        img = self.engine.render(1.0)
+        if img is None:
+            return None
+        if img.dtype != np.uint8:
+            img = np.clip(img * 255.0, 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(img)
+
+    def _video_keep(self):
+        """Store this frame if it was edited."""
+        src = self._frame_source()
+        if src is None or not self.engine.layers:
+            return
+        if getattr(self.engine, "version", 0) == self._video_frame_version:
+            return
+        arr = self._video_capture()
+        if arr is None:
+            return
+        h, w = arr.shape[:2]
+        if src.width and src.height and (h, w) != (src.height, src.width):
+            arr = cv2.resize(arr, (src.width, src.height), interpolation=cv2.INTER_AREA)
+        if self.video_index < len(self.frame_items):
+            self.frame_items[self.video_index] = ("img", np.ascontiguousarray(arr))
+        self._thumb_cache.pop(self.video_index, None)
+        self._update_filmstrip()
+
+    def add_frame(self):
+        """Put a plain white frame after the current one."""
+        if self._frame_source() is None or not self.frame_items:
+            return
+        w, h = self.engine.canvas_size or (0, 0)
+        if not w or not h:
+            return
+        self.stop_play()
+        self._video_keep()
+        blank = np.full((h, w, 3), 255, np.uint8)
+        at = self.video_index + 1
+        self.frame_items.insert(at, ("img", blank))
+        self._after_frames_change(at, "Added a frame.")
+
+    def copy_frame(self):
+        """Copy the current frame and put the copy right after it."""
+        if self._frame_source() is None or not self.frame_items:
+            return
+        self.stop_play()
+        edited = getattr(self.engine, "version", 0) != self._video_frame_version
+        self._video_keep()
+        arr = self._video_capture() if edited else self._frame_rgb_at(self.video_index)
+        if arr is None:
+            return
+        at = self.video_index + 1
+        self.frame_items.insert(at, ("img", np.ascontiguousarray(arr.copy())))
+        self._after_frames_change(at, "Copied the frame.")
+
+    def _after_frames_change(self, index, message):
+        """Renumber the frame bar after frames are added."""
+        if self.strip_move_mode:
+            self._strip_exit_move()
+        self._thumb_cache = {}
+        self._thumb_count = -1
+        self.video_slider.setRange(0, max(0, self._frame_count() - 1))
+        self._video_show_frame(index)
+        self.status_label.setText(
+            f"{message} Frame {self.video_index + 1} of {self._frame_count()}.")
+
+    def _video_save_frame(self):
+        self.stop_play()
+        if self._frame_source() is None:
+            QMessageBox.information(self, "Frames", "Open an animation or a video first.")
+            return
+        arr = self._video_capture()
+        if arr is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Frame", f"frame_{self.video_index + 1:05d}.png",
+            "PNG (*.png);;JPEG (*.jpg);;WebP (*.webp)")
+        if not path:
+            return
+        try:
+            save_image_pil(Image.fromarray(arr), path)
+            self.status_label.setText(f"Saved {os.path.basename(path)}")
+        except Exception as exc:
+            QMessageBox.critical(self, "Video", f"Could not save the frame:\n{exc}")
+
+    def _video_export(self):
+        """Write the video again, with the edited frames in their place."""
+        if self.anim is not None:
+            self._export_animation()
+            return
+        if self.video is None:
+            QMessageBox.information(self, "Frames", "Open an animation or a video first.")
+            return
+        self.stop_play()
+        path, _ = QFileDialog.getSaveFileName(self, "Export Video", "edited_video.mp4",
+                                              "MP4 video (*.mp4);;AVI video (*.avi)")
+        if not path:
+            return
+        self._video_keep()
+        w, h = self.video.width, self.video.height
+        if not w or not h:
+            QMessageBox.warning(self, "Video", "The video size is not known.")
+            return
+        fps = float(self.video_fps.value())
+        if fps <= 0:
+            fps = self.video.fps
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        if not writer.isOpened():
+            writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), fps, (w, h))
+        if not writer.isOpened():
+            QMessageBox.critical(self, "Video", "Could not start the video writer.")
+            return
+        total = self._frame_count()
+        written = 0
+        for i in range(total):
+            arr = self._frame_rgb_at(i)
+            if arr is None:
+                continue
+            if arr.shape[1] != w or arr.shape[0] != h:
+                arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)
+            writer.write(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
+            written += 1
+            if i % 25 == 0:
+                QApplication.processEvents()
+        writer.release()
+        self.status_label.setText(
+            f"Exported {written} frames at {fps:.2f} fps to {os.path.basename(path)}")
+
+    def _export_animation(self):
+        """Write the animation again in the chosen file type."""
+        src = self.anim
+        if src is None:
+            return
+        self.stop_play()
+        kind = getattr(self, "anim_export_type", "gif")
+        if kind not in ANIMATION_TYPE_LABELS:
+            kind = "gif"
+        ext = "." + kind
+        path, chosen = QFileDialog.getSaveFileName(
+            self, "Export Animation", "animation" + ext,
+            f"{ANIMATION_TYPE_LABELS[kind]} (*{ext});;All Files (*)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            if chosen and "(" in chosen:
+                guess = chosen.split("(")[-1].strip(" )").lstrip("*")
+                if guess and guess.startswith("."):
+                    kind = guess[1:].lower()
+            path += "." + kind
+        else:
+            found = os.path.splitext(path)[1].lower().lstrip(".")
+            if found in ANIMATION_TYPE_LABELS:
+                kind = found
+        self._video_keep()
+        fps = float(self.video_fps.value())
+        if fps <= 0:
+            fps = src.fps
+        delay = max(10, int(round(1000.0 / max(1.0, fps))))
+        w, h = src.width, src.height
+        arrays = []
+        for i in range(self._frame_count()):
+            arr = self._frame_rgb_at(i)
+            if arr is None:
+                continue
+            if arr.shape[1] != w or arr.shape[0] != h:
+                arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)
+            arrays.append(np.ascontiguousarray(arr))
+        if not arrays:
+            QMessageBox.warning(self, "Animation", "No frames to write.")
+            return
+        if kind not in ("gif", "webp"):
+            if not self._write_video_frames(path, arrays, w, h, fps):
+                QMessageBox.critical(
+                    self, "Animation",
+                    f"Could not write a {kind.upper()} file with this codec.\n"
+                    "Try MP4 or AVI.")
+                return
+            self.status_label.setText(
+                f"Exported {len(arrays)} frames at {fps:.2f} fps to {os.path.basename(path)}")
+            return
+        frames = [Image.fromarray(arr) for arr in arrays]
+        try:
+            if kind == "webp":
+                images = [f.convert("RGBA") for f in frames]
+                images[0].save(path, format="WEBP", save_all=True,
+                               append_images=images[1:], duration=delay, loop=0, quality=90)
+            else:
+                white = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+                images = [Image.alpha_composite(white, f.convert("RGBA")).convert("RGB")
+                          for f in frames]
+                images[0].save(path, format="GIF", save_all=True,
+                               append_images=images[1:], duration=delay, loop=0,
+                               optimize=False)
+        except Exception as exc:
+            QMessageBox.critical(self, "Animation", f"Could not write the animation:\n{exc}")
+            return
+        self.status_label.setText(
+            f"Exported {len(arrays)} frames at {fps:.2f} fps to {os.path.basename(path)}")
+
+    @staticmethod
+    def _write_video_frames(path, arrays, w, h, fps):
+        """Write RGB frames to a video file. Tries a few codecs."""
+        ext = os.path.splitext(path)[1].lower().lstrip(".")
+        codecs = {"avi": ("MJPG", "XVID", "mp4v"),
+                  "mov": ("mp4v", "avc1", "MJPG"),
+                  "webm": ("VP80", "VP90", "mp4v"),
+                  "wmv": ("WMV2", "mp4v"),
+                  "mkv": ("mp4v", "XVID", "MJPG"),
+                  "mpg": ("mp4v", "MJPG"),
+                  "mpeg": ("mp4v", "MJPG")}
+        writer = None
+        for tag in codecs.get(ext, ("mp4v", "avc1", "MJPG")):
+            try:
+                writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*tag), fps, (w, h))
+            except Exception:
+                writer = None
+            if writer is not None and writer.isOpened():
+                break
+            if writer is not None:
+                writer.release()
+            writer = None
+        if writer is None:
+            return False
+        try:
+            for arr in arrays:
+                if arr.shape[1] != w or arr.shape[0] != h:
+                    arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)
+                writer.write(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
+        finally:
+            writer.release()
+        return os.path.exists(path) and os.path.getsize(path) > 0
+
+    # ---------- tool / color ----------
+    BRUSH_TOOLS = {"brush", "eraser", "magic_eraser", "clone", "heal", "smudge",
+                   "blur", "sharpen", "dodge", "burn", "sponge"}
+    PEN_TOOLS = {"pen", "freeform_pen", "path_select"}
+
+    def _update_tool_options(self, key):
+        """Show the brush or the pen options only for tools that use them."""
+        for widget in getattr(self, "brush_option_widgets", []):
+            widget.setVisible(key in self.BRUSH_TOOLS)
+        for widget in getattr(self, "pen_option_widgets", []):
+            widget.setVisible(key in self.PEN_TOOLS)
+        for widget in getattr(self, "crop_option_widgets", []):
+            widget.setVisible(key == "crop")
+
+    def _select_tool(self, key):
+        self.canvas.active_tool = key
+        self._update_tool_options(key)
+        if key not in ("brush", "eraser", "clone", "heal", "smudge", "blur",
+                       "sharpen", "dodge", "burn", "sponge", "text",
+                       "bucket", "eyedropper", "gradient", "line", "shape"):
+            self.canvas.selection_rect = None
+        self.status_label.setText(TOOL_TIPS.get(key, ""))
+        if key == "pan":
+            cursor = Qt.CursorShape.OpenHandCursor
+        elif key == "move":
+            cursor = Qt.CursorShape.SizeAllCursor
+        elif key == "path_select":
+            cursor = Qt.CursorShape.ArrowCursor
+        else:
+            cursor = Qt.CursorShape.CrossCursor
+        self.canvas.setCursor(cursor)
+        self.canvas.update()
+
+    def _pick_foreground(self):
+        color = QColorDialog.getColor(QColor(*self.canvas.brush_color), self, "Foreground Color")
+        if color.isValid():
+            self.canvas.brush_color = (color.red(), color.green(), color.blue())
+            self.update_swatches()
+
+    def _pick_pen_color(self):
+        """Choose the color that the pen fill and stroke use."""
+        color = QColorDialog.getColor(QColor(*self.canvas.brush_color), self,
+                                      "Pen Color")
+        if color.isValid():
+            self.canvas.brush_color = (color.red(), color.green(), color.blue())
+            self.update_swatches()
+            self.status_label.setText(
+                "Pen color set to #%02x%02x%02x." % self.canvas.brush_color)
+
+    def _pick_background(self):
+        color = QColorDialog.getColor(QColor(*self.canvas.bg_color), self, "Background Color")
+        if color.isValid():
+            self.canvas.bg_color = (color.red(), color.green(), color.blue())
+            self.update_swatches()
+
+    def _swap_colors(self):
+        self.canvas.brush_color, self.canvas.bg_color = \
+            self.canvas.bg_color, self.canvas.brush_color
+        self.update_swatches()
+
+    def update_swatches(self):
+        fg = "#%02x%02x%02x" % self.canvas.brush_color
+        bg = "#%02x%02x%02x" % self.canvas.bg_color
+        self.btn_fg.setStyleSheet(f"background-color: {fg}; border: 2px solid #f4f4f5;")
+        self.btn_bg.setStyleSheet(f"background-color: {bg}; border: 1px solid #3f3f46;")
+        if hasattr(self, "btn_pen_color"):
+            self.btn_pen_color.setStyleSheet(
+                f"QPushButton {{ border-left: 10px solid {fg}; padding-left: 8px; }}")
+        if hasattr(self, "recent_buttons"):
+            self._push_recent_color(self.canvas.brush_color)
+
+    def set_brush_size(self, val):
+        val = max(1, min(400, int(val)))
+        self.canvas.brush_size = val
+        self.slider_brush.blockSignals(True)
+        self.slider_brush.setValue(val)
+        self.slider_brush.blockSignals(False)
+        self.lbl_brush_size.setText(f"Size: {val}px")
+        self.canvas.update()
+
+    def _change_hardness(self, val):
+        self.canvas.brush_hardness = val / 100.0
+        self.lbl_hardness.setText(f"Hardness: {val}%")
+
+    def _change_flow(self, val):
+        self.canvas.brush_opacity = val / 100.0
+        self.lbl_flow.setText(f"Opacity: {val}%")
+
+    def update_zoom_label(self):
+        if self.canvas.fit_mode:
+            self.zoom_label.setText("Zoom: fit")
+        else:
+            self.zoom_label.setText(f"Zoom: {int(self.canvas.view_scale * 100)}%")
+
+    # ---------- history ----------
+    def _snapshot_state(self):
+        c = getattr(self, "canvas", None)
+        paths = [] if c is None else [
+            {"nodes": [{"p": tuple(n["p"]),
+                        "in": None if n.get("in") is None else tuple(n["in"]),
+                        "out": None if n.get("out") is None else tuple(n["out"])}
+                       for n in path["nodes"]],
+             "closed": bool(path.get("closed")),
+             "done": bool(path.get("done"))}
+            for path in c.pen_paths
+        ]
+        active_path = -1 if c is None else c.pen_active
+        pts = [] if c is None else [tuple(p) for p in c.path_points]
+        layers = []
+        previous = self.history[-1]["layers"] if self.history else []
+        share = (self.engine.canvas_size or (0, 0))[0] * (self.engine.canvas_size or (0, 0))[1] < 40_000_000
+        for i, layer in enumerate(self.engine.layers):
+            old = previous[i] if (share and i < len(previous)) else None
+            share_rgba = share_mask = None
+            if old is not None and old.name == layer.name:
+                # A cheap summary is enough to tell an unchanged layer.
+                if (_small_signature(old.rgba) == _small_signature(layer.rgba)
+                        and getattr(old, "_paint_version", 0) ==
+                        getattr(layer, "_paint_version", 0)):
+                    share_rgba = old.rgba
+                if _small_signature(old.mask) == _small_signature(layer.mask):
+                    share_mask = old.mask
+            layers.append(layer.clone(share_rgba=share_rgba, share_mask=share_mask))
+        return {
+            "layers": layers,
+            "params": dict(self.engine.params),
+            "canvas": self.engine.canvas_size,
+            "active": self.engine.active_layer_idx,
+            "selection": None if self.engine.selection is None else self.engine.selection.copy(),
+            "pen_paths": paths,
+            "pen_active": active_path,
+            "path_points": pts,
+        }
+
+    def _push_history(self):
+        """Remember the current document state before a change is made."""
+        if not self.engine.layers:
+            return
+        self.history.append(self._snapshot_state())
+        if len(self.history) > 40:
+            self.history.pop(0)
+        self.redo_stack.clear()
+        self.engine.version = getattr(self.engine, "version", 0) + 1
+        self._dirty = True
+
+    def _restore(self, state):
+        self.engine.layers = [l.clone() for l in state["layers"]]
+        self.engine.params = dict(state["params"])
+        self.engine.canvas_size = state["canvas"]
+        self.engine.active_layer_idx = min(state["active"], max(0, len(self.engine.layers) - 1))
+        self.engine.version = getattr(self.engine, "version", 0) + 1
+        self.engine.selection = None if state["selection"] is None else state["selection"].copy()
+        c = getattr(self, "canvas", None)
+        if c is not None:
+            raw_paths = state.get("pen_paths")
+            if raw_paths is None:
+                old = state.get("pen", [])
+                raw_paths = ([{"nodes": old, "closed": False, "done": False}]
+                             if old else [])
+            c.pen_paths = [
+                {"nodes": [{"p": tuple(n["p"]),
+                            "in": None if n.get("in") is None else tuple(n["in"]),
+                            "out": None if n.get("out") is None else tuple(n["out"])}
+                           for n in path.get("nodes", [])],
+                 "closed": bool(path.get("closed")),
+                 "done": bool(path.get("done"))}
+                for path in raw_paths]
+            active = state.get("pen_active", -1)
+            if not (isinstance(active, int) and 0 <= active < len(c.pen_paths)):
+                active = len(c.pen_paths) - 1 if c.pen_paths else -1
+            c.pen_active = active
+            c.path_points = [tuple(p) for p in state.get("path_points", [])]
+            c.pen_selected = None
+            c.pen_drag_index = None
+            c.pen_handle_drag = None
+        self._sync_controls()
+        self.refresh_layer_list()
+        self.after_selection_change()
+        self.update_preview()
+
+    def undo(self):
+        if not self.history:
+            return
+        self.redo_stack.append(self._snapshot_state())
+        self._restore(self.history.pop())
+        self.status_label.setText("Undo")
+
+    def redo(self):
+        if not self.redo_stack:
+            return
+        self.history.append(self._snapshot_state())
+        self._restore(self.redo_stack.pop())
+        self.status_label.setText("Redo")
+
+    def _sync_controls(self):
+        for key, (slider, default, scale) in self.sliders.items():
+            val = int(round(self.engine.params.get(key, default * scale) / scale))
+            slider.blockSignals(True)
+            slider.setValue(max(slider.minimum(), min(slider.maximum(), val)))
+            slider.blockSignals(False)
+            label = self.slider_labels.get(key)
+            if label is not None:
+                label.setText(f"{label._base_text}: {val * scale:.2f}")
+        for key, cb in self.checkboxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(bool(self.engine.params.get(key, False)))
+            cb.blockSignals(False)
+
+    # ---------- sliders ----------
+    def _add_slider(self, layout, label_text, key, min_v, max_v, default_v, scale):
+        lbl = QLabel(f"{label_text}: {default_v * scale:.2f}")
+        lbl._base_text = label_text
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setMinimum(min_v)
+        slider.setMaximum(max_v)
+        slider.setValue(default_v)
+        slider.sliderPressed.connect(self._push_history)
+
+        def on_change(val, k=key, s=scale, lb=lbl, name=label_text):
+            real_val = val * s
+            lb.setText(f"{name}: {real_val:.2f}")
+            self.engine.params[k] = real_val
+            self.update_preview()
+
+        slider.valueChanged.connect(on_change)
+        self.sliders[key] = (slider, default_v, scale)
+        self.slider_labels[key] = lbl
+        layout.addWidget(lbl)
+        layout.addWidget(slider)
+
+    def _toggle_param(self, key, state):
+        self.engine.params[key] = state
+        self.update_preview()
+
+    def reset_edits(self):
+        self._push_history()
+        for key, (slider, default_v, scale) in self.sliders.items():
+            slider.setValue(default_v)
+        for key, cb in self.checkboxes.items():
+            cb.setChecked(False)
+        self.engine.params = dict(DEFAULT_PARAMS)
+        self._sync_controls()
+        self.update_preview()
+
+    # ---------- layers ----------
+    @staticmethod
+    def _layer_row_text(layer, eye):
+        mask_tag = " ◐" if layer.mask is not None else ""
+        lock_tag = " 🔒" if layer.locked else ""
+        fx_tag = " fx" if layer_has_effects(layer) else ""
+        clip_tag = " ↳" if layer.clipped else ""
+        group_tag = f" [{layer.group}]" if layer.group else ""
+        return (f"{eye} {layer.name}{mask_tag}{lock_tag}{fx_tag}{clip_tag}{group_tag} "
+                f"({layer.blend_mode})")
+
+    def refresh_layer_list(self):
+        self.layer_list.blockSignals(True)
+        self.layer_list.clear()
+        for idx in range(len(self.engine.layers) - 1, -1, -1):
+            layer = self.engine.layers[idx]
+            eye = "[👁]" if layer.visible else "[  ]"
+            item = QListWidgetItem(self._layer_row_text(layer, eye))
+            item.setData(Qt.ItemDataRole.UserRole, idx)
+            item.setData(Qt.ItemDataRole.UserRole + 1, eye)
+            self.layer_list.addItem(item)
+            if idx == self.engine.active_layer_idx:
+                self.layer_list.setCurrentItem(item)
+        self.layer_list.blockSignals(False)
+        self._refresh_group_controls()
+
+    def _on_layer_selected(self, row):
+        item = self.layer_list.item(row)
+        if item is None:
+            return
+        idx = item.data(Qt.ItemDataRole.UserRole)
+        if idx is None or idx >= len(self.engine.layers):
+            return
+        self.engine.active_layer_idx = idx
+        layer = self.engine.layers[idx]
+        self.combo_blend.blockSignals(True)
+        self.combo_blend.setCurrentText(layer.blend_mode)
+        self.combo_blend.blockSignals(False)
+        self.slider_layer_op.blockSignals(True)
+        self.slider_layer_op.setValue(int(layer.opacity * 100))
+        self.lbl_layer_op.setText(f"{int(layer.opacity * 100)}%")
+        self.slider_layer_op.blockSignals(False)
+        self._refresh_group_controls()
+
+    def _on_blend_changed(self, mode):
+        if not self.engine.layers:
+            return
+        self.engine.active_layer().blend_mode = mode
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _on_opacity_changed(self, val):
+        if not self.engine.layers:
+            return
+        self.engine.active_layer().opacity = val / 100.0
+        self.lbl_layer_op.setText(f"{val}%")
+        self.update_preview()
+
+    def _create_blank_layer(self):
+        self._push_history()
+        self.engine.add_blank_layer()
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _solid_layer(self):
+        color = QColorDialog.getColor(QColor(*self.canvas.brush_color), self, "Solid Color Layer")
+        if color.isValid():
+            self._push_history()
+            self.engine.add_solid_layer((color.red(), color.green(), color.blue()))
+            self.refresh_layer_list()
+            self.update_preview()
+
+    def _duplicate_layer(self):
+        layer = self.engine.active_layer()
+        if layer is None:
+            return
+        self._push_history()
+        dup = layer.clone()
+        dup.name = f"{layer.name} copy"
+        self.engine.layers.insert(self.engine.active_layer_idx + 1, dup)
+        self.engine.active_layer_idx += 1
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _set_layer_visible(self, layer):
+        """Flip one layer and let undo bring the old state back."""
+        self._push_history()
+        layer.visible = not layer.visible
+        self.update_preview()
+        self.status_label.setText(
+            f"{layer.name}: {'shown' if layer.visible else 'hidden'}")
+
+    def _toggle_layer_visibility(self):
+        layer = self.engine.active_layer()
+        if layer is None:
+            return
+        self._set_layer_visible(layer)
+        self.refresh_layer_list()
+
+    def _toggle_layer_from_eye(self, index):
+        """Click on a layer eye: show or hide that layer, keep the selection."""
+        if not (0 <= index < len(self.engine.layers)):
+            return
+        layer = self.engine.layers[index]
+        self._set_layer_visible(layer)
+        # Change only this row, so the list keeps its place and scroll position.
+        eye = "[👁]" if layer.visible else "[  ]"
+        for row in range(self.layer_list.count()):
+            item = self.layer_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == index:
+                item.setData(Qt.ItemDataRole.UserRole + 1, eye)
+                item.setText(self._layer_row_text(layer, eye))
+                break
+
+    def _delete_layer(self):
+        if len(self.engine.layers) <= 1:
+            return
+        self._push_history()
+        self.engine.layers.pop(self.engine.active_layer_idx)
+        self.engine.active_layer_idx = max(0, self.engine.active_layer_idx - 1)
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _move_layer(self, direction):
+        i = self.engine.active_layer_idx
+        j = i + direction
+        if 0 <= j < len(self.engine.layers):
+            self._push_history()
+            self.engine.layers[i], self.engine.layers[j] = \
+                self.engine.layers[j], self.engine.layers[i]
+            self.engine.active_layer_idx = j
+            self.refresh_layer_list()
+            self.update_preview()
+
+    def _merge_down(self):
+        self._push_history()
+        if self.engine.merge_down():
+            self.refresh_layer_list()
+            self.update_preview()
+            self.status_label.setText("Merged layer down.")
+        else:
+            QMessageBox.information(self, "Merge Down", "Select a layer above the background.")
+
+    def _flatten(self):
+        self._push_history()
+        self.engine.flatten_to_layer()
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _add_mask(self):
+        self._push_history()
+        self.engine.add_mask_from_selection()
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _remove_mask(self):
+        self._push_history()
+        self.engine.remove_mask()
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _apply_mask(self):
+        self._push_history()
+        self.engine.apply_mask()
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _toggle_lock(self):
+        layer = self.engine.active_layer()
+        if layer is not None:
+            layer.locked = not layer.locked
+            self.refresh_layer_list()
+
+    # ---------- selection helpers ----------
+    def after_selection_change(self):
+        self.selection_outline = []
+        if self.engine.selection is not None:
+            mask = (self.engine.selection > 0.5).astype(np.uint8) * 255
+            try:
+                cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                for c in cnts:
+                    if cv2.contourArea(c) < 3:
+                        continue
+                    approx = cv2.approxPolyDP(c, 1.5, True).reshape(-1, 2)
+                    self.selection_outline.append(approx.tolist())
+            except Exception:
+                pass
+        self.canvas.selection_rect = None
+        self.canvas.update()
+
+    def _select_all(self):
+        self.engine.select_all()
+        self.after_selection_change()
+        self.status_label.setText("Selected all pixels.")
+
+    def _deselect(self):
+        self.engine.clear_selection()
+        self.after_selection_change()
+
+    def _invert_selection(self):
+        self.engine.invert_selection()
+        self.after_selection_change()
+
+    def _feather_dialog(self):
+        val, ok = QInputDialog.getInt(self, "Feather Selection", "Radius (px):", 5, 1, 200)
+        if ok and self.engine.selection is not None:
+            self._push_history()
+            self.engine.feather_selection(val)
+            self.after_selection_change()
+
+    def _grow(self, px):
+        if self.engine.selection is not None:
+            self._push_history()
+            self.engine.grow_selection(px)
+            self.after_selection_change()
+
+    def _select_subject(self):
+        if not self.engine.layers:
+            return
+        self._push_history()
+        self.status_label.setText("Selecting subject... please wait.")
+        QApplication.processEvents()
+        try:
+            self.engine.select_subject()
+            self.after_selection_change()
+            self.status_label.setText("Subject selected.")
+        except Exception as e:
+            QMessageBox.warning(self, "Select Subject", f"Could not select subject:\n{e}")
+
+    def _apply_crop(self):
+        rect = self.canvas.selection_rect
+        if rect is None:
+            bounds = self.engine.selection_bounds()
+            rect = bounds
+        if rect is None:
+            QMessageBox.information(self, "Crop",
+                                    "Drag a box with the Crop tool or make a selection first.")
+            return
+        x1, y1, x2, y2 = [int(v) for v in rect]
+        if x2 - x1 < 5 or y2 - y1 < 5:
+            return
+        self._push_history()
+        cw, ch = self.engine.canvas_size
+        x1, x2 = max(0, x1), min(cw, x2)
+        y1, y2 = max(0, y1), min(ch, y2)
+        for layer in self.engine.layers:
+            layer.rgba = np.ascontiguousarray(layer.rgba[y1:y2, x1:x2])
+            if layer.mask is not None:
+                layer.mask = np.ascontiguousarray(layer.mask[y1:y2, x1:x2])
+        self.engine.canvas_size = (x2 - x1, y2 - y1)
+        self.engine.selection = None
+        self.canvas.selection_rect = None
+        self.after_selection_change()
+        self.update_preview()
+
+    def _magic_remove_bg(self):
+        if not self.engine.layers:
+            return
+        self._push_history()
+        layer = self.engine.active_layer()
+        rgb_u8 = (np.clip(layer.rgba[:, :, :3], 0, 1) * 255).astype(np.uint8)
+        h, w = rgb_u8.shape[:2]
+        bounds = self.canvas.selection_rect or self.engine.selection_bounds()
+        if bounds is not None:
+            x1, y1, x2, y2 = [int(v) for v in bounds]
+            rect = (max(0, x1), max(0, y1), max(1, x2 - x1), max(1, y2 - y1))
+        else:
+            rect = (int(w * 0.05), int(h * 0.05), int(w * 0.9), int(h * 0.9))
+        mask = np.zeros((h, w), np.uint8)
+        bgd_model = np.zeros((1, 65), np.float64)
+        fgd_model = np.zeros((1, 65), np.float64)
+        cv2.grabCut(rgb_u8, mask, rect, bgd_model, fgd_model, 3, cv2.GC_INIT_WITH_RECT)
+        fg_mask = np.where((mask == 2) | (mask == 0), 0.0, 1.0).astype(np.float32)
+        fg_mask = cv2.GaussianBlur(fg_mask, (5, 5), 0)
+        sel = self.engine.selection_at(h, w)
+        if sel is not None:
+            fg_mask *= np.clip(sel, 0, 1)
+        layer.rgba[:, :, 3] *= fg_mask
+        self.update_preview()
+        self.status_label.setText("Magic Cutout applied to the active layer.")
+
+    def open_converter(self):
+        ConverterDialog(self).exec()
+
+    def open_video_converter(self):
+        VideoConverterDialog(self).exec()
+
+    def open_object_converter(self):
+        """Turn the picture into a 3D object file (OBJ with texture, or STL)."""
+        if not self.engine.layers:
+            return
+        cw, ch = self.engine.canvas_size
+        try:
+            probe = self.engine.render_rgba(preview_scale=0.25)
+            # A soft photo edge must not count: ask for a real share of clear pixels.
+            clear_share = float((probe[:, :, 3] < 250).mean()) if probe is not None else 0.0
+            has_clear = clear_share >= 0.02
+        except Exception:
+            has_clear = False
+        dlg = ObjectExportDialog(cw, ch, has_clear=has_clear, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dlg.result_values()
+        if values["format"] == "stl":
+            filters = "STL Mesh (*.stl)"
+            start = "omnipixel_object.stl"
+        else:
+            filters = "Wavefront OBJ (*.obj)"
+            start = "omnipixel_object.obj"
+        path, _ = QFileDialog.getSaveFileName(self, "Save 3D Object", start, filters)
+        if not path:
+            return
+        want = ".stl" if values["format"] == "stl" else ".obj"
+        if not path.lower().endswith(want):
+            path += want
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            rgba = self.engine.render_rgba(preview_scale=1.0)
+            if rgba is None:
+                return
+            rgb = rgba[:, :, :3]
+            source = values["source"]
+            if source == "bright" and not values.get("flat", False) and rgba[:, :, 3].min() < 250:
+                # A one-colour picture with clear parts: the clear shape is the height.
+                probe = object_height_map(rgb, values["cells"], "bright", rgba[:, :, 3])
+                if float(probe.max() - probe.min()) < 0.02:
+                    source = "alpha"
+            cut_lost = False
+            if values.get("cut", False):
+                grid_cols, grid_rows = object_grid_size(rgb.shape[1], rgb.shape[0], values["cells"])
+                cut_lost = object_cut_mask(rgba[:, :, 3], grid_cols, grid_rows) is None
+            verts, faces, uvs, size = build_relief_mesh(
+                rgb, cells=values["cells"], depth=values["depth"],
+                width_mm=values["width"], base_mm=values["base"],
+                source=source, invert=values["invert"],
+                close_bottom=values["bottom"], flat=values.get("flat", False),
+                alpha=rgba[:, :, 3], stretch=values.get("stretch", True),
+                cutout=values.get("cut", False),
+                same_thickness=values.get("same", False))
+            if want == ".stl":
+                write_stl_file(path, verts, faces)
+                made = [path]
+            else:
+                texture_name = None
+                if values["texture"]:
+                    base = os.path.splitext(path)[0]
+                    texture_name = os.path.basename(base) + "_texture.png"
+                    folder = os.path.dirname(path) or "."
+                    Image.fromarray(np.ascontiguousarray(rgba)).save(
+                        os.path.join(folder, texture_name))
+                # A flat slab needs sharp edges, so it never uses smooth shading.
+                write_obj_file(path, verts, faces, uvs, texture_file=texture_name,
+                               smooth=values["smooth"] and not values.get("flat", False))
+                made = [path, os.path.splitext(path)[0] + ".mtl"]
+                if texture_name:
+                    made.append(os.path.join(os.path.dirname(path) or ".", texture_name))
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "3D Object", f"Could not write the object:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        names = "\n".join(os.path.basename(p) for p in made)
+        self.status_label.setText(
+            f"3D object: {len(verts)} vertices, {len(faces)} faces, "
+            f"{size[0]:.1f} x {size[1]:.1f} mm.")
+        shape_note = ""
+        if values.get("flat", False):
+            if values.get("cut", False) and not cut_lost:
+                shape_note = "\n\nThe object is a plate in the outline of the picture."
+            else:
+                shape_note = ("\n\nThe object is a flat rectangle plate. A slicer "
+                              "shows it as a plain box. Untick Flat top for a relief.")
+        if values.get("same", False):
+            if values.get("flat", False):
+                shape_note += ("\n\nThe plate has the same thickness everywhere: "
+                               "the Thickness value.")
+            else:
+                shape_note += ("\n\nThe object has the same thickness everywhere. "
+                               "The back follows the top.")
+        elif values.get("flat", False):
+            shape_note += (f"\n\nThe plate is "
+                           f"{values['base'] + values['depth']:.2f} mm thick.")
+        if values.get("cut", False) and cut_lost:
+            shape_note += ("\n\nThis picture has no clear shape to cut away, so the "
+                           "object is the full rectangle.")
+        QMessageBox.information(
+            self, "3D Object Saved",
+            f"Wrote {len(verts)} vertices and {len(faces)} faces.\n\n{names}\n\n"
+            f"Size: {size[0]:.1f} x {size[1]:.1f} mm.{shape_note}")
+
+    def remove_background(self):
+        if not self.engine.layers:
+            return
+        BackgroundRemoverDialog(self).exec()
+
+    def _fill_fg(self):
+        self._push_history()
+        self.engine.fill_selection(self.canvas.brush_color)
+        self.update_preview()
+
+    def _fill_bg(self):
+        self._push_history()
+        self.engine.fill_selection(self.canvas.bg_color)
+        self.update_preview()
+
+    def _content_aware(self):
+        if self.engine.selection is None:
+            QMessageBox.information(self, "Content-Aware Fill", "Make a selection first.")
+            return
+        self._push_history()
+        self.engine.content_aware_fill()
+        self.update_preview()
+        self.status_label.setText("Content-aware fill applied.")
+
+    def _stroke_selection(self):
+        width, ok = QInputDialog.getInt(self, "Stroke Selection", "Width (px):", 3, 1, 100)
+        if ok:
+            self._push_history()
+            self.engine.stroke_selection(self.canvas.brush_color, width)
+            self.update_preview()
+
+    def _patch_on_canvas(self, patch, name=None):
+        """Make a full-canvas layer from a patch, at the patch's own place."""
+        if patch is None or self.engine.canvas_size is None:
+            return None
+        cw, ch = self.engine.canvas_size
+        rgba = patch["rgba"]
+        x, y = int(patch["x"]), int(patch["y"])
+        ph, pw = rgba.shape[:2]
+        dx1, dy1 = max(0, x), max(0, y)
+        dx2, dy2 = min(cw, x + pw), min(ch, y + ph)
+        if dx2 <= dx1 or dy2 <= dy1:
+            return None
+        full = np.zeros((ch, cw, 4), dtype=np.float32)
+        full[dy1:dy2, dx1:dx2] = rgba[dy1 - y:dy2 - y, dx1 - x:dx2 - x]
+        return Layer(name or patch.get("name") or "Pasted Selection", full)
+
+    def _cut_to_layer(self):
+        """Cut the selected pixels from the layer and put them on a new layer."""
+        layer = self.engine.active_layer()
+        if layer is None:
+            return
+        if self.engine.selection is None:
+            self.status_label.setText(
+                "Select an area with the marquee, ellipse or lasso first. "
+                "Ctrl+X then cuts it to a new layer.")
+            return
+        if layer.locked:
+            self.status_label.setText("The layer is locked. Nothing was cut.")
+            return
+        patch = self.engine.selection_patch()
+        if patch is None or float(patch["rgba"][:, :, 3].max()) <= 0.002:
+            self.status_label.setText("The selected area is clear. Nothing was cut.")
+            return
+        # A clipped layer shows only the part that the layer below lets through.
+        # Keep that part, so the cut cannot reveal hidden pixels.
+        clip_a = self.engine.clip_alpha_for(self.engine.active_layer_idx)
+        if clip_a is not None:
+            ph, pw = patch["rgba"].shape[:2]
+            x, y = int(patch["x"]), int(patch["y"])
+            patch["rgba"][:, :, 3] *= clip_a[y:y + ph, x:x + pw]
+            if float(patch["rgba"][:, :, 3].max()) <= 0.002:
+                self.status_label.setText(
+                    "None of the selected pixels are visible. Nothing was cut.")
+                return
+        src_name = layer.name[6:] if layer.name.startswith("Text: ") else layer.name
+        new = self._patch_on_canvas(patch, name=f"{src_name} Cut")
+        if new is None:
+            self.status_label.setText("The selection is outside the canvas. Nothing was cut.")
+            return
+        # Keep the pixels for Ctrl+V, as a normal cut does.
+        self.clip_layer = None
+        self.clip_patch = patch
+        self._push_history()
+        self.engine.clear_active_pixels()
+        if layer.text_info is not None:
+            # The text layer is now raster: a later text edit must not fill the hole.
+            layer.text_info = None
+            layer.name = f"{src_name} (raster)"
+        new.visible = layer.visible
+        new.opacity = layer.opacity
+        new.blend_mode = layer.blend_mode
+        new.group = layer.group
+        if layer.effects is not None:
+            new.effects = copy.deepcopy(layer.effects)
+        idx = self.engine.active_layer_idx + 1
+        self.engine.layers.insert(idx, new)
+        self.engine.active_layer_idx = idx
+        self.refresh_layer_list()
+        self.update_preview()
+        self.status_label.setText(
+            f"Cut the selection to a new layer, '{new.name}'. "
+            "Use the Move tool to shift it.")
+
+    def copy_layer(self, quiet=False):
+        """Copy the selection, or the whole layer when nothing is selected."""
+        layer = self.engine.active_layer()
+        if layer is None:
+            return False
+        if self.engine.selection is not None:
+            patch = self.engine.selection_patch()
+            if patch is None:
+                if not quiet:
+                    self.status_label.setText("The selection has no pixels to copy.")
+                return False
+            self.clip_layer = None
+            self.clip_patch = patch
+            if not quiet:
+                h, w = patch["rgba"].shape[:2]
+                self.status_label.setText(
+                    f"Copied the selection ({w} x {h} px). "
+                    "Ctrl+V puts it back in the same place.")
+            return True
+        self.clip_layer = layer.clone()
+        self.clip_patch = None
+        if not quiet:
+            self.status_label.setText(f"Copied {layer.name}")
+        return True
+
+    def paste_layer(self):
+        """Paste the clipboard as a new layer. A selection goes back in place."""
+        if not self.engine.layers or self.engine.canvas_size is None:
+            return
+        if self.clip_patch is not None:
+            new = self._patch_on_canvas(self.clip_patch)
+            if new is None:
+                self.status_label.setText(
+                    "The copied part is outside this canvas. Nothing was pasted.")
+                return
+            self._push_history()
+            self.engine.layers.append(new)
+            self.engine.active_layer_idx = len(self.engine.layers) - 1
+            self.refresh_layer_list()
+            self.update_preview()
+            self.status_label.setText(
+                f"Pasted the selection as '{new.name}'. The Move tool can shift it.")
+            return
+        if self.clip_layer is None:
+            return
+        self._push_history()
+        new = self.clip_layer.clone()
+        new.name = f"{new.name} (pasted)"
+        cw, ch = self.engine.canvas_size
+        if new.rgba.shape[:2] != (ch, cw):
+            new.rgba = cv2.resize(new.rgba, (cw, ch), interpolation=cv2.INTER_AREA)
+            new.mask = None
+        self.engine.layers.append(new)
+        self.engine.active_layer_idx = len(self.engine.layers) - 1
+        self.refresh_layer_list()
+        self.update_preview()
+        self.status_label.setText(f"Pasted {new.name}.")
+
+    # ---------- image ops ----------
+    def _image_size(self):
+        if not self.engine.layers:
+            return
+        cw, ch = self.engine.canvas_size
+        dlg = CanvasSizeDialog("Image Size", cw, ch, self,
+                               note="The whole image resizes. All layers change.")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        w, h = dlg.size()
+        if (w, h) == (cw, ch):
+            return
+        if w * h > 120_000_000:
+            QMessageBox.warning(self, "Image Size",
+                                "That size is too large. Use 12000 x 10000 or less.")
+            return
+        self._push_history()
+        self.engine.resize_image(w, h)
+        self.refresh_layer_list()
+        self.canvas.fit_to_window()
+        self.update_preview()
+        self.status_label.setText(f"Image size: {w} x {h} px")
+
+    def _canvas_size(self):
+        if not self.engine.layers:
+            return
+        cw, ch = self.engine.canvas_size
+        dlg = CanvasSizeDialog("Canvas Size", cw, ch, self,
+                               note="The canvas changes. The pixels keep their size.")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        w, h = dlg.size()
+        if (w, h) == (cw, ch):
+            return
+        if w * h > 120_000_000:
+            QMessageBox.warning(self, "Canvas Size",
+                                "That size is too large. Use 12000 x 10000 or less.")
+            return
+        self._push_history()
+        self.engine.resize_canvas(w, h)
+        self.refresh_layer_list()
+        self.canvas.fit_to_window()
+        self.update_preview()
+        self.status_label.setText(f"Canvas size: {w} x {h} px")
+
+    def _rotate(self, k):
+        if not self.engine.layers:
+            return
+        self._push_history()
+        self.engine.rotate_canvas(k)
+        self._record({"op": "rotate", "k": int(k)})
+        self.after_selection_change()
+        self.update_preview()
+
+    def _flip_canvas(self, horizontal):
+        if not self.engine.layers:
+            return
+        self._push_history()
+        self.engine.flip_canvas(horizontal)
+        self._record({"op": "flip_canvas", "h": bool(horizontal)})
+        self.after_selection_change()
+        self.update_preview()
+
+    def _flip_layer(self, horizontal):
+        layer = self.engine.active_layer()
+        if layer is None:
+            return
+        self._push_history()
+        axis = 1 if horizontal else 0
+        layer.rgba = np.ascontiguousarray(np.flip(layer.rgba, axis))
+        if layer.mask is not None:
+            layer.mask = np.ascontiguousarray(np.flip(layer.mask, axis))
+        self._record({"op": "flip_layer", "h": bool(horizontal)})
+        self.update_preview()
+
+    def _trim(self):
+        self._push_history()
+        self.engine.trim()
+        self._record({"op": "trim"})
+        self.refresh_layer_list()
+        self.update_preview()
+
+    def _free_transform(self):
+        layer = self.engine.active_layer()
+        if layer is None:
+            return
+        dlg = AdjustDialog("Free Transform", [
+            ("scale", "Scale (%)", 5.0, 400.0, 100.0),
+            ("angle", "Rotate (degrees)", -180.0, 180.0, 0.0),
+        ], self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            vals = dlg.result_values()
+            self._push_history()
+            self.engine.transform_layer(vals["scale"] / 100.0, vals["angle"])
+            self.update_preview()
+
+    # ---------- adjustments ----------
+    def _adjust(self, kind):
+        self._push_history()
+        self.engine.adjust_active_layer(kind)
+        self._record({"op": "adjust", "kind": kind})
+        self.update_preview()
+
+    def _brightness_contrast(self):
+        dlg = AdjustDialog("Brightness / Contrast", [
+            ("brightness", "Brightness (-1..1)", -1.0, 1.0, 0.0),
+            ("contrast", "Contrast (-1..1)", -1.0, 1.0, 0.0),
+        ], self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._push_history()
+            self.engine.adjust_active_layer("brightness_contrast", **dlg.result_values())
+            self.update_preview()
+
+    def _hue_sat(self):
+        dlg = AdjustDialog("Hue / Saturation", [
+            ("hue", "Hue shift (deg)", -180.0, 180.0, 0.0),
+            ("sat", "Saturation (-1..2)", -1.0, 2.0, 0.0),
+            ("light", "Lightness (-1..2)", -1.0, 2.0, 0.0),
+        ], self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._push_history()
+            self.engine.adjust_active_layer("hue_sat", **dlg.result_values())
+            self.update_preview()
+
+    def _color_balance(self):
+        dlg = AdjustDialog("Color Balance", [
+            ("cyan_red", "Cyan ← → Red", -1.0, 1.0, 0.0),
+            ("magenta_green", "Magenta ← → Green", -1.0, 1.0, 0.0),
+            ("yellow_blue", "Yellow ← → Blue", -1.0, 1.0, 0.0),
+        ], self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._push_history()
+            self.engine.adjust_active_layer("color_balance", **dlg.result_values())
+            self.update_preview()
+
+    def _levels(self):
+        dlg = AdjustDialog("Levels", [
+            ("black", "Black point (0..1)", 0.0, 0.98, 0.0),
+            ("white", "White point (0.02..1)", 0.02, 1.0, 1.0),
+        ], self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._push_history()
+            self.engine.adjust_active_layer("levels", **dlg.result_values())
+            self.update_preview()
+
+    def _posterize_dialog(self):
+        levels, ok = QInputDialog.getInt(self, "Posterize", "Levels:", 6, 2, 64)
+        if ok:
+            self._push_history()
+            self.engine.adjust_active_layer("posterize", levels=levels)
+            self.update_preview()
+
+    def _threshold_dialog(self):
+        level, ok = QInputDialog.getDouble(self, "Threshold", "Threshold (0..1):", 0.5, 0.0, 1.0, 2)
+        if ok:
+            self._push_history()
+            self.engine.adjust_active_layer("threshold", level=level)
+            self.update_preview()
+
+    # ---------- filters ----------
+    def _filter(self, key, ask_amount):
+        if not self.engine.layers:
+            return
+        amount = 1.0
+        if ask_amount:
+            default = {"oil": 0.4, "cartoon": 7.0, "sketch": 0.6, "pixelate": 0.25,
+                       "noise": 0.3, "median": 0.4, "reduce_noise": 0.5}.get(key, 0.5)
+            amount, ok = QInputDialog.getDouble(self, "Filter Amount", "Amount (0.1 - 2.0):",
+                                                default, 0.05, 3.0, 2)
+            if not ok:
+                return
+        self._push_history()
+        self.status_label.setText(f"Applying filter: {key}...")
+        QApplication.processEvents()
+        self.engine.apply_filter_to_active(key, amount)
+        self._record({"op": "filter", "key": key, "amount": float(amount)})
+        self.update_preview()
+        self.status_label.setText(f"Filter applied: {key}")
+
+    # ---------- view ----------
+    def toggle_split_view(self, checked):
+        self.canvas.set_split_mode(checked)
+        self.btn_split.blockSignals(True)
+        self.btn_split.setChecked(checked)
+        self.btn_split.blockSignals(False)
+        if hasattr(self, "split_action"):
+            self.split_action.blockSignals(True)
+            self.split_action.setChecked(checked)
+            self.split_action.blockSignals(False)
+
+    def _toggle_checker(self, checked):
+        self.canvas.show_checker = checked
+        self.canvas.update()
+
+    # ---------- files ----------
+    def new_blank_canvas(self):
+        dlg = CanvasSizeDialog("New Canvas", 1280, 800, self,
+                               note="Choose the width and height of the new canvas.")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        width, height = dlg.size()
+        self._make_new_document(width, height)
+
+    # ---------- project tabs ----------
+    def _capture_doc(self):
+        """Take a copy of the state of the project on screen."""
+        doc = DocumentState()
+        doc.engine = self.engine
+        doc.history = self.history
+        doc.redo_stack = self.redo_stack
+        doc.doc_name = self._doc_name
+        doc.dirty = self._dirty
+        doc.selection_outline = self.selection_outline
+        canvas = getattr(self, "canvas", None)
+        if canvas is not None:
+            doc.zoom = canvas.zoom
+            doc.fit_mode = canvas.fit_mode
+            doc.pan = QPointF(canvas.pan)
+            doc.rotation = getattr(canvas, "rotation", 0.0)
+            doc.pen_paths = copy.deepcopy(canvas.pen_paths)
+            doc.pen_active = canvas.pen_active
+            doc.path_points = [tuple(p) for p in canvas.path_points]
+        doc.frame_mode = self.frame_mode
+        doc.frame_items = self.frame_items
+        doc.video_index = self.video_index
+        doc.video = self.video
+        doc.anim = self.anim
+        doc.anim_export_type = self.anim_export_type
+        doc.fps = float(self.video_fps.value()) if hasattr(self, "video_fps") else 12.0
+        doc.video_frame_version = self._video_frame_version
+        doc.autosaved_version = getattr(self, "_autosaved_version", -1)
+        return doc
+
+    def _apply_doc(self, doc):
+        """Put one project back on screen."""
+        self.stop_play()
+        self.engine = doc.engine
+        self.history = doc.history
+        self.redo_stack = doc.redo_stack
+        self._doc_name = doc.doc_name
+        self._dirty = doc.dirty
+        self.selection_outline = doc.selection_outline
+        self.frame_mode = doc.frame_mode
+        self.frame_items = doc.frame_items
+        self.video_index = doc.video_index
+        self.video = doc.video
+        self.anim = doc.anim
+        self.anim_export_type = doc.anim_export_type
+        self._video_frame_version = doc.video_frame_version
+        self._autosaved_version = getattr(doc, "autosaved_version", -1)
+        self._thumb_cache = {}
+        self._thumb_source = None
+        self._thumb_count = -1
+        self.canvas.selection_rect = None
+        self.canvas.rotation = getattr(doc, "rotation", 0.0)
+        self.canvas.zoom = max(0.02, min(32.0, doc.zoom))
+        self.canvas.fit_mode = doc.fit_mode
+        self.canvas.pan = QPointF(doc.pan)
+        self.canvas.pen_paths = copy.deepcopy(
+            getattr(doc, "pen_paths", []) or [])
+        self.canvas.pen_active = getattr(doc, "pen_active", -1)
+        if not (0 <= self.canvas.pen_active < len(self.canvas.pen_paths)):
+            self.canvas.pen_active = (len(self.canvas.pen_paths) - 1
+                                      if self.canvas.pen_paths else -1)
+        self.canvas.path_points = [tuple(p) for p in
+                                   (getattr(doc, "path_points", []) or [])]
+        self.canvas.pen_selected = None
+        self.canvas.pen_drag_index = None
+        self.canvas.pen_handle_drag = None
+        self.video_fps.setValue(min(60.0, max(1.0, doc.fps)))
+        self._sync_controls()
+        self.refresh_layer_list()
+        self.after_selection_change()
+        if self._frame_source() is not None and self.frame_items:
+            self.video_slider.setRange(0, max(0, self._frame_count() - 1))
+            self.video_slider.setValue(min(self.video_index, self._frame_count() - 1))
+            self.video_label.setText(
+                f"Frame {self.video_index + 1} / {self._frame_count()}")
+            self.video_panel.setVisible(True)
+            self._update_filmstrip()
+            self._update_onion()
+        else:
+            self.video_panel.setVisible(False)
+            self.canvas.onion_pixmaps = []
+        self.update_preview(0)
+        self.canvas.update()
+        self.update_zoom_label()
+        self._sync_tab_name()
+        self._update_title()
+
+    def _blank_doc(self, width=1280, height=800):
+        """A fresh, empty project."""
+        doc = DocumentState()
+        engine = PhotoshopEngine()
+        engine.canvas_size = (int(width), int(height))
+        bg = np.ones((int(height), int(width), 4), dtype=np.float32)
+        engine.layers = [Layer("Background", bg)]
+        engine.active_layer_idx = 0
+        engine.groups = []
+        engine.params = dict(DEFAULT_PARAMS)
+        engine.selection = None
+        doc.engine = engine
+        return doc
+
+    def add_tab(self):
+        """Open another project in a new tab."""
+        if getattr(self, "tab_bar", None) is None or not self.docs:
+            return
+        self.docs[self.current_doc] = self._capture_doc()
+        self.docs.append(self._blank_doc())
+        index = len(self.docs) - 1
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.addTab(self.docs[index].title())
+        self.tab_bar.blockSignals(False)
+        self.tab_bar.setCurrentIndex(index)
+        self.status_label.setText(
+            "New project tab. Copy and paste work in every tab.")
+
+    def _tab_changed(self, index):
+        if self._syncing_tabs or index < 0 or index >= len(self.docs):
+            return
+        if index == self.current_doc:
+            return
+        self._syncing_tabs = True
+        try:
+            self.docs[self.current_doc] = self._capture_doc()
+            self.current_doc = index
+            self._apply_doc(self.docs[index])
+        finally:
+            self._syncing_tabs = False
+
+    def _ask_unsaved(self, names, title, subject):
+        """Ask before unsaved work is lost. True when the user says yes."""
+        if not names:
+            return True
+        if len(names) == 1:
+            head = f"\"{names[0]}\" has unsaved work."
+        else:
+            head = "These projects have unsaved work:\n" + "\n".join(
+                "• " + str(name) for name in names[:6])
+            if len(names) > 6:
+                head += f"\n… and {len(names) - 6} more"
+        ans = QMessageBox.question(
+            self, title, f"{head}\n\nClose {subject} and lose the changes?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return ans == QMessageBox.StandardButton.Yes
+
+    def close_tab(self, index):
+        if index < 0 or index >= len(self.docs):
+            return
+        if len(self.docs) <= 1:
+            self.status_label.setText(
+                "A project must stay open. Use New Canvas to clear it.")
+            return
+        if index == self.current_doc:
+            self.docs[index] = self._capture_doc()
+        doc = self.docs[index]
+        if doc.dirty and not self._ask_unsaved([doc.doc_name or "Untitled"],
+                                               "Close Project", "this project"):
+            return
+        if doc.video is not None:
+            doc.video.close()
+        if doc.anim is not None:
+            doc.anim.close()
+        self.docs.pop(index)
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.removeTab(index)
+        self.tab_bar.blockSignals(False)
+        if index < self.current_doc:
+            # A tab to the left went away, so the shown project moved down one.
+            self.current_doc -= 1
+        elif index == self.current_doc:
+            self.current_doc = min(index, len(self.docs) - 1)
+        self.current_doc = max(0, self.current_doc)
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.setCurrentIndex(self.current_doc)
+        self.tab_bar.blockSignals(False)
+        self._apply_doc(self.docs[self.current_doc])
+
+    def _tab_menu(self, pos):
+        index = self.tab_bar.tabAt(pos)
+        if index < 0:
+            return
+        menu = QMenu(self)
+        act_close = menu.addAction("Close This Tab")
+        act_close.triggered.connect(lambda: self.close_tab(index))
+        act_new = menu.addAction("New Tab")
+        act_new.triggered.connect(lambda: self.add_tab())
+        menu.exec(self.tab_bar.mapToGlobal(pos))
+        menu.deleteLater()
+
+    def _sync_tab_name(self):
+        bar = getattr(self, "tab_bar", None)
+        if bar is None or self.current_doc < 0 or self.current_doc >= bar.count():
+            return
+        name = self._doc_name or "Untitled"
+        if len(name) > 18:
+            name = name[:17] + "…"
+        if bar.tabText(self.current_doc) != name:
+            bar.setTabText(self.current_doc, name)
+        self._update_title()
+
+    def _update_title(self):
+        """Window title: the current project and a mark for unsaved work."""
+        name = self._doc_name or "Untitled"
+        mark = " • unsaved" if getattr(self, "_dirty", False) else ""
+        self.setWindowTitle(f"{name}{mark} — OmniPixel Studio")
+
+    def _make_new_document(self, width, height):
+        if width * height > 120_000_000:
+            QMessageBox.warning(self, "New Canvas",
+                                "That canvas is too large. Use 12000 x 10000 or less.")
+            return
+        self.engine.canvas_size = (int(width), int(height))
+        self.engine.selection = None
+        self.engine.style_reference = None
+        self.engine.params = dict(DEFAULT_PARAMS)
+        bg = np.ones((int(height), int(width), 4), dtype=np.float32)
+        self.engine.layers = [Layer("Background", bg)]
+        self.engine.active_layer_idx = 0
+        self.engine.groups = []
+        self.engine.version = getattr(self.engine, "version", 0) + 1
+        self._doc_name = "Untitled"
+        self.selection_outline = []
+        self.history = []
+        self.redo_stack = []
+        self.canvas.selection_rect = None
+        self.canvas._clear_path()
+        self._sync_controls()
+        self.refresh_layer_list()
+        self.canvas.fit_to_window()
+        self.update_preview()
+        self.status_label.setText(f"New canvas: {int(width)} x {int(height)} px")
+
+    def open_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open Photo or RAW", "",
+            "All Supported (*.jpg *.jpeg *.png *.webp *.tiff *.tif *.bmp *.gif *.psd "
+            "*.cr2 *.cr3 *.nef *.arw *.dng *.raf *.orf *.rw2);;All Files (*)"
+        )
+        if path:
+            try:
+                self.engine.load_base_image(path)
+                self.engine.params = dict(DEFAULT_PARAMS)
+                self._doc_name = os.path.basename(path)
+                self.history = []
+                self.redo_stack = []
+                self.canvas._clear_path()
+                self._push_history()
+                self._sync_controls()
+                self.refresh_layer_list()
+                self.after_selection_change()
+                self.update_preview()
+                self.canvas.fit_to_window()
+                self._add_recent(path)
+            except Exception as e:
+                QMessageBox.critical(self, "Load Error", f"Could not open file:\n{e}")
+
+    def import_image_as_layer(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Image as Layer", "",
+            "All Supported (*.jpg *.jpeg *.png *.webp *.tiff *.tif *.bmp *.gif);;All Files (*)"
+        )
+        if path:
+            try:
+                self._push_history()
+                self.engine.add_image_layer(path)
+                self.refresh_layer_list()
+                self.update_preview()
+            except Exception as e:
+                QMessageBox.critical(self, "Layer Error", f"Could not add layer:\n{e}")
+
+    def save_project(self):
+        if not self.engine.layers:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save Project", "omnipixel_project.omp",
+                                              "OmniPixel Project (*.omp)")
+        if not path:
+            return
+        if not path.lower().endswith(".omp"):
+            path += ".omp"
+        try:
+            self.engine.save_project(path)
+            self._doc_name = os.path.basename(path)
+            self._dirty = False
+            self.docs[self.current_doc] = self._capture_doc()
+            self._drop_autosave(self.current_doc)
+            self._sync_tab_name()
+            self._update_title()
+            self._add_recent(path)
+            QMessageBox.information(self, "Project Saved", f"Project saved to:\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Save Error", f"Could not save project:\n{e}")
+
+    def open_project(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open Project", "",
+                                              "OmniPixel Project (*.omp);;All Files (*)")
+        if not path:
+            return
+        self._load_project_file(path)
+
+    def _load_project_file(self, path, quiet=False, doc_name=None):
+        try:
+            self.engine.load_project(path)
+            self._doc_name = doc_name or os.path.basename(path)
+            self.history = []
+            self.redo_stack = []
+            self.canvas._clear_path()
+            self._push_history()
+            self._sync_controls()
+            self.refresh_layer_list()
+            self.after_selection_change()
+            self.update_preview()
+            self.canvas.fit_to_window()
+            if not quiet:
+                self._add_recent(path)
+                self.status_label.setText(f"Opened {os.path.basename(path)}")
+            self._sync_tab_name()
+            self._update_title()
+        except Exception as e:
+            QMessageBox.critical(self, "Open Error", f"Could not open project:\n{e}")
+
+    def load_style_ref(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Select Style DNA Reference", "",
+                                              "Images (*.jpg *.jpeg *.png *.webp)")
+        if path:
+            self.engine.load_style_reference(path)
+            QMessageBox.information(self, "Style DNA Loaded",
+                                    "Reference color & tone DNA extracted!")
+
+    def _numpy_to_pixmap(self, arr):
+        h, w, ch = arr.shape
+        fmt = QImage.Format.Format_RGBA8888 if ch == 4 else QImage.Format.Format_RGB888
+        qimg = QImage(np.ascontiguousarray(arr).data, w, h, ch * w, fmt).copy()
+        return QPixmap.fromImage(qimg)
+
+    def update_preview(self, delay=None):
+        """Ask the preview thread for a new picture. Quick calls are merged."""
+        if not self.engine.layers or not hasattr(self, "canvas"):
+            return
+        if delay is None:
+            delay = 70 if self.canvas.is_drawing else 16
+        self._preview_timer.start(max(0, int(delay)))
+
+    def _layer_fingerprint(self):
+        """Cheap summary of every layer. Tells if the picture itself changed."""
+        parts = []
+        for layer in self.engine.layers:
+            parts.append((id(layer.rgba), layer.visible, round(layer.opacity, 3),
+                          layer.blend_mode, bool(layer.clipped), layer.group,
+                          _small_signature(layer.rgba), _small_signature(layer.mask),
+                          getattr(layer, "_paint_version", 0),
+                          bool(layer_has_effects(layer))))
+        for g in self.engine.groups:
+            parts.append(("group", g.get("name"), bool(g.get("visible", True)),
+                          round(float(g.get("opacity", 1.0)), 3), g.get("blend")))
+        return tuple(parts)
+
+    def _run_preview_job(self):
+        if not self.engine.layers or not hasattr(self, "canvas"):
+            return
+        scale = self._preview_scale()
+        snap = preview_snapshot(self.engine, scale)
+        finger = self._layer_fingerprint()
+        cached = self._preview_composite
+        if (cached is not None and cached[0] == finger
+                and abs(cached[1] - scale) < 1e-6):
+            # Same pixels, only the sliders moved: skip the layer merge.
+            snap["composite"] = cached[2]
+            snap["alpha"] = cached[3] if len(cached) > 3 else None
+        self._preview_fingerprint = finger
+        self._preview_job_scale = scale
+        self._pending_preview = snap
+        self._start_preview_job()
+
+    def _start_preview_job(self):
+        if self._preview_thread is not None and self._preview_thread.isRunning():
+            return
+        if self._pending_preview is None:
+            return
+        snap = self._pending_preview
+        self._pending_preview = None
+        want_before = bool(getattr(self.canvas, "split_mode", False))
+
+        def job():
+            prev = build_preview_engine(snap)
+            if snap.get("composite") is not None:
+                key = (round(1.0, 6), prev.layer_key())
+                prev._cached_composite = (key, snap["composite"])
+                prev._cached_alpha = (key, snap.get("alpha"))
+            after = prev.render(1.0)
+            before = prev.render_unadjusted(1.0) if want_before else None
+            comp = getattr(prev, "_cached_composite", None)
+            alpha = None
+            cached_alpha = getattr(prev, "_cached_alpha", None)
+            if cached_alpha is not None:
+                alpha = cached_alpha[1]
+            return (straight_rgba(before, alpha) if before is not None else None,
+                    straight_rgba(after, alpha), None if comp is None else comp[1], alpha)
+
+        self._preview_thread = PreviewWorker(job, self)
+        self._preview_thread.done.connect(self._on_preview_done)
+        self._preview_thread.start()
+
+    def _on_preview_done(self, before, after, comp, alpha, ok):
+        if ok and after is not None and hasattr(self, "canvas"):
+            if comp is not None:
+                self._preview_composite = (self._preview_fingerprint,
+                                           self._preview_job_scale, comp, alpha)
+            if before is not None:
+                self.canvas.before_pixmap = self._numpy_to_pixmap(before)
+            self.canvas.set_after_pixmap(self._numpy_to_pixmap(after))
+        self._start_preview_job()
+
+    def render_preview_now(self):
+        """Render the preview on this thread. Used by tests and exports."""
+        if not self.engine.layers or not hasattr(self, "canvas"):
+            return
+        scale = self._preview_scale()
+        before_arr = self.engine.render_unadjusted(preview_scale=scale)
+        after_arr = self.engine.render(preview_scale=scale)
+        _, alpha = self.engine._composite(scale)
+        if before_arr is not None and after_arr is not None:
+            self.canvas.set_pixmaps(self._numpy_to_pixmap(straight_rgba(before_arr, alpha)),
+                                    self._numpy_to_pixmap(straight_rgba(after_arr, alpha)))
+
+    def wait_for_previews(self):
+        """Finish the waiting preview job now. Used by tests and exports."""
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+            self._run_preview_job()
+        t = getattr(self, "_preview_thread", None)
+        if t is not None and t.isRunning():
+            t.wait(5000)
+
+    def closeEvent(self, event):
+        try:
+            self.docs[self.current_doc] = self._capture_doc()
+        except Exception:
+            pass
+        names = [doc.doc_name or "Untitled" for doc in self.docs
+                 if doc.dirty and doc.engine is not None and doc.engine.layers]
+        if not self._ask_unsaved(names, "Close OmniPixel Studio", "the app"):
+            event.ignore()
+            return
+        if names:
+            # The user chose to lose the work, so do not bring it back later.
+            self._clear_autosave()
+        self._close_video()
+        t = getattr(self, "_preview_thread", None)
+        if t is not None and t.isRunning():
+            t.cancelled = True
+            t.wait(3000)
+        super().closeEvent(event)
+
+    def export_image(self):
+        if not self.engine.layers:
+            return
+        rgba = self.engine.render_rgba(preview_scale=1.0)
+        if rgba is None:
+            return
+        clear_parts = bool(rgba[:, :, 3].min() < 250)
+        if clear_parts:
+            # Clear pixels need a file type that keeps them.
+            filters = (
+                "PNG Lossless (*.png);;WebP (*.webp);;TIFF (*.tiff);;"
+                "JPEG (*.jpg);;PDF Document (*.pdf);;BMP (*.bmp);;ICO Icon (*.ico)"
+            )
+            start = "omnipixel_export.png"
+        else:
+            filters = (
+                "JPEG (*.jpg);;PNG Lossless (*.png);;WebP (*.webp);;TIFF (*.tiff);;"
+                "PDF Document (*.pdf);;BMP (*.bmp);;ICO Icon (*.ico)"
+            )
+            start = "omnipixel_export"
+        path, chosen = QFileDialog.getSaveFileName(self, "Universal Export", start, filters)
+        if not path:
+            return
+        try:
+            ext = os.path.splitext(path)[1].lower()
+            if not ext:
+                path += ".png" if clear_parts else ".jpg"
+                ext = os.path.splitext(path)[1].lower()
+            keeps_alpha = ext in (".png", ".webp", ".tif", ".tiff", ".tga", ".ppm")
+            if keeps_alpha:
+                img = Image.fromarray(rgba)
+            else:
+                # No clear pixels in these files, so lay the picture on white.
+                flat = rgba[:, :, :3].astype(np.float32) / 255.0
+                a = rgba[:, :, 3:4].astype(np.float32) / 255.0
+                flat = flat * a + (1.0 - a)
+                img = Image.fromarray(
+                    np.clip(flat * 255.0, 0, 255).round().astype(np.uint8))
+            kwargs = {}
+            if ext in (".jpg", ".jpeg", ".webp"):
+                q, ok = QInputDialog.getInt(self, "Export Quality", "Quality (1-100):", 95, 1, 100)
+                kwargs["quality"] = q if ok else 95
+            save_image_pil(img, path, kwargs.get("quality", 95))
+            QMessageBox.information(self, "Export Complete",
+                                    f"Saved full-resolution file to:\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Export Error", f"Could not export:\n{e}")
+
+    def _preview_scale(self):
+        """Preview size follows the canvas on screen, so big images stay quick."""
+        cw, ch = self.engine.canvas_size or (0, 0)
+        if not cw or not ch:
+            return 0.5
+        c = getattr(self, "canvas", None)
+        view_w = 900.0
+        zoomed = False
+        if c is not None:
+            if c.width() > 50:
+                view_w = float(c.width())
+            if not c.fit_mode:
+                zoomed = True
+                view_w = max(view_w, cw * c.view_scale)
+        scale = max(0.1, min(1.0, view_w / float(cw)))
+        pixels = float(cw) * float(ch)
+        cap = 6_000_000.0 if zoomed else 2_500_000.0
+        if pixels * scale * scale > cap:
+            scale = max(0.1, (cap / pixels) ** 0.5)
+        return scale
+
+    def layer_style(self):
+        layer = self.engine.active_layer()
+        if layer is None:
+            QMessageBox.information(self, "Layer Style", "Select a layer first.")
+            return
+        dlg = LayerStyleDialog(layer.effects, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._push_history()
+        layer.effects = dlg.result_effects()
+        self.refresh_layer_list()
+        self.update_preview()
+        self.status_label.setText("Layer style applied." if layer_has_effects(layer)
+                                  else "Layer style removed.")
+
+    def export_psd(self):
+        if not self.engine.layers:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export Layers as PSD",
+                                              "omnipixel_layers.psd", "Photoshop PSD (*.psd)")
+        if not path:
+            return
+        if not path.lower().endswith(".psd"):
+            path += ".psd"
+        try:
+            self.engine.export_psd(path)
+            self._add_recent(path)
+            QMessageBox.information(self, "PSD Saved", f"Saved a layered PSD to:\n{path}")
+        except Exception as e:
+            QMessageBox.critical(self, "PSD Error", f"Could not save PSD:\n{e}")
+
+    def export_normal_map(self):
+        if not self.engine.layers:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save 3D Normal Map", "normal_map.png",
+                                              "PNG (*.png)")
+        if path:
+            rendered = self.engine.render(preview_scale=1.0).astype(np.float32) / 255.0
+            gray = cv2.cvtColor(rendered, cv2.COLOR_RGB2GRAY)
+            dx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+            dy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+            dz = np.ones_like(gray) * 0.5
+            norm = np.sqrt(dx ** 2 + dy ** 2 + dz ** 2)
+            normal_map = np.dstack((-dx / norm, -dy / norm, dz / norm))
+            normal_rgb = ((normal_map + 1.0) * 0.5 * 255.0).astype(np.uint8)
+            Image.fromarray(normal_rgb).save(path)
+            QMessageBox.information(self, "3D Map Exported", f"Normal map saved to:\n{path}")
+
+    def export_height_map(self):
+        if not self.engine.layers:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Save Height / Depth Map",
+                                              "height_map.png", "PNG (*.png)")
+        if path:
+            rendered = self.engine.render(preview_scale=1.0).astype(np.float32) / 255.0
+            gray = cv2.cvtColor(rendered, cv2.COLOR_RGB2GRAY)
+            blur = cv2.GaussianBlur(gray, (0, 0), 2.0)
+            height = np.clip(0.5 + (gray - blur) * 3.0, 0, 1)
+            Image.fromarray((height * 255).astype(np.uint8)).save(path)
+            QMessageBox.information(self, "Height Map Exported", f"Height map saved to:\n{path}")
+
+    # ---------- help ----------
+    def _show_help(self):
+        text = (
+            "TOOLS\n"
+            "V Move · M Marquee · Shift+M Ellipse · L Lasso · W Wand · C Crop\n"
+            "P Pen · Shift+P Freeform Pen · B Brush · E Eraser · Shift+E Magic Eraser\n"
+            "S Clone · J Heal · O Dodge · Shift+O Burn · T Text · I Eyedropper\n"
+            "G Bucket · Shift+G Gradient · N Line · U Rect · Z Zoom · H Hand\n"
+            "Smudge, Blur, Sharpen and Sponge have no letter key; use the Tools menu.\n"
+            "Space+drag pans the view. The mouse wheel zooms.\n\n"
+            "Brushes and modes\n"
+            "  Pick a preset: Pencil, Airbrush, Marker, Spray, Chalk, Watercolor and more.\n"
+            "  Mode sets how paint mixes: Normal, Multiply, Screen, Soft Light, Erase...\n"
+            "  Spacing sets the gap between dabs. Scatter spreads the dabs.\n"
+            "  Roundness makes an oval tip. Angle turns that oval.\n"
+            "  Taper fades the tip in at the start of a stroke.\n"
+            "  Use pen pressure lets a drawing tablet change the size.\n"
+            "  Dual tip adds a second small tip beside the main one.\n"
+            "  Save Preset stores all of these under your own name.\n\n"
+            "Pen and paths\n"
+            "  Click adds a point. Drag makes a curve. Click the first point to close.\n"
+            "  Click a path line to add a point there.\n"
+            "  Double-click a point to switch it between a corner and a smooth curve.\n"
+            "  Path Select (A) moves points and handles. Delete removes a point.\n"
+            "  Path edits can be undone with Ctrl+Z.\n"
+            "  Pen Mode: Path keeps the path, Shape fills it, Selection makes a selection.\n"
+            "  Use Make Selection, Fill Path, Stroke Path or Delete Path at any time.\n\n"
+            "Layer styles\n"
+            "  Layer > Layer Style adds a drop shadow, an outer glow or a stroke.\n"
+            "  A layer with a style shows 'fx' in the layer list.\n\n"
+            "Groups and clipping\n"
+            "  Pick a group in the layers panel, or press + Group to make one.\n"
+            "  Group opacity and blend act on all layers in the group.\n"
+            "  Clip to layer below keeps a layer inside the shape of the layer below.\n\n"
+            "Text\n"
+            "  Text layers stay editable. Layer > Edit Text changes the words,\n"
+            "  size, color and place at any time.\n\n"
+            "Painting\n"
+            "  [ and ] change brush size. Alt+Click samples a color.\n"
+            "  Alt+Click with Clone or Heal sets the source point.\n"
+            "  Right-click the picture for a menu that follows the active tool.\n\n"
+            "Convert and cut out\n"
+            "  File > Image Converter changes any image to PNG, JPEG, WebP, TIFF,\n"
+            "  BMP, GIF, ICO, TGA, PPM or PDF. Add many files at once.\n"
+            "  Layer > Remove Background cuts out the subject automatically,\n"
+            "  by background color, or to the selection. The background goes clear.\n\n"
+            "Selections\n"
+            "  Edits, filters and fills apply only inside a selection.\n"
+            "  Ctrl+A all · Ctrl+D deselect · Ctrl+Shift+I invert.\n"
+            "  A click with the marquee or ellipse clears the selection.\n"
+            "  Ctrl+C copies the selection, or the whole layer with no selection.\n"
+            "  Ctrl+X cuts the selection to a new layer above the active layer.\n"
+            "  Ctrl+V pastes the copied selection as a new layer in the same place.\n"
+            "  Select > Select Subject gives an AI style cutout.\n\n"
+            "Layers\n"
+            "  Ctrl+J duplicate · Ctrl+E merge down · Ctrl+Shift+N new layer.\n"
+            "  Add a mask from a selection, then apply or drop it.\n\n"
+            "Edit\n"
+            "  Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+T free transform.\n"
+            "  Ctrl+S saves an .omp project with all layers.\n"
+            "  File > Export Layers as PSD writes a PSD other editors can open.\n"
+            "  Open a PSD to keep its layers, blend modes and names.\n"
+            "  File > Batch Process runs one edit on many files.\n"
+            "  Ctrl+Alt+A opens Actions: record edits, then play them again.\n"
+            "  The editor auto-saves a recovery copy every 2 minutes.\n"
+            "  File > Open Recent keeps the last 8 files.\n"
+            "  Press Tab to hide or show both side panels.\n\n"
+            "View\n"
+            "  Top and left rulers show image pixels. Drag from a ruler to add a guide.\n"
+            "  Ctrl+wheel turns the view. The wheel zooms at the mouse point.\n"
+            "  View > Clear Guides removes all guides.\n\n"
+            "Color\n"
+            "  The swatch row under the colors sets the foreground color.\n"
+            "  The dashed row under it keeps the colors you used last.\n\n"
+            "Size\n"
+            "  New Canvas asks for width and height, or pick a preset.\n"
+            "  Image > Image Size (Ctrl+Alt+I) and Canvas Size do the same.\n"
+            "  Use 'Keep aspect ratio' to link width and height.\n"
+        )
+        QMessageBox.information(self, "Shortcuts & Tool Guide", text)
+
+    def _show_about(self):
+        QMessageBox.information(
+            self, "About OmniPixel",
+            "OmniPixel Studio\n\n"
+            "A Photoshop-class layer editor built with PyQt6, NumPy, OpenCV and Pillow.\n\n"
+            "Layer stack with 26 blend modes, masks and layer styles, non-destructive\n"
+            "tone, color and detail adjustments, selection tools, 25 filters, editable\n"
+            "pen paths, brush presets with angle and dual tip, undo history, RAW import,\n"
+            "project save/load, layered PSD export and 3D map export.\n\n"
+            "Note: this is an independent editor that follows Photoshop's workflow.\n"
+            "It does not include Adobe code or cloud services."
+        )
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = OmniPixelApp()
+    window.show()
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        path = sys.argv[1]
+        QTimer.singleShot(400, lambda: window.open_path(path))
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1151 @@
+"""Headless checks for OmniPixel Studio.
+
+Run:  python tests/test_editor.py
+
+Every test prints PASS or FAIL. The script exits with code 1 if one test fails.
+The window is never shown; Qt runs in the "offscreen" mode.
+"""
+
+import os
+import sys
+import tempfile
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import importlib.util
+
+spec = importlib.util.spec_from_file_location("omp", os.path.join(ROOT, "omnipixel-v5.py"))
+omp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(omp)
+sys.excepthook = sys.__excepthook__
+
+import numpy as np
+from PIL import Image
+from PyQt6.QtCore import Qt, QPoint, QEvent
+from PyQt6.QtGui import QKeyEvent, QContextMenuEvent
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QComboBox, QMessageBox, QPushButton
+
+TMP = tempfile.mkdtemp(prefix="omp_tests_")
+RESULTS = []
+
+
+def sync(win, app):
+    """Draw the preview now and paint the canvas, so hit tests have a rect."""
+    win.render_preview_now()
+    app.processEvents()
+    win.canvas.repaint()
+    app.processEvents()
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, bool(ok)))
+    text = "" if detail is None else str(detail)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  {text}" if text else ""))
+
+
+def all_actions(menu):
+    """Every action in a menu, including its submenus."""
+    out = []
+    for act in menu.actions():
+        out.append(act)
+        if act.menu() is not None:
+            out += all_actions(act.menu())
+    return out
+
+
+def main():
+    QMessageBox.question = lambda *a, **k: QMessageBox.StandardButton.No
+    QMessageBox.information = lambda *a, **k: QMessageBox.StandardButton.Ok
+    QMessageBox.warning = lambda *a, **k: QMessageBox.StandardButton.Ok
+    QMessageBox.critical = lambda *a, **k: QMessageBox.StandardButton.Ok
+
+    app = QApplication(sys.argv)
+    win = omp.OmniPixelApp()
+    win.recent_path = os.path.join(TMP, "recent.json")
+    win.autosave_path = os.path.join(TMP, "auto.omp")
+    win.autosave_meta_path = win.autosave_path + ".json"
+    win.recent_files = []
+    win.resize(1600, 940)
+    win.show()
+    win._make_new_document(320, 240)
+    sync(win, app)
+    canvas = win.canvas
+
+    check("app builds with 28 tools", len(win.tool_group.buttons()) == 28,
+          len(win.tool_group.buttons()))
+
+    # --- pen points -------------------------------------------------------
+    win._select_tool("pen")
+
+    def wp(px, py):
+        r = canvas.image_draw_rect
+        cw, ch = win.engine.canvas_size
+        return QPoint(int(r.x() + px / cw * r.width()), int(r.y() + py / ch * r.height()))
+
+    for pt in [(40, 40), (200, 40), (240, 180)]:
+        QTest.mouseClick(canvas, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, wp(*pt))
+    check("pen adds three points", len(canvas.pen_nodes) == 3, len(canvas.pen_nodes))
+    if len(canvas.pen_nodes) < 3:
+        print("  canvas rect:", canvas.image_draw_rect)
+        win.close()
+        return 1
+    canvas.pen_selected = 1
+    canvas.pen_move_node(1, (210, 60), (0, 0))
+    check("pen moves one point", abs(canvas.pen_nodes[1]["p"][0] - 210) <= 2,
+          canvas.pen_nodes[1]["p"])
+    seg = canvas.pen_segment_hit_test((125, 50))
+    idx = canvas.pen_insert_point(seg, (125, 50))
+    check("click on a segment adds a point", idx == 1 and len(canvas.pen_nodes) == 4, len(canvas.pen_nodes))
+    win._push_history()
+    canvas.pen_delete_node(1)
+    win.undo()
+    check("undo brings a deleted point back", len(canvas.pen_nodes) == 4, len(canvas.pen_nodes))
+    smooth = canvas.pen_toggle_smooth(0)
+    check("double-click makes a smooth point", smooth and canvas.pen_nodes[0]["out"] is not None)
+    win.path_stroke()
+    check("stroke path clears the pen helper",
+          not canvas.pen_nodes and not canvas.path_points)
+    canvas.pen_nodes = [{"p": (12, 12), "in": None, "out": None},
+                        {"p": (140, 12), "in": None, "out": None},
+                        {"p": (140, 96), "in": None, "out": None}]
+    win.path_fill()
+    check("fill path clears the pen helper", not canvas.pen_nodes)
+    win.pen_mode = "Shape"
+    canvas.pen_nodes = [{"p": (20, 20), "in": None, "out": None},
+                        {"p": (150, 20), "in": None, "out": None},
+                        {"p": (150, 110), "in": None, "out": None}]
+    canvas.finish_current_path(True)
+    check("shape mode clears the pen helper", not canvas.pen_nodes)
+    win.pen_mode = "Path"
+    canvas.pen_nodes = [{"p": (30, 30), "in": None, "out": None},
+                        {"p": (100, 30), "in": None, "out": None},
+                        {"p": (100, 90), "in": None, "out": None}]
+    win._select_tool("brush")
+    hidden_kept = len(canvas.pen_nodes) == 3
+    win._select_tool("pen")
+    check("leaving the pen tool keeps the path",
+          hidden_kept and len(canvas.pen_nodes) == 3)
+    layer = win.engine.active_layer()
+    layer.locked = True
+    win.path_stroke()
+    stroke_kept = len(canvas.pen_nodes) == 3
+    win.pen_mode = "Shape"
+    canvas.finish_current_path(True)
+    shape_kept = len(canvas.pen_nodes) == 3
+    locked_msg = "locked" in win.status_label.text()
+    layer.locked = False
+    canvas._clear_path()
+    win.pen_mode = "Path"
+    check("a locked layer keeps the pen path",
+          stroke_kept and shape_kept and locked_msg,
+          (stroke_kept, shape_kept, locked_msg))
+    win.pen_mode = "Shape"
+    canvas.pen_nodes = [{"p": (40, 40), "in": None, "out": None},
+                        {"p": (110, 40), "in": None, "out": None},
+                        {"p": (110, 100), "in": None, "out": None}]
+    win._select_tool("brush")
+    canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Return,
+                                   Qt.KeyboardModifier.NoModifier))
+    check("Enter does not fill a hidden path", len(canvas.pen_nodes) == 3)
+    win.pen_mode = "Path"
+    canvas._clear_path()
+    win._select_tool("pen")
+    rect = canvas.image_draw_rect
+    if rect.top() > 60:
+        off_widget = QPoint(rect.center().x(), rect.top() - 40)
+        off_x = False
+    else:
+        off_widget = QPoint(rect.left() - 40, rect.center().y())
+        off_x = True
+    off_pt = canvas._widget_to_image_coords(off_widget, allow_outside=True)
+    blocked = canvas._widget_to_image_coords(off_widget)
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, off_widget)
+    off_ok = off_pt is not None and ((off_pt[0] < 0) if off_x else (off_pt[1] < 0))
+    check("pen can place a point off the picture",
+          off_ok and blocked is None and len(canvas.pen_nodes) == 1
+          and ((canvas.pen_nodes[0]["p"][0] < 0) if off_x
+               else (canvas.pen_nodes[0]["p"][1] < 0)),
+          (off_pt, blocked, canvas.pen_nodes[:1]))
+    canvas._clear_path()
+
+    # --- separate pen lines -----------------------------------------------
+    win._select_tool("pen")
+    win.pen_mode = "Path"
+    canvas._clear_path()
+    canvas.pen_nodes = [{"p": (10, 10), "in": None, "out": None},
+                        {"p": (60, 10), "in": None, "out": None},
+                        {"p": (60, 60), "in": None, "out": None}]
+    canvas.finish_current_path(True)
+    first_done = len(canvas.pen_paths) == 1 and canvas.pen_paths[0]["done"]
+    canvas._pen_click((100, 100))
+    canvas._pen_click((150, 100))
+    canvas._pen_click((150, 150))
+    second_ok = (len(canvas.pen_paths) == 2
+                 and len(canvas.pen_paths[0]["nodes"]) == 3
+                 and len(canvas.pen_nodes) == 3)
+    check("a new pen line keeps the first line", first_done and second_ok,
+          (first_done, [len(p["nodes"]) for p in canvas.pen_paths]))
+    win.path_fill()
+    check("filling one line keeps the other lines",
+          len(canvas.pen_paths) == 1 and len(canvas.pen_paths[0]["nodes"]) == 3,
+          [len(p["nodes"]) for p in canvas.pen_paths])
+    canvas._clear_path()
+    canvas.pen_nodes = [{"p": (10, 10), "in": None, "out": None},
+                        {"p": (60, 10), "in": None, "out": None},
+                        {"p": (60, 60), "in": None, "out": None}]
+    win.path_new()
+    canvas._pen_click((100, 100))
+    check("New Path starts a second line", len(canvas.pen_paths) == 2,
+          [len(p["nodes"]) for p in canvas.pen_paths])
+    canvas._clear_path()
+    canvas.pen_nodes = [{"p": (10, 10), "in": None, "out": None},
+                        {"p": (60, 10), "in": None, "out": None},
+                        {"p": (60, 60), "in": None, "out": None}]
+    canvas.pen_nodes = [{"p": (200, 200), "in": None, "out": None},
+                        {"p": (260, 200), "in": None, "out": None},
+                        {"p": (260, 260), "in": None, "out": None}]
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, wp(35, 10))
+    check("clicking a line selects it",
+          canvas.pen_active == 0 and len(canvas.pen_nodes) == 3,
+          (canvas.pen_active, len(canvas.pen_nodes)))
+    canvas._clear_path()
+
+    # --- brush ------------------------------------------------------------
+    win._select_tool("brush")
+    layer = win.engine.active_layer()
+    canvas.brush_size = 40
+    canvas.brush_hardness = 1.0
+    canvas.brush_opacity = 1.0
+    canvas.brush_roundness = 0.3
+    canvas.brush_angle = 0
+    layer.rgba[:] = 0.0
+    canvas._paint_dab(layer, 150, 120)
+    ys, xs = np.where(layer.rgba[:, :, 3] > 0.2)
+    check("roundness makes an oval tip", (xs.max() - xs.min()) > 2 * (ys.max() - ys.min()),
+          (xs.max() - xs.min(), ys.max() - ys.min()))
+    canvas.brush_roundness = 1.0
+    canvas.dual_enabled = True
+    layer.rgba[:] = 0.0
+    canvas._paint_dab(layer, 150, 120)
+    check("dual tip paints", layer.rgba[:, :, 3].max() > 0.2)
+    canvas.dual_enabled = False
+    canvas.taper = 100
+    check("taper fades the start of a stroke", canvas._taper_scale(0.0) < 0.5)
+    canvas.taper = 0
+    check("calligraphy preset sets a flat tip",
+          win.brush_presets[5][7] < 60, win.brush_presets[5][7])
+
+    # --- dodge, burn, sharpen ---------------------------------------------
+    layer = win.engine.active_layer()
+    canvas.brush_size = 30
+    canvas.brush_hardness = 1.0
+    canvas.brush_opacity = 1.0
+    canvas.brush_roundness = 1.0
+    win._select_tool("dodge")
+    layer.rgba[:] = [0.4, 0.4, 0.4, 1.0]
+    canvas._stroke_between((150, 120), (150, 120))
+    dodge_v = float(layer.rgba[120, 150, 0])
+    win._select_tool("burn")
+    layer.rgba[:] = [0.4, 0.4, 0.4, 1.0]
+    canvas._stroke_between((150, 120), (150, 120))
+    burn_v = float(layer.rgba[120, 150, 0])
+    check("dodge lightens and burn darkens",
+          dodge_v > 0.45 and burn_v < 0.35, (dodge_v, burn_v))
+    win._select_tool("dodge")
+    hits = []
+    real_dab = canvas._paint_dab
+
+    def count_dab(*_args, **_kwargs):
+        hits.append(1)
+
+    canvas._paint_dab = count_dab
+    try:
+        canvas._stroke_between((150, 120), (150, 120))
+    finally:
+        canvas._paint_dab = real_dab
+    check("a dodge click paints one dab", len(hits) == 1, len(hits))
+    win._select_tool("sharpen")
+    layer.rgba[:] = [0.5, 0.5, 0.5, 1.0]
+    layer.rgba[:, :150] = [0.2, 0.2, 0.2, 1.0]
+    before = layer.rgba.copy()
+    canvas._stroke_between((150, 120), (150, 120))
+    left = float(layer.rgba[120, 149, 0])
+    right = float(layer.rgba[120, 151, 0])
+    check("sharpen increases the edge contrast",
+          (right - left) > 0.31 and not np.allclose(before, layer.rgba),
+          (left, right))
+    win._make_new_document(200, 200)
+    canvas.fit_to_window()
+    sync(win, app)
+    layer = win.engine.active_layer()
+    layer.rgba[:] = [0.4, 0.4, 0.4, 1.0]
+    win._select_tool("dodge")
+    press_pt = wp(100, 100)
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, press_pt)
+    QTest.mouseMove(canvas, QPoint(press_pt.x() + 30, press_pt.y()))
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier,
+                       QPoint(press_pt.x() + 30, press_pt.y()))
+    mouse_dodge = float(layer.rgba[100, 110, 0])
+    check("dodge works with the mouse", mouse_dodge > 0.45, mouse_dodge)
+    win._make_new_document(200, 200)
+    canvas.fit_to_window()
+    sync(win, app)
+    layer = win.engine.active_layer()
+    win._select_tool("dodge")
+    layer.locked = True
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, wp(50, 50))
+    locked_hint = "locked" in win.status_label.text()
+    layer.locked = False
+    layer.rgba[:] = 0.0
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, wp(60, 60))
+    clear_hint = "clear" in win.status_label.text()
+    check("dodge explains a locked or clear layer",
+          locked_hint and clear_hint, (locked_hint, clear_hint))
+    win._make_new_document(1000, 1000)
+    sync(win, app)
+    layer = win.engine.active_layer()
+    layer.rgba[:] = [0.4, 0.4, 0.4, 1.0]
+    win._select_tool("dodge")
+    canvas.brush_size = 2
+    before_fp = win._layer_fingerprint()
+    canvas._paint_dab(layer, 303, 303, dodge=True)
+    after_fp = win._layer_fingerprint()
+    check("a small dodge dab refreshes the preview",
+          before_fp != after_fp)
+    win._make_new_document(200, 200)
+    sync(win, app)
+
+    # --- layer effects ----------------------------------------------------
+    win._make_new_document(120, 120)
+    sync(win, app)
+    lay = win.engine.active_layer()
+    lay.rgba[:] = 0.0
+    lay.rgba[40:80, 40:80] = [1.0, 0.0, 0.0, 1.0]
+    eff = omp.default_effects()
+    eff["stroke"]["on"] = True
+    eff["stroke"]["width"] = 3
+    eff["stroke"]["color"] = [0, 0, 255]
+    lay.effects = eff
+    shot = win.engine.render(1.0)
+    check("stroke draws outside the layer",
+          shot[38, 60][2] > 150 and shot[35, 60][2] < 60, shot[38, 60])
+
+    # --- groups and clipping ---------------------------------------------
+    base = np.zeros((120, 120, 4), np.float32)
+    base[30:90, 30:90] = [1.0, 0.0, 0.0, 1.0]
+    win.engine.layers = [omp.Layer("Base", base)]
+    top = np.zeros((120, 120, 4), np.float32)
+    top[:, :] = [0.0, 1.0, 0.0, 1.0]
+    win.engine.layers.append(omp.Layer("Top", top))
+    win.engine.layers[1].clipped = True
+    clipped = win.engine.render(1.0)
+    check("clipping keeps the top inside the base",
+          clipped[60, 60][1] > 200 and clipped[5, 5][1] < 20, clipped[5, 5])
+    win.engine.layers[1].clipped = False
+    grp = win.engine.add_group("Test")
+    win.engine.layers[1].group = grp
+    win.engine.group_info(grp)["opacity"] = 0.5
+    half = win.engine.render(1.0)
+    check("group opacity halves the result", 100 < half[60, 60][1] < 160, half[60, 60])
+    win.engine.group_info(grp)["visible"] = False
+    hidden = win.engine.render(1.0)
+    check("a hidden group is not drawn", hidden[60, 60][1] < 20, hidden[60, 60])
+
+    # --- text -------------------------------------------------------------
+    win.engine.add_text_layer("Test", (255, 255, 0), 40, (10, 10))
+    text_layer = win.engine.active_layer()
+    before = text_layer.rgba.copy()
+    ok = win.engine.update_text_layer(text_layer, {"text": "Changed"})
+    check("text layer can be edited", ok and text_layer.text_info["text"] == "Changed"
+          and not np.array_equal(before, text_layer.rgba))
+    dlg = omp.TextLayerDialog(text_layer.text_info)
+    check("text dialog returns the values", dlg.result_info()["text"] == "Changed")
+    dlg.deleteLater()
+
+    # --- PSD round trip ---------------------------------------------------
+    psd_path = os.path.join(TMP, "round.psd")
+    win.engine.layers[0].name = "Square"
+    win.engine.layers[1].blend_mode = "Screen"
+    win.engine.export_psd(psd_path)
+    parsed = omp.read_psd_layers(psd_path)
+    check("PSD export makes a readable file",
+          parsed is not None and parsed[0] == 120 and parsed[1] == 120,
+          None if parsed is None else (parsed[0], parsed[1]))
+    if parsed:
+        names = [l.name for l in parsed[2]]
+        check("PSD keeps layer names and blend mode",
+              "Square" in names and parsed[2][1].blend_mode == "Screen", names)
+        check("PSD keeps layer pixels",
+              np.array_equal(parsed[2][0].rgba, win.engine.layers[0].rgba))
+
+    # --- project file -----------------------------------------------------
+    proj = os.path.join(TMP, "project.omp")
+    win.engine.save_project(proj)
+    before_render = win.engine.render(1.0).copy()
+    win.engine.layers = []
+    win.engine.groups = []
+    win.engine.load_project(proj)
+    check("project keeps groups, styles and pixels",
+          win.engine.group_names() == ["Test"] and
+          np.array_equal(before_render, win.engine.render(1.0)))
+
+    # --- preview thread ---------------------------------------------------
+    win.update_preview()
+    win.wait_for_previews()
+    for _ in range(20):
+        app.processEvents()
+    check("background preview sets the canvas",
+          canvas.after_pixmap is not None and canvas.after_pixmap.width() > 0)
+
+    # The preview merge is cached: a slider must still change the picture,
+    # and a pixel edit must drop the cache.
+    win._make_new_document(160, 160)
+    sync(win, app)
+    flat = win.engine.layers[0]
+    flat.rgba[:, :, :] = [0.4, 0.4, 0.4, 1.0]
+    win.engine.params["exposure"] = 0.0
+    win.render_preview_now()
+    base_px = canvas.after_pixmap.toImage().pixelColor(20, 20).getRgb()
+    win.engine.params["exposure"] = 1.5
+    win.render_preview_now()
+    bright_px = canvas.after_pixmap.toImage().pixelColor(20, 20).getRgb()
+    check("a slider change shows a new picture", bright_px[0] > base_px[0] + 20,
+          (base_px, bright_px))
+    win.engine.params["exposure"] = 0.0
+    win.render_preview_now()
+    flat.rgba[:, :, :3] = [0.0, 0.0, 0.9]
+    win.render_preview_now()
+    blue_px = canvas.after_pixmap.toImage().pixelColor(20, 20).getRgb()
+    check("a pixel edit drops the cached merge", blue_px[2] > base_px[2] + 20,
+          (base_px, blue_px))
+
+    # --- batch ------------------------------------------------------------
+    srcs = []
+    for i in range(2):
+        path = os.path.join(TMP, f"batch_{i}.png")
+        Image.fromarray(np.full((60, 80, 3), 30 + i * 40, np.uint8)).save(path)
+        srcs.append(path)
+    batch = omp.BatchDialog()
+    batch._add_file_paths(srcs)
+    batch.out_dir = os.path.join(TMP, "out")
+    batch.spin_percent.setValue(50)
+    done = batch.run_batch()
+    check("batch writes every file", done == 2 and len(os.listdir(batch.out_dir)) == 2, done)
+    size = Image.open(os.path.join(batch.out_dir, sorted(os.listdir(batch.out_dir))[0])).size
+    check("batch resizes", size == (40, 30), size)
+    batch.deleteLater()
+
+    # --- actions ----------------------------------------------------------
+    win.recording = True
+    win.engine.active_layer_idx = 0
+    win._filter("sharpen", False)
+    win.recording = False
+    check("actions record a step", len(win.recorded_steps) == 1, win.recorded_steps)
+    played = win.play_actions(win.recorded_steps)
+    check("actions play back", played == 1, played)
+
+    # --- history ----------------------------------------------------------
+    win._make_new_document(80, 80)
+    win._push_history()
+    win._push_history()
+    check("history shares unchanged layers",
+          win.history[0]["layers"][0].rgba is win.history[1]["layers"][0].rgba)
+    for _ in range(60):
+        win._push_history()
+    check("history keeps at most 40 steps", len(win.history) == 40, len(win.history))
+
+    # --- autosave ---------------------------------------------------------
+    win._dirty = True
+    saved = win._autosave()
+    check("autosave writes a recovery file", saved and os.path.exists(win.autosave_path))
+    win._clear_autosave()
+    check("autosave can be cleared", not os.path.exists(win.autosave_path))
+
+    # --- canvas view ------------------------------------------------------
+    canvas.fit_to_window()
+    canvas.guides_v = [40.0]
+    canvas.guides_h = [20.0]
+    canvas.view_scale = 1.0
+    check("guides snap a point", canvas._snap(42, 18) == (40.0, 20.0), canvas._snap(42, 18))
+    canvas.crop_aspect = (1, 1)
+    cx, cy = canvas._crop_corner((10, 10), (50, 20))
+    check("crop ratio keeps a square", abs((cx - 10) - (cy - 10)) <= 1, (cx, cy))
+    canvas.crop_aspect = None
+    canvas.stab_amount = 80
+    canvas._stable_pt = None
+    canvas._stabilize((0, 0))
+    check("stabilizer lags the cursor", canvas._stabilize((100, 0))[0] < 100)
+    canvas.stab_amount = 0
+    canvas.rotate_view(90)
+    check("view rotation is stored", canvas.rotation == 90.0, canvas.rotation)
+    canvas.reset_view()
+
+    # --- layout -----------------------------------------------------------
+    bad = []
+    for b in win.findChildren(QPushButton):
+        if b.isVisible() and b.text() and b.sizeHint().width() - b.width() > 2:
+            bad.append(("button", b.text()))
+    for cb in win.findChildren(QComboBox):
+        if cb.isVisible() and cb.sizeHint().width() - cb.width() > 2:
+            bad.append(("combo", cb.currentText()))
+    check("no clipped controls", not bad, bad[:4])
+
+    # --- layer eye ---------------------------------------------------------
+    win._make_new_document(200, 150)
+    win._create_blank_layer()
+    win.refresh_layer_list()
+    top_index = win.engine.active_layer_idx
+    lower = win.layer_list.item(1)
+    lower_index = lower.data(Qt.ItemDataRole.UserRole)
+    rect = win.layer_list.visualItemRect(lower)
+    QTest.mouseClick(win.layer_list.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier,
+                     QPoint(rect.left() + 6, rect.center().y()))
+    eye_hid = (not win.engine.layers[lower_index].visible
+               and win.engine.active_layer_idx == top_index
+               and win.layer_list.item(1).text().startswith("[  ]"))
+    rect = win.layer_list.visualItemRect(win.layer_list.item(1))
+    eye_edge = rect.left() + win.layer_list.eye_zone_width(win.layer_list.item(1)) - 2
+    QTest.mouseClick(win.layer_list.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier,
+                     QPoint(eye_edge, rect.center().y()))
+    check("eye click shows and hides a layer",
+          eye_hid and win.engine.layers[lower_index].visible
+          and win.engine.active_layer_idx == top_index,
+          (eye_hid, win.engine.layers[lower_index].visible))
+    rect = win.layer_list.visualItemRect(win.layer_list.item(1))
+    QTest.mouseClick(win.layer_list.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier,
+                     QPoint(rect.left() + 70, rect.center().y()))
+    check("a layer name click still selects the layer",
+          win.engine.active_layer_idx == lower_index,
+          win.engine.active_layer_idx)
+    for _ in range(12):
+        win.engine.add_blank_layer()
+    win.refresh_layer_list()
+    app.processEvents()
+    bar = win.layer_list.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    before_scroll = bar.value()
+    last_item = win.layer_list.item(win.layer_list.count() - 1)
+    rect = win.layer_list.visualItemRect(last_item)
+    QTest.mouseClick(win.layer_list.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier,
+                     QPoint(rect.left() + 6, rect.center().y()))
+    check("eye click keeps the list scroll position",
+          before_scroll > 0 and bar.value() == before_scroll,
+          (before_scroll, bar.value()))
+    bar.setValue(0)
+    top_visible = win.engine.layers[-1].visible
+    rect = win.layer_list.visualItemRect(win.layer_list.item(0))
+    QTest.mouseClick(win.layer_list.viewport(), Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier,
+                     QPoint(rect.left() + 6, rect.center().y()))
+    win.undo()
+    check("undo restores layer visibility",
+          win.engine.layers[-1].visible == top_visible
+          and len(win.engine.layers) == 14,
+          (win.engine.layers[-1].visible, len(win.engine.layers)))
+
+    # --- marquee, cut and paste -------------------------------------------
+    win._make_new_document(120, 120)
+    sync(win, app)
+    canvas.fit_to_window()
+    app.processEvents()
+    canvas.repaint()
+    app.processEvents()
+    win._select_tool("marquee")
+    base_layer = win.engine.active_layer()
+    base_layer.rgba[:] = 0.0
+    base_layer.rgba[30:90, 30:90] = [1.0, 0.0, 0.0, 1.0]
+    r = canvas.image_draw_rect
+
+    def mwp(px, py):
+        return QPoint(int(r.x() + px / 120.0 * r.width()),
+                      int(r.y() + py / 120.0 * r.height()))
+
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, mwp(40, 40))
+    QTest.mouseMove(canvas, mwp(80, 80))
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier, mwp(80, 80))
+    app.processEvents()
+    bounds = win.engine.selection_bounds()
+    drag_ok = bounds is not None and all(abs(a - b) <= 2 for a, b in
+                                         zip(bounds, (40, 40, 80, 80)))
+    check("marquee drag makes a selection",
+          drag_ok and "Selection" in win.status_label.text()
+          and ".0" not in win.status_label.text(),
+          (bounds, win.status_label.text()))
+    sel_w = bounds[2] - bounds[0]
+    sel_h = bounds[3] - bounds[1]
+    sel_x, sel_y = (bounds[0] + bounds[2]) // 2, (bounds[1] + bounds[3]) // 2
+
+    win.copy_layer()
+    patch = win.clip_patch
+    patch_ok = (patch is not None and patch["x"] == bounds[0]
+                and patch["y"] == bounds[1]
+                and patch["rgba"].shape[:2] == (sel_h, sel_w)
+                and float(patch["rgba"][:, :, 3].min()) > 0.5)
+    check("copy takes only the selection", patch_ok,
+          None if patch is None else (patch["x"], patch["y"], patch["rgba"].shape))
+
+    layers_before = len(win.engine.layers)
+    win._cut_to_layer()
+    base_layer = win.engine.layers[0]
+    cut_layer = win.engine.active_layer()
+    cut_ok = (len(win.engine.layers) == layers_before + 1
+              and cut_layer is not base_layer
+              and win.engine.active_layer_idx == 1
+              and "Cut" in cut_layer.name
+              and base_layer.rgba[sel_y, sel_x, 3] < 0.01
+              and base_layer.rgba[35, 35, 3] > 0.99
+              and cut_layer.rgba[sel_y, sel_x, 3] > 0.99
+              and cut_layer.rgba[sel_y, sel_x, 0] > 0.9
+              and cut_layer.rgba[35, 35, 3] < 0.01
+              and win.clip_patch is not None)
+    check("cut moves the selection to a new layer", cut_ok,
+          (cut_layer.name, base_layer.rgba[sel_y, sel_x, 3],
+           cut_layer.rgba[sel_y, sel_x]))
+
+    before_layers = len(win.engine.layers)
+    win.paste_layer()
+    top = win.engine.active_layer()
+    paste_ok = (len(win.engine.layers) == before_layers + 1
+                and "Selection" in top.name
+                and top.rgba[sel_y, sel_x, 3] > 0.99
+                and top.rgba[sel_y, sel_x, 0] > 0.9
+                and top.rgba[35, 35, 3] < 0.01)
+    check("paste puts the selection back as a new layer", paste_ok,
+          (top.name, top.rgba[sel_y, sel_x], top.rgba[35, 35]))
+
+    win.undo()
+    win.undo()
+    restored = win.engine.layers[0]
+    check("undo brings the cut pixels back",
+          restored.rgba[sel_y, sel_x, 3] > 0.99,
+          restored.rgba[sel_y, sel_x])
+
+    win.engine.set_rect_selection((20, 20, 60, 60))
+    win.after_selection_change()
+    QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, mwp(10, 10))
+    app.processEvents()
+    check("a marquee click clears the selection",
+          win.engine.selection is None, win.engine.selection is None)
+
+    win.engine.set_rect_selection((10, 10, 30, 30))
+    win.after_selection_change()
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, mwp(40, 40))
+    QTest.mouseMove(canvas, mwp(90, 90))
+    canvas.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape,
+                                   Qt.KeyboardModifier.NoModifier))
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier, mwp(90, 90))
+    app.processEvents()
+    check("Escape cancels a marquee drag", win.engine.selection is None,
+          win.engine.selection_bounds())
+
+    far = canvas._widget_to_image_coords(QPoint(r.left() - 80, r.top() - 80), clamp=True)
+    inside = canvas._widget_to_image_coords(QPoint(r.left() - 80, r.top() - 80))
+    check("a marquee drag can reach the picture edge",
+          far == (0, 0) and inside is None, (far, inside))
+
+    win.engine.clear_selection()
+    win.copy_layer()
+    whole_ok = win.clip_layer is not None and win.clip_patch is None
+    n_layers = len(win.engine.layers)
+    win.paste_layer()
+    check("copy and paste without a selection uses the layer",
+          whole_ok and len(win.engine.layers) == n_layers + 1,
+          len(win.engine.layers))
+
+    win.engine.active_layer_idx = 0
+    win.engine.layers[0].locked = True
+    win.engine.set_rect_selection((20, 20, 50, 50))
+    n_layers = len(win.engine.layers)
+    win._cut_to_layer()
+    locked_ok = (win.engine.layers[0].rgba[35, 35, 3] > 0.99
+                 and "locked" in win.status_label.text()
+                 and len(win.engine.layers) == n_layers)
+    win.engine.layers[0].locked = False
+    check("cut on a locked layer changes nothing", locked_ok,
+          (win.engine.layers[0].rgba[35, 35, 3], win.status_label.text()))
+
+    win.engine.clear_selection()
+    n_layers = len(win.engine.layers)
+    win.engine.active_layer_idx = 0
+    win._cut_to_layer()
+    check("cut without a selection asks for one",
+          len(win.engine.layers) == n_layers
+          and "marquee" in win.status_label.text(),
+          win.status_label.text())
+
+    win.engine.layers[0].rgba[:] = 0.0
+    win.engine.set_rect_selection((20, 20, 60, 60))
+    canvas.brush_size = 20
+    canvas._paint_dab(win.engine.layers[0], 30, 30)
+    canvas._paint_dab(win.engine.layers[0], 80, 80)
+    check("brush paint stays inside the marquee",
+          win.engine.layers[0].rgba[30, 30, 3] > 0.2
+          and win.engine.layers[0].rgba[80, 80, 3] < 0.01,
+          (win.engine.layers[0].rgba[30, 30, 3],
+           win.engine.layers[0].rgba[80, 80, 3]))
+    win.engine.clear_selection()
+    win.after_selection_change()
+
+    # --- lasso cuts to a new layer ---------------------------------------
+    win._make_new_document(120, 120)
+    sync(win, app)
+    canvas.fit_to_window()
+    app.processEvents()
+    canvas.repaint()
+    app.processEvents()
+    lasso_base = win.engine.active_layer()
+    lasso_base.rgba[:] = 0.0
+    lasso_base.rgba[20:100, 20:100] = [0.0, 0.0, 1.0, 1.0]
+    win._select_tool("lasso")
+    r = canvas.image_draw_rect
+
+    def lwp(px, py):
+        return QPoint(int(r.x() + px / 120.0 * r.width()),
+                      int(r.y() + py / 120.0 * r.height()))
+
+    QTest.mousePress(canvas, Qt.MouseButton.LeftButton,
+                     Qt.KeyboardModifier.NoModifier, lwp(40, 40))
+    QTest.mouseMove(canvas, lwp(80, 40))
+    QTest.mouseMove(canvas, lwp(80, 80))
+    QTest.mouseMove(canvas, lwp(40, 80))
+    QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton,
+                       Qt.KeyboardModifier.NoModifier, lwp(40, 80))
+    app.processEvents()
+    lasso_ok = (win.engine.selection_bounds() is not None
+                and "Lasso selection" in win.status_label.text())
+    win._cut_to_layer()
+    lasso_top = win.engine.active_layer()
+    lasso_ok = (lasso_ok and len(win.engine.layers) == 2
+                and "Cut" in lasso_top.name
+                and lasso_top.rgba[60, 60, 3] > 0.99
+                and lasso_top.rgba[60, 60, 2] > 0.9
+                and win.engine.layers[0].rgba[60, 60, 3] < 0.01)
+    check("lasso selection cuts to a new layer", lasso_ok,
+          (win.status_label.text(), len(win.engine.layers)))
+
+    # --- clipped layer cut keeps the look --------------------------------
+    win._make_new_document(120, 120)
+    sync(win, app)
+    cbase = win.engine.active_layer()
+    cbase.rgba[:] = 0.0
+    cbase.rgba[30:70, 30:70] = [1.0, 0.0, 0.0, 1.0]
+    ctop_rgba = np.zeros((120, 120, 4), np.float32)
+    ctop_rgba[20:80, 20:80] = [0.0, 1.0, 0.0, 1.0]
+    ctop = omp.Layer("Clipped", ctop_rgba)
+    ctop.clipped = True
+    win.engine.layers.append(ctop)
+    win.engine.active_layer_idx = 1
+    before_clip = win.engine.render(1.0).copy()
+    win.engine.set_rect_selection((20, 20, 80, 80))
+    win.after_selection_change()
+    win._cut_to_layer()
+    after_clip = win.engine.render(1.0)
+    clip_diff = int(np.abs(before_clip.astype(int) - after_clip.astype(int)).max())
+    check("cut on a clipped layer keeps the look",
+          clip_diff == 0 and len(win.engine.layers) == 3
+          and not win.engine.active_layer().clipped,
+          (clip_diff, len(win.engine.layers)))
+
+    # --- text layer becomes raster on cut --------------------------------
+    win._make_new_document(120, 120)
+    sync(win, app)
+    win.engine.add_text_layer("AB", (255, 255, 0), 40, (5, 5))
+    tex = win.engine.active_layer()
+    win.engine.set_rect_selection((0, 0, 120, 120))
+    win.after_selection_change()
+    win._cut_to_layer()
+    check("cut on a text layer makes it a raster layer",
+          tex.text_info is None and tex.name.endswith("(raster)")
+          and len(win.engine.layers) == 3,
+          (tex.name, tex.text_info is None, len(win.engine.layers)))
+
+    # --- right-click menu -------------------------------------------------
+    win._make_new_document(120, 120)
+    sync(win, app)
+    canvas.fit_to_window()
+    app.processEvents()
+    canvas.repaint()
+    app.processEvents()
+    menu_doc = win.engine.active_layer()
+    menu_doc.rgba[:] = 0.0
+    menu_doc.rgba[30:90, 30:90] = [1.0, 0.0, 0.0, 1.0]
+    win._select_tool("brush")
+    menu = win.build_canvas_context_menu((60, 70))
+    acts = all_actions(menu)
+    texts = [a.text() for a in acts]
+    pick_act = next((a for a in acts if a.text() == "Pick Foreground Color Here"), None)
+    if pick_act is not None:
+        pick_act.trigger()
+    brush_ok = (texts and "Brush" in texts[0] and "60, 70 px" in texts[0]
+                and "Larger Brush" in texts and "Smaller Brush" in texts
+                and "Brush Presets" in texts
+                and "Select" in texts and "Layer" in texts and "View" in texts
+                and "Pick Background Color Here" in texts
+                and pick_act is not None
+                and win.canvas.brush_color == (255, 0, 0))
+    menu.deleteLater()
+    app.processEvents()
+    check("right-click menu follows the brush tool", brush_ok,
+          (texts[:4], win.canvas.brush_color))
+
+    win._select_tool("marquee")
+    win.engine.set_rect_selection((40, 40, 80, 80))
+    win.after_selection_change()
+    menu = win.build_canvas_context_menu((60, 60))
+    acts = all_actions(menu)
+    cut_act = next((a for a in acts if a.text().startswith("Cut to New Layer")), None)
+    copy_act = next((a for a in acts if a.text().startswith("Copy Selection")), None)
+    crop_act = next((a for a in acts if a.text().startswith("Crop to Selection")), None)
+    deselect_act = next((a for a in acts if a.text().startswith("Deselect")), None)
+    marquee_ok = (cut_act is not None and cut_act.isEnabled()
+                  and copy_act is not None and copy_act.isEnabled()
+                  and crop_act is not None and crop_act.isEnabled()
+                  and deselect_act is not None and deselect_act.isEnabled())
+    layers_before = len(win.engine.layers)
+    if cut_act is not None:
+        cut_act.trigger()
+    marquee_ok = marquee_ok and len(win.engine.layers) == layers_before + 1
+    menu.deleteLater()
+    app.processEvents()
+    check("right-click menu follows the marquee tool", marquee_ok,
+          (layers_before, len(win.engine.layers)))
+
+    win._select_tool("pen")
+    win.canvas.pen_nodes = [{"p": (10, 10), "in": None, "out": None},
+                            {"p": (50, 10), "in": None, "out": None},
+                            {"p": (50, 50), "in": None, "out": None}]
+    menu = win.build_canvas_context_menu((20, 20))
+    acts = all_actions(menu)
+    fill_on = next((a for a in acts if a.text() == "Fill Path"), None)
+    pen_ok = fill_on is not None and fill_on.isEnabled()
+    menu.deleteLater()
+    win.canvas._clear_path()
+    menu = win.build_canvas_context_menu((20, 20))
+    acts = all_actions(menu)
+    fill_off = next((a for a in acts if a.text() == "Fill Path"), None)
+    pen_ok = pen_ok and fill_off is not None and not fill_off.isEnabled()
+    menu.deleteLater()
+    app.processEvents()
+    check("right-click pen menu follows the path", pen_ok)
+    menu = win.build_canvas_context_menu((20, 20))
+    acts = all_actions(menu)
+    color_act = next((a for a in acts if a.text() == "Pen Color..."), None)
+    pick_act = next((a for a in acts if a.text() == "Pick Pen Color Here"), None)
+    new_act = next((a for a in acts if a.text() == "New Path"), None)
+    check("pen menu has a color picker",
+          color_act is not None and pick_act is not None and new_act is not None)
+    menu.deleteLater()
+    pen_btn = getattr(win, "btn_pen_color", None)
+    old_color = canvas.brush_color
+    canvas.brush_color = (0, 255, 0)
+    win.update_swatches()
+    check("pen options have a color button",
+          pen_btn is not None and "#00ff00" in pen_btn.styleSheet(),
+          None if pen_btn is None else pen_btn.styleSheet())
+    canvas.brush_color = old_color
+    win.update_swatches()
+
+    win._select_tool("text")
+    win.engine.add_text_layer("Menu", (255, 255, 0), 30, (10, 10))
+    menu = win.build_canvas_context_menu((30, 40))
+    acts = all_actions(menu)
+    add_text = next((a for a in acts if a.text().startswith("Add Text Here")), None)
+    edit_text = next((a for a in acts if a.text().startswith("Edit Text Layer")), None)
+    text_ok = (add_text is not None and add_text.isEnabled()
+               and edit_text is not None and edit_text.isEnabled())
+    menu.deleteLater()
+    app.processEvents()
+    check("right-click menu follows the text tool", text_ok)
+
+    win._select_tool("crop")
+    win.canvas.selection_rect = (20, 20, 80, 80)
+    menu = win.build_canvas_context_menu((50, 50))
+    acts = all_actions(menu)
+    apply_act = next((a for a in acts if a.text().startswith("Apply Crop")), None)
+    cancel_act = next((a for a in acts if a.text() == "Cancel Crop"), None)
+    ratio_act = next((a for a in acts if a.text() == "Crop Ratio"), None)
+    crop_ok = (apply_act is not None and apply_act.isEnabled()
+               and cancel_act is not None and cancel_act.isEnabled()
+               and ratio_act is not None)
+    menu.deleteLater()
+    win.canvas.selection_rect = None
+    app.processEvents()
+    check("right-click menu follows the crop tool", crop_ok)
+
+    win._select_tool("zoom")
+    menu = win.build_canvas_context_menu((60, 60))
+    acts = all_actions(menu)
+    fit_act = next((a for a in acts if a.text().startswith("Fit on Screen")), None)
+    actual_act = next((a for a in acts if a.text().startswith("Actual Pixels")), None)
+    zoom_ok = fit_act is not None and actual_act is not None
+    menu.deleteLater()
+    app.processEvents()
+    check("right-click menu follows the zoom tool", zoom_ok)
+
+    win._select_tool("clone")
+    menu = win.build_canvas_context_menu((60, 60))
+    acts = all_actions(menu)
+    clone_act = next((a for a in acts if a.text() == "Set Clone Source Here"), None)
+    if clone_act is not None:
+        clone_act.trigger()
+    clone_ok = clone_act is not None and win.canvas.clone_source == (60, 60)
+    menu.deleteLater()
+    app.processEvents()
+    check("right-click clone menu sets the source", clone_ok)
+
+    win._make_new_document(120, 120)
+    sync(win, app)
+    click_layer = win.engine.active_layer()
+    click_layer.rgba[:] = 0.0
+    click_layer.rgba[30:90, 30:90] = [1.0, 0.0, 0.0, 1.0]
+    win.canvas.brush_color = (0, 255, 0)
+    win._select_tool("bucket")
+    menu = win.build_canvas_context_menu((60, 60))
+    acts = all_actions(menu)
+    fill_here = next((a for a in acts if a.text() == "Fill Similar Area Here"), None)
+    if fill_here is not None:
+        fill_here.trigger()
+    menu.deleteLater()
+    bucket_ok = (fill_here is not None
+                 and click_layer.rgba[60, 60, 3] > 0.9
+                 and click_layer.rgba[60, 60, 1] > 0.9
+                 and click_layer.rgba[20, 20, 1] < 0.1)
+    check("right-click bucket fills the area", bucket_ok,
+          None if fill_here is None else click_layer.rgba[60, 60])
+
+    win._select_tool("wand")
+    menu = win.build_canvas_context_menu((60, 60))
+    acts = all_actions(menu)
+    select_here = next((a for a in acts if a.text() == "Select Similar Area Here"), None)
+    if select_here is not None:
+        select_here.trigger()
+    menu.deleteLater()
+    wand_bounds = win.engine.selection_bounds()
+    wand_ok = (select_here is not None and wand_bounds is not None
+               and all(abs(a - b) <= 2 for a, b in
+                       zip(wand_bounds, (30, 30, 90, 90))))
+    check("right-click wand selects the area", wand_ok, wand_bounds)
+
+    win._select_tool("magic_eraser")
+    menu = win.build_canvas_context_menu((60, 60))
+    acts = all_actions(menu)
+    erase_here = next((a for a in acts if a.text() == "Erase Similar Area Here"), None)
+    if erase_here is not None:
+        erase_here.trigger()
+    menu.deleteLater()
+    erase_ok = erase_here is not None and click_layer.rgba[60, 60, 3] < 0.01
+    check("right-click magic eraser erases the area", erase_ok,
+          None if erase_here is None else click_layer.rgba[60, 60])
+
+    win._select_tool("marquee")
+    sent = []
+    old_show = win.show_canvas_context_menu
+    win.show_canvas_context_menu = lambda gp, pt: sent.append((gp, pt))
+    r = canvas.image_draw_rect
+    pos = QPoint(int(r.x() + 60 / 120.0 * r.width()),
+                 int(r.y() + 70 / 120.0 * r.height()))
+    gpos = canvas.mapToGlobal(pos)
+    event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, pos, gpos)
+    QApplication.sendEvent(canvas, event)
+    bg_before = canvas.bg_color
+    QTest.mousePress(canvas, Qt.MouseButton.RightButton,
+                     Qt.KeyboardModifier.NoModifier, pos)
+    press_ok = canvas.bg_color == bg_before and canvas.drag_start_pt is None
+    QTest.mouseRelease(canvas, Qt.MouseButton.RightButton,
+                       Qt.KeyboardModifier.NoModifier, pos)
+    win.show_canvas_context_menu = old_show
+    app.processEvents()
+    dispatch_ok = bool(sent) and all(abs(pt[0] - 60) <= 2 and abs(pt[1] - 70) <= 2
+                                     for gp, pt in sent)
+    check("right-click opens the tool menu on the image",
+          dispatch_ok and press_ok, (sent, canvas.bg_color, bg_before))
+
+    # Every tool must offer at least one of its own actions, with no double lines.
+    tool_bad = []
+    for tool_key in [t[2] for t in omp.DEFAULT_TOOLS]:
+        win._select_tool(tool_key)
+        menu = win.build_canvas_context_menu((40, 40))
+        acts = menu.actions()
+        common_exact = {"Select", "Layer", "View",
+                        "Pick Foreground Color Here", "Pick Background Color Here"}
+        common_prefix = ("Undo (", "Redo (", "Copy Selection", "Copy Layer",
+                         "Cut to New Layer", "Paste as Layer",
+                         "Fill Selection", "Fill Layer", "Clear Selected Pixels")
+        own = [a for a in acts[1:]
+               if not a.isSeparator() and a.text()
+               and a.text() not in common_exact
+               and not a.text().startswith(common_prefix)]
+        doubles = any(acts[i].isSeparator() and acts[i + 1].isSeparator()
+                      for i in range(len(acts) - 1))
+        if not own or doubles:
+            tool_bad.append((tool_key, len(own), doubles))
+        menu.deleteLater()
+    app.processEvents()
+    check("every tool has its own right-click actions", not tool_bad, tool_bad)
+
+    # --- pen line stays after a tool change ------------------------------
+    win._make_new_document(160, 160)
+    canvas.fit_to_window()
+    app.processEvents()
+    win.engine.active_layer().rgba[:] = [0.0, 0.0, 0.0, 1.0]
+    win.engine.selection = None
+    win.after_selection_change()
+    sync(win, app)
+    canvas.pen_nodes = [{"p": (20, 80), "in": None, "out": None},
+                        {"p": (140, 80), "in": None, "out": None}]
+    canvas.pen_selected = None
+    win._select_tool("brush")
+    canvas.brush_color = (255, 0, 0)
+    canvas.repaint()
+    app.processEvents()
+    r = canvas.image_draw_rect
+
+    def cpt(px, py):
+        return QPoint(int(r.x() + px / 160.0 * r.width()),
+                      int(r.y() + py / 160.0 * r.height()))
+
+    def scan_px(image, cx, cy, rad, pred):
+        dpr = max(1.0, float(image.devicePixelRatio()))
+        n = 0
+        for yy in range(int((cy - rad) * dpr), int((cy + rad) * dpr) + 1):
+            for xx in range(int((cx - rad) * dpr), int((cx + rad) * dpr) + 1):
+                if 0 <= xx < image.width() and 0 <= yy < image.height():
+                    c = image.pixelColor(xx, yy)
+                    if pred(c):
+                        n += 1
+        return n
+
+    mid = cpt(80, 80)
+    node = cpt(20, 80)
+    img = canvas.grab().toImage()
+
+    def is_red(c):
+        return c.red() > 200 and c.green() < 80 and c.blue() < 80
+
+    line_px = scan_px(img, mid.x(), mid.y(), 3, is_red)
+    guide_px = scan_px(img, node.x(), node.y(), 5,
+                       lambda c: c.red() > 230 and c.green() > 230
+                       and c.blue() > 230)
+    check("pen line stays and uses the pen color",
+          line_px > 0 and guide_px == 0, (line_px, guide_px))
+    win._select_tool("pen")
+    canvas.repaint()
+    app.processEvents()
+    img = canvas.grab().toImage()
+    guide_pen = scan_px(img, node.x(), node.y(), 5,
+                        lambda c: c.red() > 230 and c.green() > 230
+                        and c.blue() > 230)
+    check("pen guides show only for the pen tool", guide_pen > 0, guide_pen)
+    canvas.pen_nodes = [{"p": (20, 20), "in": None, "out": None},
+                        {"p": (140, 20), "in": None, "out": None}]
+    canvas.repaint()
+    app.processEvents()
+    img = canvas.grab().toImage()
+    mid2 = cpt(80, 20)
+    first_line = scan_px(img, mid.x(), mid.y(), 3, is_red)
+    second_line = scan_px(img, mid2.x(), mid2.y(), 3, is_red)
+    check("both pen lines show on the picture",
+          first_line > 0 and second_line > 0, (first_line, second_line))
+    canvas._clear_path()
+    win._make_new_document(120, 120)
+    check("a new canvas clears the pen path", not canvas.has_path(),
+          len(canvas.pen_nodes))
+    canvas.pen_nodes = [{"p": (10, 10), "in": None, "out": None},
+                        {"p": (50, 10), "in": None, "out": None}]
+    doc = win._capture_doc()
+    canvas._clear_path()
+    win._apply_doc(doc)
+    check("a tab keeps its own pen path", len(canvas.pen_nodes) == 2,
+          len(canvas.pen_nodes))
+    canvas._clear_path()
+
+    # --- pen color reaches the picture -----------------------------------
+    win._make_new_document(120, 120)
+    win.canvas._clear_path()
+    layer = win.engine.active_layer()
+    layer.rgba[:] = [0.0, 0.0, 0.0, 1.0]
+    win.canvas.pen_nodes = [{"p": (20, 20), "in": None, "out": None},
+                            {"p": (100, 20), "in": None, "out": None},
+                            {"p": (100, 100), "in": None, "out": None}]
+    win.canvas.brush_color = (255, 0, 0)
+    win.canvas.brush_size = 10
+    win.canvas.brush_opacity = 1.0
+    win.path_stroke()
+    stroke_rgb = [round(float(v), 3) for v in layer.rgba[20, 60, :3]]
+    check("pen stroke uses the pen color",
+          stroke_rgb[0] > 0.9 and stroke_rgb[1] < 0.1 and stroke_rgb[2] < 0.1,
+          stroke_rgb)
+    layer.rgba[:] = [0.0, 0.0, 0.0, 1.0]
+    win.canvas.pen_nodes = [{"p": (20, 20), "in": None, "out": None},
+                            {"p": (100, 20), "in": None, "out": None},
+                            {"p": (100, 100), "in": None, "out": None}]
+    win.canvas.brush_color = (0, 255, 0)
+    win.path_fill()
+    fill_rgb = [round(float(v), 3) for v in layer.rgba[50, 80, :3]]
+    check("pen fill uses the pen color",
+          fill_rgb[1] > 0.9 and fill_rgb[0] < 0.1 and fill_rgb[2] < 0.1,
+          fill_rgb)
+
+    # --- converter --------------------------------------------------------
+    src = os.path.join(TMP, "conv.png")
+    Image.fromarray(np.full((30, 30, 3), 120, np.uint8)).save(src)
+    wrote = 0
+    for fmt, ext in (("JPEG", ".jpg"), ("WEBP", ".webp"), ("TIFF", ".tiff")):
+        try:
+            out = omp.convert_image_file(src, TMP, fmt, ext, quality=90)
+            wrote += 1 if out and os.path.exists(out) else 0
+        except Exception as exc:
+            print("  converter error:", exc)
+    check("converter writes three formats", wrote == 3, wrote)
+
+    # --- image to 3D -----------------------------------------------------
+    dlg = omp.ObjectExportDialog(320, 240, has_clear=True)
+    label_before = dlg.lbl_base.text()
+    dlg.chk_same.setChecked(True)
+    same_on = dlg.result_values()["same"]
+    dlg.chk_flat.setChecked(True)
+    same_flat = dlg.result_values()["same"]
+    note = dlg.lbl_flat_note.text()
+    depth_off = not dlg.spin_depth.isEnabled()
+    stretch_off = not dlg.chk_stretch.isEnabled()
+    dlg.spin_base.setValue(0.0)
+    min_thick = dlg.spin_base.minimum()
+    check("same thickness works with flat top",
+          same_on and same_flat and dlg.chk_same.isEnabled()
+          and label_before == "Base thickness:"
+          and dlg.lbl_base.text() == "Thickness:"
+          and "as thick as" in note and depth_off and stretch_off
+          and abs(min_thick - 0.2) < 1e-9,
+          (same_on, same_flat, note, depth_off, stretch_off, min_thick))
+
+    win.close()
+    failed = [name for name, ok in RESULTS if not ok]
+    print()
+    print(f"{len(RESULTS) - len(failed)} of {len(RESULTS)} checks passed.")
+    if failed:
+        print("Failed: " + "; ".join(failed))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    code = main()
+    sys.exit(code)
