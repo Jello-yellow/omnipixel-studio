@@ -1,5 +1,7 @@
 # OmniPixel Studio
 
+![OmniPixel Studio](docs/screenshot.png)
+
 A PyQt6 image editor in one Python file.
 
 ## Download the Windows build
