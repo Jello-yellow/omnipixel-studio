@@ -41,7 +41,7 @@ try:
         QListWidgetItem, QColorDialog, QInputDialog, QButtonGroup, QTabWidget,
         QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox, QLineEdit,
         QFormLayout, QMenu, QGridLayout, QSplitter, QProgressBar, QDockWidget,
-        QTimeEdit, QTabBar, QTextBrowser
+        QTimeEdit, QTabBar, QTextBrowser, QStackedWidget, QAbstractItemView
     )
     from PyQt6.QtCore import (Qt, QPoint, QRect, QRectF, QPointF, QSize, QTimer,
                               QThread, pyqtSignal, QEvent, QTime, QObject, QUrl)
@@ -622,6 +622,7 @@ class PhotoshopEngine:
         self.params = dict(DEFAULT_PARAMS)
         self.groups = []         # [{"name": str, "visible": bool, "opacity": float}]
         self.version = 0         # bumps on every document change
+        self.last_scene = None   # 3D scene read from a project file
 
     # ---------------- file input ----------------
     def _read_file_to_rgba(self, path):
@@ -1848,9 +1849,10 @@ class PhotoshopEngine:
         return True
 
     # ---------------- project files ----------------
-    def save_project(self, path):
+    def save_project(self, path, scene=None):
         meta = {
             "version": PROJECT_VERSION,
+            "scene3d": scene,
             "canvas": list(self.canvas_size) if self.canvas_size else None,
             "groups": self.groups,
             "layers": [
@@ -1873,6 +1875,7 @@ class PhotoshopEngine:
         data = np.load(path, allow_pickle=False)
         meta = json.loads(str(data["__meta__"]))
         version = int(meta.get("version", 1))
+        self.last_scene = meta.get("scene3d")
         self.canvas_size = tuple(meta["canvas"]) if meta.get("canvas") else None
         self.groups = []
         for grp in meta.get("groups", []) or []:
@@ -6395,6 +6398,2051 @@ class UpdateDialog(QDialog):
         self.app_ref.close()
 
 
+# ------------------------------------------------------------- 3D editor ----
+SHAPE_KINDS = [("Box", "box"), ("Cylinder", "cylinder"), ("Sphere", "sphere"),
+               ("Cone", "cone"), ("Torus", "torus"), ("Tube", "tube"),
+               ("Wedge", "wedge"), ("Pyramid", "pyramid")]
+
+SHAPE_COLORS = {"box": "#f97316", "cylinder": "#38bdf8", "sphere": "#a3e635",
+                "cone": "#f472b6", "torus": "#facc15", "tube": "#2dd4bf",
+                "wedge": "#c084fc", "pyramid": "#fb7185", "prism": "#fbbf24",
+                "mesh": "#e5e7eb"}
+
+
+def shape_half(size):
+    return [max(1e-6, float(v)) * 0.5 for v in size]
+
+
+def shape_contains(kind, points, size):
+    """True where local points (centred) are inside a plain shape."""
+    hx, hy, hz = shape_half(size)
+    x, y, z = points[:, 0], points[:, 1], points[:, 2]
+    if kind == "box":
+        return (np.abs(x) <= hx) & (np.abs(y) <= hy) & (np.abs(z) <= hz)
+    if kind == "sphere":
+        return (x / hx) ** 2 + (y / hy) ** 2 + (z / hz) ** 2 <= 1.0
+    if kind == "cylinder":
+        return (x ** 2 + y ** 2 <= hx ** 2) & (np.abs(z) <= hz)
+    if kind == "tube":
+        radius = min(hx, hy)
+        ring = x ** 2 + y ** 2
+        return (ring <= radius ** 2) & (ring >= (radius * 0.62) ** 2) & (np.abs(z) <= hz)
+    if kind == "cone":
+        rise = np.clip((z + hz) / (2.0 * hz), 0.0, 1.0)
+        radius = (x / hx) ** 2 + (y / hy) ** 2
+        return (radius <= (1.0 - rise) ** 2) & (np.abs(z) <= hz)
+    if kind == "torus":
+        big = min(hx, hy) * 0.62
+        small = min(max(0.08 * min(hx, hy), 0.5), hz)
+        ring = np.sqrt(x ** 2 + y ** 2) - big
+        return ring ** 2 + z ** 2 <= small ** 2
+    if kind == "pyramid":
+        rise = np.clip((z + hz) / (2.0 * hz), 0.0, 1.0)
+        shrink = 1.0 - rise
+        return ((np.abs(z) <= hz) & (np.abs(x) <= hx * shrink) &
+                (np.abs(y) <= hy * shrink))
+    if kind == "wedge":
+        ramp = (y + hy) / (2.0 * hy)
+        return ((np.abs(x) <= hx) & (np.abs(y) <= hy) &
+                (np.abs(z) <= hz) & (z <= hz - 2.0 * hz * ramp))
+    # An imported mesh is shown for reference only, so it is never inside.
+    return np.zeros(len(points), dtype=bool)
+
+
+def box_local_contains(points, size, fillet=0.0, chamfer=0.0):
+    """A box, with rounded (fillet) or cut (chamfer) edges."""
+    hx, hy, hz = shape_half(size)
+    half = np.array([hx, hy, hz])
+    q = np.abs(points) - half
+    if fillet > 0.0:
+        r = min(float(fillet), hx * 0.98, hy * 0.98, hz * 0.98)
+        outside = np.linalg.norm(np.maximum(q + r, 0.0), axis=1) - r
+        inside = np.minimum(np.max(q + r, axis=1), 0.0)
+        return outside + inside <= 1e-9
+    inside = np.all(q <= 0.0, axis=1)
+    if chamfer > 0.0:
+        c = min(float(chamfer), min(hx, hy, hz) * 0.9)
+        d = np.abs(points)
+        edge_xy = (hx - d[:, 0]) + (hy - d[:, 1]) >= c
+        edge_xz = (hx - d[:, 0]) + (hz - d[:, 2]) >= c
+        edge_yz = (hy - d[:, 1]) + (hz - d[:, 2]) >= c
+        inside = inside & edge_xy & edge_xz & edge_yz
+    return inside
+
+
+def cylinder_local_contains(points, size, pitch=0.0, depth=0.0):
+    """A cylinder. A pitch and depth give it a helical thread."""
+    hx, hy, hz = shape_half(size)
+    radius = np.sqrt(points[:, 0] ** 2 + points[:, 1] ** 2)
+    limit = min(hx, hy)
+    if pitch > 0.0 and depth > 0.0:
+        angle = np.arctan2(points[:, 1], points[:, 0])
+        frac = (points[:, 2] / float(pitch) - angle / (2.0 * np.pi)) % 1.0
+        ridge = 1.0 - np.abs(2.0 * frac - 1.0)
+        limit = limit + float(depth) * ridge
+    return (radius <= limit) & (np.abs(points[:, 2]) <= hz)
+
+
+def prism_local_contains(points, profile, depth):
+    """A shape drawn in the sketch, pulled up along Z. The profile must be convex."""
+    hz = max(1e-6, float(depth)) * 0.5
+    pts = np.asarray(profile, dtype=float)
+    inside = np.abs(points[:, 2]) <= hz
+    count = len(pts)
+    for i in range(count):
+        a = pts[i]
+        b = pts[(i + 1) % count]
+        cross = ((b[0] - a[0]) * (points[:, 1] - a[1]) -
+                 (b[1] - a[1]) * (points[:, 0] - a[0]))
+        inside &= cross >= -1e-9
+    return inside
+
+
+def object_local_contains(obj, points, ignore_shell=False):
+    """Inside test for one object, including its modifiers."""
+    kind = obj.kind
+    if kind == "box":
+        outer = box_local_contains(points, obj.size, obj.fillet, obj.chamfer)
+    elif kind == "cylinder":
+        outer = cylinder_local_contains(points, obj.size, obj.thread, obj.thread_depth)
+    elif kind == "prism":
+        outer = prism_local_contains(points, obj.profile, obj.size[2])
+    else:
+        outer = shape_contains(kind, points, obj.size)
+    wall = 0.0 if ignore_shell else float(getattr(obj, "shell", 0.0) or 0.0)
+    if wall <= 0.0:
+        return outer
+    inner_size = [max(0.2, float(v) - 2.0 * wall) for v in obj.size]
+    if kind == "box":
+        inner = box_local_contains(points, inner_size,
+                                   max(0.0, obj.fillet - wall),
+                                   max(0.0, obj.chamfer - wall))
+    elif kind == "cylinder":
+        inner = cylinder_local_contains(points, inner_size)
+    elif kind == "prism":
+        inner = prism_local_contains(points, inset_profile(obj.profile, wall),
+                                     max(0.2, obj.size[2] - 2.0 * wall))
+    else:
+        inner = shape_contains(kind, points, inner_size)
+    return outer & ~inner
+
+
+def ring_mesh(rings, segments, radius_x, radius_y):
+    """A tube between rings of points, used by the round shapes."""
+    verts = []
+    bands = []
+    for level in range(rings + 1):
+        z = -1.0 + 2.0 * level / rings
+        band = []
+        for i in range(segments):
+            a = 2.0 * np.pi * i / segments
+            band.append(len(verts))
+            verts.append((radius_x * np.cos(a), radius_y * np.sin(a), z))
+        bands.append(band)
+    faces = []
+    for level in range(rings):
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((bands[level][i], bands[level][j], bands[level + 1][j]))
+            faces.append((bands[level][i], bands[level + 1][j], bands[level + 1][i]))
+    return np.array(verts, dtype=float), faces
+
+
+def base_shape_mesh(kind, size, segments=26):
+    """Crisp mesh for one plain shape, in local space."""
+    hx, hy, hz = shape_half(size)
+    verts = []
+    faces = []
+
+    def ring(ax, ay, z):
+        first = len(verts)
+        for i in range(segments):
+            a = 2.0 * np.pi * i / segments
+            verts.append((ax * np.cos(a), ay * np.sin(a), z))
+        return first
+
+    if kind == "box":
+        verts = [(-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz),
+                 (-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)]
+        faces = [(0, 1, 2), (0, 2, 3), (4, 6, 5), (4, 7, 6),
+                 (0, 4, 5), (0, 5, 1), (1, 5, 6), (1, 6, 2),
+                 (2, 6, 7), (2, 7, 3), (3, 7, 4), (3, 4, 0)]
+    elif kind == "cylinder":
+        bottom = ring(hx, hy, -hz)
+        top = ring(hx, hy, hz)
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((bottom + i, bottom + j, top + j))
+            faces.append((bottom + i, top + j, top + i))
+        centre_b = len(verts)
+        verts.append((0.0, 0.0, -hz))
+        centre_t = len(verts)
+        verts.append((0.0, 0.0, hz))
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((centre_b, bottom + j, bottom + i))
+            faces.append((centre_t, top + i, top + j))
+    elif kind == "tube":
+        outer_b = ring(hx, hy, -hz)
+        outer_t = ring(hx, hy, hz)
+        inner_b = ring(hx * 0.62, hy * 0.62, -hz)
+        inner_t = ring(hx * 0.62, hy * 0.62, hz)
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((outer_b + i, outer_b + j, outer_t + j))
+            faces.append((outer_b + i, outer_t + j, outer_t + i))
+            faces.append((inner_b + i, inner_t + j, inner_b + j))
+            faces.append((inner_b + i, inner_t + i, inner_t + j))
+            faces.append((outer_b + i, inner_b + i, inner_b + j))
+            faces.append((outer_b + i, inner_b + j, outer_b + j))
+            faces.append((outer_t + i, outer_t + j, inner_t + j))
+            faces.append((outer_t + i, inner_t + j, inner_t + i))
+    elif kind == "sphere":
+        rings = 14
+        bands = []
+        for r in range(1, rings):
+            t = np.pi * r / rings
+            band = []
+            for i in range(segments):
+                a = 2.0 * np.pi * i / segments
+                band.append(len(verts))
+                verts.append((hx * np.sin(t) * np.cos(a),
+                              hy * np.sin(t) * np.sin(a), hz * np.cos(t)))
+            bands.append(band)
+        north = len(verts)
+        verts.append((0.0, 0.0, hz))
+        south = len(verts)
+        verts.append((0.0, 0.0, -hz))
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((north, bands[0][i], bands[0][j]))
+            faces.append((south, bands[-1][j], bands[-1][i]))
+        for r in range(len(bands) - 1):
+            for i in range(segments):
+                j = (i + 1) % segments
+                faces.append((bands[r][i], bands[r][j], bands[r + 1][j]))
+                faces.append((bands[r][i], bands[r + 1][j], bands[r + 1][i]))
+    elif kind == "cone":
+        base = ring(hx, hy, -hz)
+        apex = len(verts)
+        verts.append((0.0, 0.0, hz))
+        centre = len(verts)
+        verts.append((0.0, 0.0, -hz))
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((base + i, base + j, apex))
+            faces.append((centre, base + j, base + i))
+    elif kind == "torus":
+        big = min(hx, hy) * 0.62
+        small = min(max(0.08 * min(hx, hy), 0.5), hz)
+        rings = 16
+        bands = []
+        for r in range(rings):
+            a = 2.0 * np.pi * r / rings
+            band = []
+            for i in range(segments):
+                b = 2.0 * np.pi * i / segments
+                band.append(len(verts))
+                verts.append(((big + small * np.cos(b)) * np.cos(a),
+                              (big + small * np.cos(b)) * np.sin(a),
+                              small * np.sin(b)))
+            bands.append(band)
+        for r in range(rings):
+            r2 = (r + 1) % rings
+            for i in range(segments):
+                j = (i + 1) % segments
+                faces.append((bands[r][i], bands[r][j], bands[r2][j]))
+                faces.append((bands[r][i], bands[r2][j], bands[r2][i]))
+    elif kind == "pyramid":
+        corners = []
+        for px, py in ((-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)):
+            corners.append(len(verts))
+            verts.append((px, py, -hz))
+        apex = len(verts)
+        verts.append((0.0, 0.0, hz))
+        base = len(verts)
+        verts.append((0.0, 0.0, -hz))
+        for i in range(4):
+            j = (i + 1) % 4
+            faces.append((corners[i], corners[j], apex))
+            faces.append((base, corners[j], corners[i]))
+    elif kind == "wedge":
+        lower = [(-hx, -hy, -hz), (hx, -hy, -hz), (hx, hy, -hz), (-hx, hy, -hz)]
+        upper = [(-hx, -hy, hz), (hx, -hy, hz), (hx, hy, -hz), (-hx, hy, -hz)]
+        start = len(verts)
+        verts.extend(lower)
+        verts.extend(upper)
+        faces = [(start, start + 1, start + 2), (start, start + 2, start + 3),
+                 (start + 4, start + 6, start + 5), (start + 4, start + 7, start + 6),
+                 (start, start + 4, start + 5), (start, start + 5, start + 1),
+                 (start + 1, start + 5, start + 6), (start + 1, start + 6, start + 2),
+                 (start + 3, start + 2, start + 6), (start + 3, start + 6, start + 7)]
+    return np.array(verts, dtype=float), np.array(faces, dtype=int)
+
+
+def radial_mesh(test, extent, segments=40, rings=20):
+    """A mesh found by shooting rays out from the middle and stopping at the surface."""
+    directions = []
+    bands = []
+    verts = []
+    for level in range(rings + 1):
+        t = -np.pi / 2.0 + np.pi * level / rings
+        band = []
+        for i in range(segments):
+            a = 2.0 * np.pi * i / segments
+            direction = np.array([np.cos(t) * np.cos(a),
+                                  np.cos(t) * np.sin(a), np.sin(t)])
+            low, high = 0.0, float(extent)
+            for _ in range(26):
+                mid = (low + high) * 0.5
+                if bool(test((direction * mid).reshape(1, 3))[0]):
+                    low = mid
+                else:
+                    high = mid
+            band.append(len(verts))
+            verts.append(direction * low)
+        bands.append(band)
+    faces = []
+    for level in range(rings):
+        for i in range(segments):
+            j = (i + 1) % segments
+            a, b = bands[level][i], bands[level][j]
+            c, d = bands[level + 1][j], bands[level + 1][i]
+            faces.append((a, b, c))
+            faces.append((a, c, d))
+    return np.array(verts, dtype=float), np.array(faces, dtype=int)
+
+
+def prism_mesh(profile, depth, segments=None):
+    """A convex profile pulled up along Z, with flat caps."""
+    pts = np.asarray(profile, dtype=float)
+    hz = max(1e-6, float(depth)) * 0.5
+    verts = []
+    for x, y in pts:
+        verts.append((x, y, -hz))
+    for x, y in pts:
+        verts.append((x, y, hz))
+    count = len(pts)
+    faces = []
+    for i in range(1, count - 1):
+        faces.append((0, i + 1, i))
+        faces.append((count, count + i, count + i + 1))
+    for i in range(count):
+        j = (i + 1) % count
+        faces.append((i, j, count + j))
+        faces.append((i, count + j, count + i))
+    return np.array(verts, dtype=float), np.array(faces, dtype=int)
+
+
+def threaded_cylinder_mesh(size, pitch, depth, segments=48, levels=30):
+    """A cylinder with a real helical ridge on the side."""
+    hx, hy, hz = shape_half(size)
+    base = min(hx, hy)
+    verts = []
+    bands = []
+    for level in range(levels + 1):
+        z = -hz + 2.0 * hz * level / levels
+        band = []
+        for i in range(segments):
+            a = 2.0 * np.pi * i / segments
+            frac = (z / float(pitch) - a / (2.0 * np.pi)) % 1.0
+            ridge = 1.0 - abs(2.0 * frac - 1.0)
+            radius = base + float(depth) * ridge
+            band.append(len(verts))
+            verts.append((radius * np.cos(a), radius * np.sin(a), z))
+        bands.append(band)
+    faces = []
+    for level in range(levels):
+        for i in range(segments):
+            j = (i + 1) % segments
+            faces.append((bands[level][i], bands[level][j], bands[level + 1][j]))
+            faces.append((bands[level][i], bands[level + 1][j], bands[level + 1][i]))
+    for end, flip in ((0, True), (-1, False)):
+        centre = len(verts)
+        verts.append((0.0, 0.0, -hz if end == 0 else hz))
+        for i in range(segments):
+            j = (i + 1) % segments
+            a, b = bands[end][i], bands[end][j]
+            faces.append((centre, b, a) if flip else (centre, a, b))
+    return np.array(verts, dtype=float), np.array(faces, dtype=int)
+
+
+def object_local_mesh(obj, inner=False):
+    """Mesh for one object in local space, with its round edges and threads."""
+    size = obj.size
+    if inner:
+        wall = float(getattr(obj, "shell", 0.0) or 0.0)
+        size = [max(0.2, float(v) - 2.0 * wall) for v in size]
+    if obj.kind == "box" and (obj.fillet > 0 or obj.chamfer > 0):
+        fillet = max(0.0, obj.fillet - (float(obj.shell) if inner else 0.0))
+        chamfer = max(0.0, obj.chamfer - (float(obj.shell) if inner else 0.0))
+        extent = 1.1 * float(np.linalg.norm(np.array(size)) * 0.5)
+        verts, faces = radial_mesh(
+            lambda pts: box_local_contains(pts, size, fillet, chamfer), extent)
+        return verts, faces
+    if obj.kind == "prism":
+        wall = float(getattr(obj, "shell", 0.0) or 0.0) if inner else 0.0
+        profile = inset_profile(obj.profile, wall) if wall > 0 else obj.profile
+        return prism_mesh(profile, size[2])
+    if obj.kind == "cylinder" and obj.thread > 0 and obj.thread_depth > 0:
+        return threaded_cylinder_mesh(size, obj.thread, obj.thread_depth)
+    if obj.kind == "mesh" and obj.mesh is not None and not inner:
+        flat = np.asarray(obj.mesh, dtype=float).reshape(-1, 3)
+        return flat, np.arange(len(flat)).reshape(-1, 3)
+    return base_shape_mesh(obj.kind, size)
+
+
+def _three_floats(value, fallback):
+    """Three numbers from any input, with the fallback for a bad one."""
+    numbers = []
+    try:
+        numbers = [float(v) for v in list(value)[:3]]
+    except (TypeError, ValueError):
+        numbers = []
+    while len(numbers) < 3:
+        numbers.append(float(fallback[len(numbers)]))
+    return numbers
+
+
+def inset_profile(profile, wall):
+    """The sketch profile pulled in by a wall thickness, for a shell."""
+    points = np.asarray(profile, dtype=float)
+    span = points.max(axis=0) - points.min(axis=0)
+    small = max(1e-6, float(min(span[0], span[1])))
+    scale = max(0.05, 1.0 - 2.0 * float(wall) / small)
+    centre = points.mean(axis=0)
+    return [(float(centre[0] + (x - centre[0]) * scale),
+             float(centre[1] + (y - centre[1]) * scale)) for x, y in points]
+
+
+class Obj3D:
+    """One solid or hole. All numbers are millimetres."""
+
+    def __init__(self, kind, name):
+        self.kind = kind
+        self.name = name
+        self.pos = [0.0, 0.0, 10.0]
+        self.rot = [0.0, 0.0, 0.0]
+        self.size = [20.0, 20.0, 20.0]
+        self.hole = False
+        self.visible = True
+        self.color = SHAPE_COLORS.get(kind, "#e5e7eb")
+        self.fillet = 0.0
+        self.chamfer = 0.0
+        self.shell = 0.0
+        self.thread = 0.0
+        self.thread_depth = 0.0
+        self.profile = None
+        self.mesh = None
+        self.assembly = None
+        self.equal_sides = False
+
+    # --- position ---------------------------------------------------------
+    def matrix(self):
+        rx, ry, rz = [np.radians(float(a)) for a in self.rot]
+        cx, sx = np.cos(rx), np.sin(rx)
+        cy, sy = np.cos(ry), np.sin(ry)
+        cz, sz = np.cos(rz), np.sin(rz)
+        mx = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]])
+        my = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]])
+        mz = np.array([[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]])
+        return mz @ my @ mx
+
+    def world_points(self, local):
+        local = np.asarray(local, dtype=float)
+        if local.size == 0:
+            return local.reshape(0, 3)
+        return local @ self.matrix().T + np.array(self.pos)
+
+    def local_points(self, world):
+        return (world - np.array(self.pos)) @ self.matrix()
+
+    def contains(self, points):
+        if self.kind == "mesh":
+            return np.zeros(len(points), dtype=bool)
+        return object_local_contains(self, self.local_points(points))
+
+    # --- files ------------------------------------------------------------
+    def to_dict(self):
+        mesh = None
+        if self.mesh is not None:
+            mesh = [[[float(v) for v in point] for point in tri]
+                    for tri in np.asarray(self.mesh).reshape(-1, 3, 3)]
+        return {
+            "kind": self.kind, "name": self.name,
+            "pos": [float(v) for v in self.pos],
+            "rot": [float(v) for v in self.rot],
+            "size": [float(v) for v in self.size],
+            "hole": bool(self.hole), "visible": bool(self.visible),
+            "color": self.color, "fillet": float(self.fillet),
+            "chamfer": float(self.chamfer), "shell": float(self.shell),
+            "thread": float(self.thread), "thread_depth": float(self.thread_depth),
+            "profile": [[float(x), float(y)] for x, y in self.profile]
+            if self.profile else None,
+            "mesh": mesh,
+            "assembly": self.assembly,
+            "equal_sides": bool(self.equal_sides),
+        }
+
+    @classmethod
+    def from_dict(cls, data):
+        if not isinstance(data, dict):
+            data = {}
+        obj = cls(str(data.get("kind", "box")), str(data.get("name", "Shape")))
+        obj.pos = _three_floats(data.get("pos"), obj.pos)
+        obj.rot = _three_floats(data.get("rot"), obj.rot)
+        obj.size = [max(0.1, v) for v in _three_floats(data.get("size"), obj.size)]
+        obj.hole = bool(data.get("hole", False))
+        obj.visible = bool(data.get("visible", True))
+        obj.color = str(data.get("color", SHAPE_COLORS.get(obj.kind, "#e5e7eb")))
+        for key in ("fillet", "chamfer", "shell", "thread", "thread_depth"):
+            try:
+                setattr(obj, key, max(0.0, float(data.get(key, 0.0))))
+            except (TypeError, ValueError):
+                setattr(obj, key, 0.0)
+        profile = data.get("profile")
+        if isinstance(profile, (list, tuple)):
+            points = []
+            for item in profile:
+                try:
+                    points.append((float(item[0]), float(item[1])))
+                except (TypeError, ValueError, IndexError, KeyError):
+                    continue
+            if len(points) >= 3:
+                obj.profile = points
+        mesh = data.get("mesh")
+        if isinstance(mesh, np.ndarray) or mesh:
+            try:
+                array = np.asarray(mesh, dtype=float)
+                if array.size and array.size % 9 == 0:
+                    obj.mesh = array.reshape(-1, 3, 3)
+            except (TypeError, ValueError):
+                obj.mesh = None
+        name = data.get("assembly")
+        obj.assembly = str(name) if name else None
+        obj.equal_sides = bool(data.get("equal_sides", False))
+        return obj
+
+
+class Scene3D:
+    """A 3D design with its own undo history."""
+
+    def __init__(self):
+        self.objects = []
+        self.selected = -1
+        self.snap = 1.0
+        self.version = 0
+        self.counters = {}
+        self.undo_stack = []
+        self.redo_stack = []
+        self._last_push = 0.0
+        self.assemblies = {}
+
+    # --- history ----------------------------------------------------------
+    def snapshot(self):
+        """A copy for undo. Meshes are shared, not copied, to keep it small."""
+        data = self.to_dict()
+        for record, obj in zip(data["objects"], self.objects):
+            if obj.mesh is not None:
+                record["mesh"] = obj.mesh
+        return data
+
+    def restore(self, data):
+        self.snap = float(data.get("snap", 1.0))
+        self.assemblies = _read_assemblies(data.get("assemblies"))
+        self.objects = [Obj3D.from_dict(item) for item in data.get("objects", [])
+                        if isinstance(item, dict)]
+        self.selected = int(data.get("selected", -1))
+        self.counters = {}
+        for obj in self.objects:
+            key = obj.kind.capitalize()
+            self.counters[key] = self.counters.get(key, 0) + 1
+        self.version += 1
+
+    def begin(self, merge=False):
+        """Remember the scene before a change. Close calls merge into one step."""
+        now = time.time()
+        if merge and (now - self._last_push) < 0.7 and self.undo_stack:
+            self._last_push = now
+            return
+        self.undo_stack.append(self.snapshot())
+        del self.undo_stack[:-80]
+        self.redo_stack = []
+        self._last_push = now
+
+    def undo(self):
+        if not self.undo_stack:
+            return False
+        self.redo_stack.append(self.snapshot())
+        self.restore(self.undo_stack.pop())
+        return True
+
+    def redo(self):
+        if not self.redo_stack:
+            return False
+        self.undo_stack.append(self.snapshot())
+        self.restore(self.redo_stack.pop())
+        return True
+
+    # --- contents ---------------------------------------------------------
+    def touch(self):
+        self.version += 1
+
+    def next_name(self, label):
+        count = self.counters.get(label, 0) + 1
+        self.counters[label] = count
+        return f"{label} {count}"
+
+    def add(self, kind, label):
+        obj = Obj3D(kind, self.next_name(label))
+        obj.pos = [0.0, 0.0, obj.size[2] * 0.5]
+        self.objects.append(obj)
+        self.selected = len(self.objects) - 1
+        self.touch()
+        return obj
+
+    def current(self):
+        if 0 <= self.selected < len(self.objects):
+            return self.objects[self.selected]
+        return None
+
+    def remove(self, index):
+        if 0 <= index < len(self.objects):
+            self.objects.pop(index)
+            self.selected = min(index, len(self.objects) - 1)
+            self.touch()
+
+    def total_faces(self):
+        total = 0
+        for obj in self.objects:
+            if obj.visible and obj.kind != "mesh":
+                total += len(object_local_mesh(obj)[1])
+        return total
+
+    # --- files ------------------------------------------------------------
+    def to_dict(self):
+        return {"version": 2, "snap": float(self.snap),
+                "selected": int(self.selected),
+                "assemblies": {name: {"visible": bool(info.get("visible", True))}
+                               for name, info in self.assemblies.items()},
+                "objects": [obj.to_dict() for obj in self.objects]}
+
+    @classmethod
+    def from_dict(cls, data):
+        scene = cls()
+        if not isinstance(data, dict):
+            return scene
+        scene.snap = float(data.get("snap", 1.0))
+        scene.assemblies = _read_assemblies(data.get("assemblies"))
+        scene.objects = [Obj3D.from_dict(item) for item in data.get("objects", [])
+                         if isinstance(item, dict)]
+        scene.selected = min(int(data.get("selected", -1)), len(scene.objects) - 1)
+        for obj in scene.objects:
+            key = obj.kind.capitalize()
+            scene.counters[key] = scene.counters.get(key, 0) + 1
+            if obj.assembly and obj.assembly not in scene.assemblies:
+                scene.assemblies[obj.assembly] = {"visible": True}
+        scene.version += 1
+        return scene
+
+    def group(self, indices, name):
+        """Put these shapes into one named assembly."""
+        for index in indices:
+            if 0 <= index < len(self.objects):
+                self.objects[index].assembly = name
+        self.assemblies.setdefault(name, {"visible": True})
+        self.touch()
+
+    def ungroup(self, name):
+        """Take the shapes out of an assembly. They stay on the floor."""
+        for obj in self.objects:
+            if obj.assembly == name:
+                obj.assembly = None
+        self.assemblies.pop(name, None)
+        self.touch()
+
+    def set_assembly_visible(self, name, shown):
+        if name in self.assemblies:
+            self.assemblies[name]["visible"] = bool(shown)
+            self.touch()
+
+    def assembly_members(self, name):
+        return [obj for obj in self.objects if obj.assembly == name]
+
+
+def _read_assemblies(value):
+    """Safe reading of the assembly table from a project file."""
+    result = {}
+    if isinstance(value, dict):
+        for name, info in value.items():
+            shown = True
+            if isinstance(info, dict):
+                shown = bool(info.get("visible", True))
+            result[str(name)] = {"visible": shown}
+    return result
+
+
+def scene_object_visible(scene, obj):
+    """False when the shape or its whole assembly is hidden."""
+    if not obj.visible:
+        return False
+    if obj.assembly:
+        info = scene.assemblies.get(obj.assembly)
+        if info is not None and not info.get("visible", True):
+            return False
+    return True
+
+
+def object_bottom(obj):
+    """The base of the shape, in millimetres above the work plane."""
+    half = np.asarray(obj.size, dtype=float) * 0.5
+    corners = np.array([[sx * half[0], sy * half[1], sz * half[2]]
+                        for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)
+                        for sz in (-1.0, 1.0)])
+    return float(obj.world_points(corners)[:, 2].min())
+
+
+def set_object_bottom(obj, value):
+    """Put the base of the shape at this height above the work plane."""
+    obj.pos[2] = float(obj.pos[2]) + (float(value) - object_bottom(obj))
+
+
+def object_draw_parts(obj):
+    """Coloured parts of one object for the viewport."""
+    verts, faces = object_local_mesh(obj)
+    parts = [(obj.world_points(verts), faces, obj.color)]
+    if float(getattr(obj, "shell", 0.0) or 0.0) > 0.0 and obj.kind != "mesh":
+        inner_verts, inner_faces = object_local_mesh(obj, inner=True)
+        parts.append((obj.world_points(inner_verts), inner_faces[:, ::-1], "#64748b"))
+    return parts
+
+
+def voxel_surface_triangles(solid, lo, hi):
+    """Outer faces of a filled box grid, as one triangle list."""
+    counts = solid.shape
+    span = np.array([hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]], dtype=float)
+    step = np.where(span > 1e-9, span / np.maximum(1, np.array(counts) - 1), 1.0)
+    origin = np.array([lo[0], lo[1], lo[2]], dtype=float)
+    tris = []
+    for axis in range(3):
+        for side in (1, -1):
+            neighbour = np.zeros_like(solid)
+            src = [slice(None)] * 3
+            dst = [slice(None)] * 3
+            if side > 0:
+                src[axis] = slice(1, None)
+                dst[axis] = slice(0, -1)
+            else:
+                src[axis] = slice(0, -1)
+                dst[axis] = slice(1, None)
+            neighbour[tuple(dst)] = solid[tuple(src)]
+            cells = np.argwhere(solid & ~neighbour)
+            if not len(cells):
+                continue
+            # Pick the two other axes so that du cross dv points outwards.
+            u_axis, v_axis = ((1, 2), (2, 0), (0, 1))[axis]
+            offset = np.zeros(3)
+            offset[axis] = step[axis] * 0.5 * (1 if side > 0 else -1)
+            du = np.zeros(3)
+            dv = np.zeros(3)
+            du[u_axis] = step[u_axis] * 0.5
+            dv[v_axis] = step[v_axis] * 0.5
+            for cell in cells:
+                centre = origin + step * cell + offset
+                p0 = centre - du - dv
+                p1 = centre + du - dv
+                p2 = centre + du + dv
+                p3 = centre - du + dv
+                if side < 0:
+                    p1, p3 = p3, p1
+                tris.append((p0, p1, p2))
+                tris.append((p0, p2, p3))
+    return tris
+
+
+def build_solid_mesh(scene, resolution=72):
+    """One watertight mesh of every solid, with every hole cut out of it."""
+    objects = [o for o in scene.objects
+               if scene_object_visible(scene, o) and o.kind != "mesh"]
+    if not objects:
+        return None
+    corners = []
+    for obj in objects:
+        local = np.array([[x, y, z] for x in (-0.5, 0.5)
+                          for y in (-0.5, 0.5) for z in (-0.5, 0.5)])
+        local = local * np.array(obj.size)
+        corners.append(obj.world_points(local))
+    corners = np.vstack(corners)
+    lo = corners.min(axis=0) - 1.0
+    hi = corners.max(axis=0) + 1.0
+    span = np.maximum(hi - lo, 0.001)
+    counts = np.maximum(12, np.round(resolution * span / span.max()).astype(int))
+    axes = [np.linspace(lo[a], hi[a], int(counts[a])) for a in range(3)]
+    grid = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape(-1, 3)
+    solid = np.zeros(len(grid), dtype=bool)
+    holes = np.zeros(len(grid), dtype=bool)
+    for obj in objects:
+        inside = obj.contains(grid)
+        if obj.hole:
+            holes |= inside
+        else:
+            solid |= inside
+    solid &= ~holes
+    if not solid.any():
+        return None
+    solid = solid.reshape(tuple(int(c) for c in counts))
+    return voxel_surface_triangles(solid, lo, hi)
+
+
+class Viewport3D(QWidget):
+    """A software 3D view: orbit, pan, zoom, flat shading, click to select."""
+
+    picked = pyqtSignal()
+
+    def __init__(self, editor):
+        super().__init__()
+        self.editor = editor
+        self.setMinimumSize(220, 180)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.yaw = -38.0
+        self.pitch = 24.0
+        self.distance = 240.0
+        self.target = np.array([0.0, 0.0, 10.0])
+        self._drag = ""
+        self._last = None
+        self._last_move = 0
+        self._cache_key = None
+        self._items = []
+        self._scale_centre = (0.0, 0.0)
+        self._scale_start = 10.0
+
+    @property
+    def scene(self):
+        return self.editor.scene
+
+    def camera(self):
+        cy, sy = np.cos(np.radians(self.yaw)), np.sin(np.radians(self.yaw))
+        cp, sp = np.cos(np.radians(self.pitch)), np.sin(np.radians(self.pitch))
+        offset = np.array([cp * sy, -cp * cy, sp]) * self.distance
+        eye = self.target + offset
+        forward = self.target - eye
+        forward = forward / max(1e-9, np.linalg.norm(forward))
+        up_hint = np.array([0.0, 0.0, 1.0])
+        right = np.cross(forward, up_hint)
+        if np.linalg.norm(right) < 1e-6:
+            right = np.array([1.0, 0.0, 0.0])
+        right = right / np.linalg.norm(right)
+        up = np.cross(right, forward)
+        return eye, right, up, forward
+
+    def project(self, points, eye, right, up, forward):
+        local = np.asarray(points, dtype=float) - eye
+        x = local @ right
+        y = local @ up
+        z = local @ forward
+        scale = 0.9 * min(self.width(), self.height())
+        z = np.where(z < 1.0, 1.0, z)
+        sx = self.width() * 0.5 + scale * x / z
+        sy = self.height() * 0.5 - scale * y / z
+        return np.stack([sx, sy], axis=-1), z
+
+    def refresh_items(self):
+        scene = self.scene
+        key = (scene.version, self.width(), self.height())
+        if key == self._cache_key:
+            return
+        self._cache_key = key
+        items = []
+        for index, obj in enumerate(scene.objects):
+            if not scene_object_visible(scene, obj):
+                continue
+            for verts, faces, colour in object_draw_parts(obj):
+                for face in faces:
+                    items.append((verts[list(face)], colour, obj.hole, index))
+        self._items = items
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor("#141417"))
+        eye, right, up, forward = self.camera()
+        self._draw_grid(painter, eye, right, up, forward)
+        self.refresh_items()
+        drawn = []
+        light_dir = np.array([-0.45, -0.5, 0.74])
+        for tri, colour, hole, index in self._items:
+            pts, depth = self.project(tri, eye, right, up, forward)
+            if float(depth.min()) <= 1.01:
+                continue
+            edge1 = tri[1] - tri[0]
+            edge2 = tri[2] - tri[0]
+            normal = np.cross(edge1, edge2)
+            length = float(np.linalg.norm(normal))
+            shade = 0.62
+            if length > 1e-9:
+                shade = 0.5 + 0.5 * abs(float(np.dot(normal / length, light_dir)))
+            drawn.append((float(depth.mean()), pts, colour, hole, index, shade))
+        drawn.sort(key=lambda item: -item[0])
+        solids = [item for item in drawn if not item[3]]
+        holes = [item for item in drawn if item[3]]
+        cut_short = len(solids) + len(holes) > 9000
+        for _depth, pts, colour, hole, index, shade in (solids + holes)[:9000]:
+            base = QColor("#ef4444" if hole else colour)
+            base = base.lighter(int(100 * shade))
+            if hole:
+                base.setAlpha(70)
+            painter.setBrush(QBrush(base))
+            if hole:
+                painter.setPen(QPen(QColor("#ef4444"), 0.8))
+            elif len(self._items) > 700:
+                # A dense mesh reads better without a line on every triangle.
+                painter.setPen(Qt.PenStyle.NoPen)
+            else:
+                painter.setPen(QPen(QColor("#0b0b0e"), 0.6))
+            painter.drawPolygon(QPolygonF([QPointF(float(p[0]), float(p[1])) for p in pts]))
+        handle = self.handle_rect()
+        if handle is not None:
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            painter.setBrush(QBrush(QColor("#22c55e")))
+            painter.drawRect(handle)
+        painter.setPen(QPen(QColor("#a1a1aa")))
+        painter.drawText(12, 20, "Drag a shape: move   Green handle: resize   "
+                                 "Drag empty space: turn   Right drag: move view")
+        if cut_short:
+            painter.drawText(12, self.height() - 12,
+                             "Large mesh: the view shows 9000 triangles.")
+        painter.end()
+
+    def _draw_grid(self, painter, eye, right, up, forward):
+        step = 10.0
+        extent = 100.0
+        painter.setPen(QPen(QColor("#26262c"), 1))
+        lines = []
+        value = -extent
+        while value <= extent + 0.1:
+            lines.append(([value, -extent, 0.0], [value, extent, 0.0]))
+            lines.append(([-extent, value, 0.0], [extent, value, 0.0]))
+            value += step
+        for a, b in lines:
+            pts, depth = self.project(np.array([a, b]), eye, right, up, forward)
+            if float(depth.min()) <= 1.01:
+                continue
+            painter.drawLine(QPointF(float(pts[0][0]), float(pts[0][1])),
+                             QPointF(float(pts[1][0]), float(pts[1][1])))
+        axes = [([0, 0, 0], [40, 0, 0], "#ef4444"),
+                ([0, 0, 0], [0, 40, 0], "#22c55e"),
+                ([0, 0, 0], [0, 0, 40], "#3b82f6")]
+        for a, b, colour in axes:
+            pts, depth = self.project(np.array([a, b]), eye, right, up, forward)
+            if float(depth.min()) <= 1.01:
+                continue
+            painter.setPen(QPen(QColor(colour), 2))
+            painter.drawLine(QPointF(float(pts[0][0]), float(pts[0][1])),
+                             QPointF(float(pts[1][0]), float(pts[1][1])))
+
+    def selection_screen_box(self):
+        """The screen box around the picked shape or group, or None."""
+        indices = set(self.editor.selection_indices())
+        if not indices:
+            return None
+        eye, right, up, forward = self.camera()
+        boxes = []
+        for tri, _colour, _hole, index in self._items:
+            if index in indices:
+                pts, depth = self.project(tri, eye, right, up, forward)
+                if float(depth.min()) > 1.01:
+                    boxes.append(pts)
+        if not boxes:
+            return None
+        points = np.vstack(boxes)
+        return points.min(axis=0), points.max(axis=0)
+
+    def handle_rect(self):
+        """The green resize square, at the lower right of the selection box."""
+        box = self.selection_screen_box()
+        if box is None:
+            return None
+        low, high = box
+        return QRectF(float(high[0]) + 6.0, float(high[1]) + 6.0, 14.0, 14.0)
+
+    def mousePressEvent(self, event):
+        self._last = event.position()
+        self._last_move = 0
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.refresh_items()
+            handle = self.handle_rect()
+            if handle is not None and handle.contains(event.position()):
+                box = self.selection_screen_box()
+                centre = ((float(box[0][0]) + float(box[1][0])) * 0.5,
+                          (float(box[0][1]) + float(box[1][1])) * 0.5)
+                self._scale_centre = centre
+                self._scale_start = max(10.0, float(np.hypot(event.position().x() - centre[0],
+                                                            event.position().y() - centre[1])))
+                self.editor.begin_mouse_edit()
+                self._drag = "scale"
+                return
+            index = self.object_at(event.position())
+            if index is not None:
+                self.editor.select_index(index)
+                self.editor.begin_mouse_edit()
+                self._drag = "shape"
+                return
+            self._drag = "turn"
+        elif event.button() in (Qt.MouseButton.RightButton, Qt.MouseButton.MiddleButton):
+            self._drag = "move"
+
+    def mouseMoveEvent(self, event):
+        if self._last is None:
+            return
+        delta = event.position() - self._last
+        self._last = event.position()
+        self._last_move += abs(delta.x()) + abs(delta.y())
+        if self._drag == "turn":
+            self.yaw += delta.x() * 0.4
+            self.pitch = max(-89.0, min(89.0, self.pitch + delta.y() * 0.3))
+            self.update()
+        elif self._drag == "move":
+            eye, right, up, forward = self.camera()
+            scale = self.distance / max(120.0, min(self.width(), self.height()))
+            self.target = self.target - right * delta.x() * scale + up * delta.y() * scale
+            self.update()
+        elif self._drag == "shape":
+            eye, right, up, forward = self.camera()
+            scale = self.distance / max(120.0, min(self.width(), self.height()))
+            step = right * delta.x() * scale - up * delta.y() * scale
+            self.editor.drag_move(step)
+        elif self._drag == "scale":
+            cx, cy = self._scale_centre
+            now = max(10.0, float(np.hypot(event.position().x() - cx,
+                                           event.position().y() - cy)))
+            self.editor.drag_scale(now / self._scale_start)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag in ("shape", "scale"):
+            self.editor.end_mouse_edit()
+        elif self._drag == "turn" and self._last_move < 4:
+            self.pick_at(event.position())
+        self._drag = ""
+        self._last = None
+
+    def wheelEvent(self, event):
+        factor = 0.9 if event.angleDelta().y() > 0 else 1.1
+        self.distance = max(20.0, min(6000.0, self.distance * factor))
+        self.update()
+
+    def pick_at(self, position):
+        index = self.object_at(position)
+        self.scene.selected = -1 if index is None else index
+        self.picked.emit()
+        self.update()
+
+    def object_at(self, position):
+        """The index of the shape under this point, or None."""
+        self.refresh_items()
+        eye, right, up, forward = self.camera()
+        best = None
+        best_depth = 1e18
+        point = np.array([position.x(), position.y()])
+        for tri, _colour, _hole, index in self._items:
+            pts, depth = self.project(tri, eye, right, up, forward)
+            if float(depth.min()) <= 1.01:
+                continue
+            area = ((pts[1][0] - pts[0][0]) * (pts[2][1] - pts[0][1]) -
+                    (pts[2][0] - pts[0][0]) * (pts[1][1] - pts[0][1]))
+            if abs(area) < 1e-6:
+                continue
+            w1 = ((pts[1][0] - point[0]) * (pts[2][1] - point[1]) -
+                  (pts[2][0] - point[0]) * (pts[1][1] - point[1])) / area
+            w2 = ((pts[2][0] - point[0]) * (pts[0][1] - point[1]) -
+                  (pts[0][0] - point[0]) * (pts[2][1] - point[1])) / area
+            w3 = 1.0 - w1 - w2
+            if w1 >= 0 and w2 >= 0 and w3 >= 0 and float(depth.mean()) < best_depth:
+                best_depth = float(depth.mean())
+                best = index
+        return best
+
+
+class ObjectEditor3D(QWidget):
+    """The 3D tab: shapes, sketches and numbers on the right, the view in the middle."""
+
+    def __init__(self, app_ref):
+        super().__init__()
+        self.app_ref = app_ref
+        self.scene = Scene3D()
+        self._syncing = False
+        self.selected_group = None
+        self._row_data = []
+        self._drag_start = None
+        self._drag_pushed = False
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(8)
+
+        left = QVBoxLayout()
+        left.setSpacing(4)
+        title = QLabel("ADD SHAPE")
+        title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
+        left.addWidget(title)
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        for number, (label, kind) in enumerate(SHAPE_KINDS):
+            btn = QPushButton(label)
+            btn.setMinimumWidth(70)
+            btn.clicked.connect(lambda _checked=False, k=kind, l=label: self.add_shape(k, l))
+            grid.addWidget(btn, number // 2, number % 2)
+        left.addLayout(grid)
+        left.addSpacing(8)
+        edit_title = QLabel("EDIT")
+        edit_title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
+        left.addWidget(edit_title)
+        self.btn_undo = QPushButton("Undo")
+        self.btn_undo.clicked.connect(self.undo)
+        left.addWidget(self.btn_undo)
+        self.btn_redo = QPushButton("Redo")
+        self.btn_redo.clicked.connect(self.redo)
+        left.addWidget(self.btn_redo)
+        self.btn_hole = QPushButton("A Hole")
+        self.btn_hole.setCheckable(True)
+        self.btn_hole.setToolTip("A hole cuts away the solids it touches when you export")
+        self.btn_hole.toggled.connect(self._set_hole)
+        left.addWidget(self.btn_hole)
+        self.btn_dup = QPushButton("Duplicate")
+        self.btn_dup.clicked.connect(self.duplicate)
+        left.addWidget(self.btn_dup)
+        self.btn_del = QPushButton("Delete")
+        self.btn_del.clicked.connect(self.delete)
+        left.addWidget(self.btn_del)
+        left.addSpacing(8)
+        view_title = QLabel("VIEW")
+        view_title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
+        left.addWidget(view_title)
+        for label, slot in (("Front", lambda: self.look(0.0, 0.0)),
+                            ("Top", lambda: self.look(0.0, 89.0)),
+                            ("Side", lambda: self.look(-90.0, 0.0)),
+                            ("3D", lambda: self.look(-38.0, 24.0))):
+            btn = QPushButton(label)
+            btn.clicked.connect(slot)
+            left.addWidget(btn)
+        left.addStretch()
+        layout.addLayout(left)
+
+        self.view = Viewport3D(self)
+        self.view.picked.connect(self._picked_shape)
+        layout.addWidget(self.view, stretch=1)
+
+        side = QWidget()
+        right = QVBoxLayout(side)
+        right.setContentsMargins(4, 0, 4, 0)
+        right.setSpacing(5)
+        list_title = QLabel("OBJECTS")
+        list_title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
+        right.addWidget(list_title)
+        self.list = QListWidget()
+        self.list.setMinimumWidth(150)
+        self.list.currentRowChanged.connect(self._list_clicked)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list.setToolTip("Ctrl+click or Shift+click to pick several shapes, then press Group.")
+        right.addWidget(self.list, stretch=1)
+        self.info = QLabel("")
+        self.info.setStyleSheet("color: #a1a1aa;")
+        self.info.setWordWrap(True)
+        right.addWidget(self.info)
+
+        group_box = QGroupBox("ASSEMBLY")
+        group_row = QGridLayout(group_box)
+        group_row.setSpacing(3)
+        self.btn_group = QPushButton("Group")
+        self.btn_group.setToolTip("Put the selected shapes into one named body")
+        self.btn_group.clicked.connect(self.group_shapes)
+        self.btn_ungroup = QPushButton("Ungroup")
+        self.btn_ungroup.clicked.connect(self.ungroup_shapes)
+        self.btn_group_show = QPushButton("Show Group")
+        self.btn_group_show.setCheckable(True)
+        self.btn_group_show.toggled.connect(self._toggle_group_shown)
+        group_row.addWidget(self.btn_group, 0, 0)
+        group_row.addWidget(self.btn_ungroup, 0, 1)
+        group_row.addWidget(self.btn_group_show, 1, 0, 1, 2)
+        right.addWidget(group_box)
+
+        self.fields = {}
+        for group_name, keys, labels, low, high in (
+                ("POSITION (mm)", ("x", "y", "z"), ("X", "Y", "Z"), -500.0, 500.0),
+                ("ROTATE (deg)", ("rx", "ry", "rz"), ("X", "Y", "Z"), -360.0, 360.0),
+                ("SIZE (mm)", ("sx", "sy", "sz"), ("X", "Y", "Z"), 1.0, 500.0)):
+            box = QGroupBox(group_name)
+            row = QHBoxLayout(box)
+            row.setSpacing(3)
+            for key, label in zip(keys, labels):
+                col = QVBoxLayout()
+                tag = QLabel(label)
+                tag.setStyleSheet("color: #a1a1aa;")
+                spin = QDoubleSpinBox()
+                spin.setRange(low, high)
+                spin.setDecimals(1)
+                spin.setSingleStep(1.0)
+                spin.setKeyboardTracking(False)
+                spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+                spin.setMinimumWidth(62)
+                spin.valueChanged.connect(self._field_changed)
+                if key == "z":
+                    spin.setToolTip("Height of the bottom of the shape above the "
+                                    "work plane. 0 means it stands on the plane.")
+                col.addWidget(tag)
+                col.addWidget(spin)
+                row.addLayout(col)
+                self.fields[key] = spin
+            right.addWidget(box)
+
+        shape_box = QGroupBox("EDGE AND WALL (mm)")
+        shape_form = QGridLayout(shape_box)
+        shape_form.setSpacing(3)
+        self.mod_fields = {}
+        for row_number, (key, label, tip) in enumerate((
+                ("fillet", "Fillet", "Round the edges of a box"),
+                ("chamfer", "Chamfer", "Cut the edges of a box at 45 degrees"),
+                ("shell", "Shell wall", "Hollow the shape, with this wall thickness"),
+                ("thread", "Thread pitch", "Add a helical thread to a cylinder"),
+                ("thread_depth", "Thread depth", "How deep the thread ridge is"))):
+            tag = QLabel(label)
+            tag.setStyleSheet("color: #a1a1aa;")
+            spin = QDoubleSpinBox()
+            spin.setRange(0.0, 60.0 if key != "thread_depth" else 10.0)
+            spin.setDecimals(1)
+            spin.setSingleStep(0.5)
+            spin.setKeyboardTracking(False)
+            spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            spin.setMinimumWidth(62)
+            spin.setToolTip(tip)
+            spin.valueChanged.connect(self._mod_changed)
+            shape_form.addWidget(tag, row_number, 0)
+            shape_form.addWidget(spin, row_number, 1)
+            self.mod_fields[key] = spin
+        right.addWidget(shape_box)
+
+        sketch_box = QGroupBox("SKETCH AND EXTRUDE")
+        sketch_form = QGridLayout(sketch_box)
+        sketch_form.setSpacing(3)
+        self.sketch_plane = QComboBox()
+        for text, key in (("XY floor", "xy"), ("XZ front", "xz"), ("YZ side", "yz")):
+            self.sketch_plane.addItem(text, key)
+        self.sketch_shape = QComboBox()
+        for text, key in (("Rectangle", "rect"), ("Circle", "circle"),
+                          ("Polygon", "polygon")):
+            self.sketch_shape.addItem(text, key)
+        self.sketch_sides = QSpinBox()
+        self.sketch_sides.setRange(3, 12)
+        self.sketch_sides.setValue(6)
+        self.sketch_sides.setToolTip("A regular polygon keeps equal sides and equal angles")
+        self.sketch_w = QDoubleSpinBox()
+        self.sketch_h = QDoubleSpinBox()
+        self.sketch_d = QDoubleSpinBox()
+        for spin, value, top in ((self.sketch_w, 30.0, 300.0),
+                                 (self.sketch_h, 20.0, 300.0),
+                                 (self.sketch_d, 10.0, 300.0)):
+            spin.setRange(1.0, top)
+            spin.setDecimals(1)
+            spin.setSingleStep(1.0)
+            spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            spin.setMinimumWidth(62)
+            spin.setValue(value)
+        self.sketch_shape.currentIndexChanged.connect(self._sketch_shape_changed)
+        labels = (("Plane", self.sketch_plane), ("Shape", self.sketch_shape),
+                  ("Sides", self.sketch_sides), ("Width", self.sketch_w),
+                  ("Height", self.sketch_h), ("Extrude", self.sketch_d))
+        for row, (text, widget) in enumerate(labels):
+            tag = QLabel(text)
+            tag.setStyleSheet("color: #a1a1aa;")
+            sketch_form.addWidget(tag, row, 0)
+            sketch_form.addWidget(widget, row, 1)
+        self.sketch_equal = QCheckBox("Square (equal sides)")
+        self.sketch_equal.setToolTip("Keep the width and the height equal")
+        sketch_form.addWidget(self.sketch_equal, len(labels), 0, 1, 2)
+        self.sketch_note = QLabel("Edges stay horizontal and vertical. The size numbers "
+                                  "set the sketch, so it stays exact.")
+        self.sketch_note.setStyleSheet("color: #a1a1aa;")
+        self.sketch_note.setWordWrap(True)
+        sketch_form.addWidget(self.sketch_note, len(labels) + 1, 0, 1, 2)
+        btn_sketch = QPushButton("Add Sketch")
+        btn_sketch.setObjectName("primary")
+        btn_sketch.clicked.connect(self.add_sketch)
+        sketch_form.addWidget(btn_sketch, len(labels) + 2, 0, 1, 2)
+        right.addWidget(sketch_box)
+
+        snap_row = QHBoxLayout()
+        snap_row.addWidget(QLabel("Snap"))
+        self.snap_combo = QComboBox()
+        for text, value in (("Off", 0.0), ("1 mm", 1.0), ("5 mm", 5.0), ("10 mm", 10.0)):
+            self.snap_combo.addItem(text, value)
+        self.snap_combo.setCurrentIndex(1)
+        self.snap_combo.currentIndexChanged.connect(self._snap_changed)
+        snap_row.addWidget(self.snap_combo)
+        right.addLayout(snap_row)
+
+        btn_import = QPushButton("Import STL / OBJ...")
+        btn_import.clicked.connect(self.import_stl)
+        right.addWidget(btn_import)
+        btn_export = QPushButton("Export STL...")
+        btn_export.setObjectName("primary")
+        btn_export.clicked.connect(self.export_stl)
+        right.addWidget(btn_export)
+        btn_export_obj = QPushButton("Export OBJ...")
+        btn_export_obj.setToolTip("Save the shapes as a Wavefront OBJ file")
+        btn_export_obj.clicked.connect(self.export_obj)
+        right.addWidget(btn_export_obj)
+        btn_clear = QPushButton("Clear All")
+        btn_clear.clicked.connect(self.clear)
+        right.addWidget(btn_clear)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(side)
+        scroll.setFixedWidth(320)
+        layout.addWidget(scroll)
+
+        self._sketch_shape_changed(0)
+        self.refresh()
+
+    # --- scene in and out -------------------------------------------------
+    def set_scene(self, scene):
+        self.scene = scene if scene is not None else Scene3D()
+        self.view._cache_key = None
+        self.refresh()
+
+    def after_scene_change(self, dirty=False):
+        """Rebuild the view and the numbers after undo, redo or a change."""
+        self.view._cache_key = None
+        self.refresh()
+        self.view.update()
+        if dirty:
+            self._mark_dirty()
+
+    def _mark_dirty(self):
+        """Tell the window that this tab has unsaved work."""
+        marker = getattr(self.app_ref, "_mark_3d_dirty", None)
+        if callable(marker):
+            marker()
+
+    def _scene_rows(self):
+        """List rows: loose shapes first, then each assembly with its members."""
+        rows = [("object", index) for index, obj in enumerate(self.scene.objects)
+                if not obj.assembly]
+        names = []
+        for obj in self.scene.objects:
+            if obj.assembly and obj.assembly not in names:
+                names.append(obj.assembly)
+        for name in names:
+            rows.append(("group", name))
+            rows.extend(("object", index)
+                        for index, obj in enumerate(self.scene.objects)
+                        if obj.assembly == name)
+        return rows
+
+    def _row_for_selection(self):
+        if self.selected_group:
+            for row, (kind, value) in enumerate(self._row_data):
+                if kind == "group" and value == self.selected_group:
+                    return row
+            return None
+        for row, (kind, value) in enumerate(self._row_data):
+            if kind == "object" and value == self.scene.selected:
+                return row
+        return None
+
+    def refresh(self):
+        self._validate_group()
+        self._syncing = True
+        try:
+            self.list.clear()
+            self._row_data = self._scene_rows()
+            for kind, value in self._row_data:
+                if kind == "group":
+                    shown = self.scene.assemblies.get(value, {}).get("visible", True)
+                    count = len(self.scene.assembly_members(value))
+                    item = QListWidgetItem(
+                        f"▸ {value}  ({count}){'   hidden' if not shown else ''}")
+                    item.setData(Qt.ItemDataRole.UserRole, ("group", value))
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    item.setBackground(QBrush(QColor("#262636")))
+                    item.setForeground(QBrush(QColor("#c7d2fe")))
+                    item.setToolTip("A named body. Pick it, then the X, Y and Z fields "
+                                    "move every shape in the group.")
+                    self.list.addItem(item)
+                    continue
+                obj = self.scene.objects[value]
+                extras = []
+                if obj.hole:
+                    extras.append("hole")
+                if obj.fillet > 0:
+                    extras.append(f"fillet {obj.fillet:g}")
+                if obj.chamfer > 0:
+                    extras.append(f"chamfer {obj.chamfer:g}")
+                if obj.shell > 0:
+                    extras.append(f"shell {obj.shell:g}")
+                if obj.thread > 0:
+                    extras.append(f"thread {obj.thread:g}")
+                tail = ", " + ", ".join(extras) if extras else ""
+                text = f"{obj.name}{tail}"
+                item = QListWidgetItem("    " + text if obj.assembly else text)
+                item.setData(Qt.ItemDataRole.UserRole, ("object", value))
+                self.list.addItem(item)
+            row = self._row_for_selection()
+            if row is not None:
+                self.list.setCurrentRow(row)
+        finally:
+            self._syncing = False
+        self.selection_changed()
+
+    def _validate_group(self):
+        """Drop a group selection that undo or a delete made invalid."""
+        if self.selected_group is None:
+            return
+        members = self.scene.assembly_members(self.selected_group)
+        if not members:
+            if self.selected_group in self.scene.assemblies:
+                self.scene.assemblies.pop(self.selected_group, None)
+            self.selected_group = None
+            self.scene.selected = -1
+
+    def _picked_shape(self):
+        """A click in the view picks one shape, never a group."""
+        self.selected_group = None
+        self.selection_changed()
+
+    # --- the mouse in the view -------------------------------------------
+    def selection_indices(self):
+        """The shapes a mouse drag should change: the group, or one shape."""
+        if self.selected_group:
+            return [index for index, obj in enumerate(self.scene.objects)
+                    if obj.assembly == self.selected_group]
+        obj = self.scene.current()
+        if obj is None:
+            return []
+        if obj.assembly:
+            return [index for index, other in enumerate(self.scene.objects)
+                    if other.assembly == obj.assembly]
+        return [self.scene.selected]
+
+    def select_index(self, index):
+        self.selected_group = None
+        self.scene.selected = index
+        self.selection_changed()
+
+    def begin_mouse_edit(self):
+        """Remember the start of a mouse drag. A plain click makes no undo step."""
+        self._drag_start = [(index, list(self.scene.objects[index].pos),
+                             list(self.scene.objects[index].size))
+                            for index in self.selection_indices()]
+        self._drag_pushed = False
+
+    def _ensure_drag_step(self):
+        if not self._drag_pushed:
+            self.scene.begin()
+            self._drag_pushed = True
+
+    def drag_move(self, step):
+        """Move the picked body by one small step from the mouse."""
+        if not self._drag_start:
+            return
+        self._ensure_drag_step()
+        for index in self.selection_indices():
+            obj = self.scene.objects[index]
+            obj.pos = [round(obj.pos[k] + float(step[k]), 3) for k in range(3)]
+        self.scene.touch()
+        self.view._cache_key = None
+        self.view.update()
+
+    def drag_scale(self, factor):
+        """Grow or shrink the picked body around the middle of the body."""
+        if not self._drag_start:
+            return
+        self._ensure_drag_step()
+        factor = max(0.1, min(10.0, float(factor)))
+        centre = [sum(pos[k] for _index, pos, _size in self._drag_start)
+                  / len(self._drag_start) for k in range(3)]
+        for index, pos, size in self._drag_start:
+            obj = self.scene.objects[index]
+            obj.size = [max(1.0, round(value * factor, 2)) for value in size]
+            obj.pos = [round(centre[k] + (pos[k] - centre[k]) * factor, 3)
+                       for k in range(3)]
+        self.scene.touch()
+        self.view._cache_key = None
+        self.view.update()
+
+    def end_mouse_edit(self):
+        if not self._drag_start:
+            return
+        if not self._drag_pushed:
+            self._drag_start = None
+            return
+        snap = self.scene.snap
+        if snap > 0:
+            for index, _pos, _size in self._drag_start:
+                obj = self.scene.objects[index]
+                obj.pos = [round(value / snap) * snap for value in obj.pos]
+        self._drag_start = None
+        self.scene._last_push = 0.0
+        self.scene.touch()
+        self.after_scene_change(True)
+
+    def selection_changed(self):
+        self._validate_group()
+        obj = self.scene.current()
+        group = self.selected_group
+        self._syncing = True
+        try:
+            has_object = obj is not None
+            for spin in list(self.fields.values()) + list(self.mod_fields.values()):
+                spin.setEnabled(has_object)
+            for key in ("x", "y", "z"):
+                self.fields[key].setEnabled(has_object or group is not None)
+            self.btn_hole.setEnabled(has_object)
+            self.btn_dup.setEnabled(has_object)
+            self.btn_del.setEnabled(has_object)
+            self.btn_group.setEnabled(has_object or group is not None)
+            self.btn_ungroup.setEnabled(bool(group or (has_object and obj.assembly)))
+            self.btn_group_show.setEnabled(group is not None)
+            if group is not None:
+                centre = self._group_centre(group)
+                self.fields["x"].setValue(float(centre[0]))
+                self.fields["y"].setValue(float(centre[1]))
+                self.fields["z"].setValue(float(self._group_bottom(group)))
+                shown = self.scene.assemblies.get(group, {}).get("visible", True)
+                self.btn_group_show.setChecked(shown)
+                self.btn_group_show.setText("Show Group" if shown else "Hidden: Show Group")
+                self.info.setText(f"Assembly \u201c{group}\u201d has "
+                                  f"{len(self.scene.assembly_members(group))} shape(s). "
+                                  f"The X, Y and Z fields move all of them.")
+            else:
+                if has_object:
+                    self.btn_hole.setChecked(obj.hole)
+                    values = {"x": obj.pos[0], "y": obj.pos[1],
+                              "z": object_bottom(obj),
+                              "rx": obj.rot[0], "ry": obj.rot[1], "rz": obj.rot[2],
+                              "sx": obj.size[0], "sy": obj.size[1], "sz": obj.size[2]}
+                    for key, value in values.items():
+                        self.fields[key].setValue(float(value))
+                    for key in ("fillet", "chamfer", "shell", "thread", "thread_depth"):
+                        self.mod_fields[key].setValue(float(getattr(obj, key, 0.0)))
+                    self.btn_group_show.setText("Show Group")
+                if self.scene.objects:
+                    groups = len(self.scene.assemblies)
+                    extra = f" {groups} group(s)." if groups else ""
+                    self.info.setText(f"{len(self.scene.objects)} shape(s), "
+                                      f"{self.scene.total_faces()} triangles.{extra} "
+                                      f"Undo steps: {len(self.scene.undo_stack)}")
+                else:
+                    self.info.setText("Add a shape on the left.")
+        finally:
+            self._syncing = False
+        self.view.update()
+
+    # --- changes ----------------------------------------------------------
+    def _list_clicked(self, row):
+        if self._syncing:
+            return
+        if row < 0 or row >= len(self._row_data):
+            return
+        kind, value = self._row_data[row]
+        if kind == "group":
+            self.selected_group = value
+            self.scene.selected = -1
+        else:
+            self.selected_group = None
+            self.scene.selected = value
+        self.selection_changed()
+
+    def _group_centre(self, name):
+        members = self.scene.assembly_members(name)
+        if not members:
+            return [0.0, 0.0, 0.0]
+        return [sum(obj.pos[i] for obj in members) / len(members) for i in range(3)]
+
+    def _group_bottom(self, name):
+        members = self.scene.assembly_members(name)
+        if not members:
+            return 0.0
+        return min(object_bottom(obj) for obj in members)
+
+    def _move_group(self):
+        """Shift every shape of the picked assembly by the same step."""
+        members = self.scene.assembly_members(self.selected_group)
+        if not members:
+            return
+        snap = self.scene.snap
+
+        def snapped(value):
+            if snap <= 0:
+                return round(float(value), 3)
+            return round(float(value) / snap) * snap
+
+        target = [snapped(self.fields[key].value()) for key in ("x", "y", "z")]
+        centre = self._group_centre(self.selected_group)
+        step = [target[0] - centre[0], target[1] - centre[1],
+                target[2] - self._group_bottom(self.selected_group)]
+        self.scene.begin(merge=True)
+        for obj in members:
+            obj.pos = [round(obj.pos[i] + step[i], 3) for i in range(3)]
+        self.scene.touch()
+        self.view._cache_key = None
+        self.view.update()
+        self._mark_dirty()
+
+    def group_shapes(self):
+        """Put the picked shapes into one named body."""
+        picks = []
+        for item in self.list.selectedItems():
+            kind, value = self._row_data[self.list.row(item)]
+            if kind == "object":
+                picks.append(value)
+        if not picks:
+            obj = self.scene.current()
+            if obj is None and self.selected_group:
+                picks = [i for i, o in enumerate(self.scene.objects)
+                         if o.assembly == self.selected_group]
+            elif obj is not None:
+                picks = [self.scene.selected]
+        if not picks:
+            self.app_ref.status_label.setText("Pick one or more shapes to group first.")
+            return
+        default = self.selected_group or self.scene.next_name("Assembly")
+        name, ok = QInputDialog.getText(self, "Group Shapes", "Name for the body:",
+                                        text=default)
+        if not ok or not name.strip():
+            return
+        name = name.strip()
+        old = self.selected_group
+        if old and old != name:
+            picks = sorted(set(picks) | {index for index, obj in enumerate(self.scene.objects)
+                                         if obj.assembly == old})
+        self.scene.begin()
+        self.scene.group(picks, name)
+        if old and old != name:
+            self.scene.assemblies.pop(old, None)
+        self.scene._last_push = 0.0
+        self.selected_group = name
+        self.scene.selected = -1
+        self.after_scene_change(True)
+        self.app_ref.status_label.setText(
+            f"{len(picks)} shape(s) are now the body \u201c{name}\u201d.")
+
+    def ungroup_shapes(self):
+        name = self.selected_group
+        if not name:
+            obj = self.scene.current()
+            name = obj.assembly if obj is not None else None
+        if not name:
+            self.app_ref.status_label.setText("Pick a group first.")
+            return
+        self.scene.begin()
+        self.scene.ungroup(name)
+        self.scene._last_push = 0.0
+        self.selected_group = None
+        self.after_scene_change(True)
+        self.app_ref.status_label.setText(f"The body \u201c{name}\u201d is now loose shapes.")
+
+    def _toggle_group_shown(self, checked):
+        if self._syncing or not self.selected_group:
+            return
+        self.scene.begin()
+        self.scene.set_assembly_visible(self.selected_group, checked)
+        self.scene._last_push = 0.0
+        self.after_scene_change(True)
+
+    def _field_changed(self, *_args):
+        if self._syncing:
+            return
+        if self.selected_group:
+            self._move_group()
+            return
+        obj = self.scene.current()
+        if obj is None:
+            return
+        snap = self.scene.snap
+
+        def snapped(value):
+            if snap <= 0:
+                return round(float(value), 3)
+            return round(float(value) / snap) * snap
+
+        self.scene.begin(merge=True)
+        wanted_bottom = snapped(self.fields["z"].value())
+        obj.pos = [snapped(self.fields["x"].value()), snapped(self.fields["y"].value()),
+                   obj.pos[2]]
+        obj.rot = [self.fields["rx"].value(), self.fields["ry"].value(),
+                   self.fields["rz"].value()]
+        old_size = list(obj.size)
+        obj.size = [max(1.0, snapped(self.fields["sx"].value())),
+                    max(1.0, snapped(self.fields["sy"].value())),
+                    max(1.0, snapped(self.fields["sz"].value()))]
+        if obj.equal_sides:
+            # The square constraint stays on: both sides change together.
+            if obj.size[0] != old_size[0]:
+                obj.size[1] = obj.size[0]
+            else:
+                obj.size[0] = obj.size[1]
+            for key, value in (("sx", obj.size[0]), ("sy", obj.size[1])):
+                if self.fields[key].value() != value:
+                    self.fields[key].blockSignals(True)
+                    self.fields[key].setValue(value)
+                    self.fields[key].blockSignals(False)
+        set_object_bottom(obj, wanted_bottom)
+        self.scene.touch()
+        self.view._cache_key = None
+        self.info.setText(f"{len(self.scene.objects)} shape(s), "
+                          f"{self.scene.total_faces()} triangles. "
+                          f"Undo steps: {len(self.scene.undo_stack)}")
+        self.view.update()
+        self._mark_dirty()
+
+    def _mod_changed(self, *_args):
+        if self._syncing:
+            return
+        obj = self.scene.current()
+        if obj is None:
+            return
+        self.scene.begin(merge=True)
+        obj.fillet = self.mod_fields["fillet"].value()
+        obj.chamfer = self.mod_fields["chamfer"].value()
+        obj.shell = self.mod_fields["shell"].value()
+        obj.thread = self.mod_fields["thread"].value()
+        obj.thread_depth = self.mod_fields["thread_depth"].value()
+        if obj.kind != "box":
+            obj.fillet = 0.0
+            obj.chamfer = 0.0
+        if obj.kind != "cylinder":
+            obj.thread = 0.0
+            obj.thread_depth = 0.0
+        self.scene.touch()
+        self.view._cache_key = None
+        self.refresh()
+        self._mark_dirty()
+
+    def _set_hole(self, checked):
+        if self._syncing:
+            return
+        obj = self.scene.current()
+        if obj is None:
+            return
+        self.scene.begin()
+        obj.hole = bool(checked)
+        self.scene.touch()
+        self.refresh()
+        self._mark_dirty()
+
+    def _snap_changed(self, _index):
+        self.scene.snap = float(self.snap_combo.currentData() or 0.0)
+
+    def _sketch_shape_changed(self, _index):
+        shape = self.sketch_shape.currentData()
+        self.sketch_h.setVisible(shape == "rect")
+        self.sketch_sides.setVisible(shape == "polygon")
+        self.sketch_equal.setVisible(shape == "rect")
+        if shape == "circle":
+            self.sketch_note.setText("A circle uses the Width number as its diameter.")
+        elif shape == "polygon":
+            self.sketch_note.setText("A polygon keeps equal sides and equal angles. "
+                                    "Width sets its across-corner size.")
+        else:
+            self.sketch_note.setText("Edges stay horizontal and vertical. The size "
+                                     "numbers set the sketch, so it stays exact.")
+
+    def look(self, yaw, pitch):
+        self.view.yaw = yaw
+        self.view.pitch = pitch
+        self.view.update()
+
+    def fit_view(self):
+        """Point the camera at everything that is shown."""
+        clouds = []
+        for obj in self.scene.objects:
+            if not scene_object_visible(self.scene, obj):
+                continue
+            verts, _faces = object_local_mesh(obj)
+            if len(verts):
+                clouds.append(obj.world_points(verts))
+        if not clouds:
+            return
+        points = np.vstack(clouds)
+        low = points.min(axis=0)
+        high = points.max(axis=0)
+        self.view.target = (low + high) * 0.5
+        reach = float(np.linalg.norm(high - low))
+        self.view.distance = max(60.0, min(6000.0, reach * 2.2))
+        self.view._cache_key = None
+        self.view.update()
+
+    def add_shape(self, kind, label):
+        self.scene.begin()
+        self.scene.add(kind, label)
+        self.after_scene_change(True)
+        self.app_ref.status_label.setText(f"Added a {label.lower()} to the 3D scene.")
+
+    def add_sketch(self):
+        plane = self.sketch_plane.currentData()
+        shape = self.sketch_shape.currentData()
+        width = self.sketch_w.value()
+        height = self.sketch_h.value()
+        depth = self.sketch_d.value()
+        if shape == "circle":
+            radius = width * 0.5
+            points = [(radius * np.cos(2.0 * np.pi * i / 48),
+                       radius * np.sin(2.0 * np.pi * i / 48)) for i in range(48)]
+            size = [width, width, depth]
+            label = "Circle"
+        elif shape == "polygon":
+            sides = max(3, int(self.sketch_sides.value()))
+            radius = width * 0.5
+            points = [(radius * np.cos(2.0 * np.pi * i / sides + np.pi / 2.0),
+                       radius * np.sin(2.0 * np.pi * i / sides + np.pi / 2.0))
+                      for i in range(sides)]
+            size = [width, width, depth]
+            label = f"Polygon {sides}"
+        else:
+            if self.sketch_equal.isChecked():
+                height = width
+            hw, hh = width * 0.5, height * 0.5
+            points = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+            size = [width, height, depth]
+            label = "Rectangle"
+        self.scene.begin()
+        base = "Polygon" if shape == "polygon" else label
+        obj = Obj3D("prism", self.scene.next_name(base))
+        if shape == "polygon":
+            obj.name += f" ({int(self.sketch_sides.value())} sides)"
+        obj.profile = points
+        obj.size = size
+        obj.equal_sides = shape == "rect" and self.sketch_equal.isChecked()
+        obj.pos = [0.0, 0.0, depth * 0.5]
+        obj.rot = {"xy": [0.0, 0.0, 0.0], "xz": [90.0, 0.0, 0.0],
+                   "yz": [0.0, 90.0, 0.0]}[plane]
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.app_ref.status_label.setText(
+            f"Added a {label.lower()} sketch, {depth:g} mm deep.")
+
+    def duplicate(self):
+        obj = self.scene.current()
+        if obj is None:
+            return
+        self.scene.begin()
+        clone = Obj3D.from_dict(obj.to_dict())
+        clone.name = self.scene.next_name(obj.kind.capitalize())
+        clone.pos = [obj.pos[0] + 10.0, obj.pos[1] + 10.0, obj.pos[2]]
+        self.scene.objects.append(clone)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.scene.touch()
+        self.after_scene_change(True)
+
+    def delete(self):
+        obj = self.scene.current()
+        if obj is None:
+            return
+        name = obj.assembly
+        self.scene.begin()
+        self.scene.remove(self.scene.selected)
+        if name and not self.scene.assembly_members(name):
+            self.scene.assemblies.pop(name, None)
+            if self.selected_group == name:
+                self.selected_group = None
+        self.after_scene_change(True)
+
+    def clear(self):
+        if not self.scene.objects:
+            return
+        self.scene.begin()
+        self.scene.objects = []
+        self.scene.assemblies = {}
+        self.scene.selected = -1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+
+    def undo(self):
+        if self.scene.undo():
+            self.after_scene_change(True)
+            self.app_ref.status_label.setText("3D: undo")
+        else:
+            self.app_ref.status_label.setText("Nothing to undo in the 3D scene.")
+
+    def redo(self):
+        if self.scene.redo():
+            self.after_scene_change(True)
+            self.app_ref.status_label.setText("3D: redo")
+        else:
+            self.app_ref.status_label.setText("Nothing to redo in the 3D scene.")
+
+    # --- files ------------------------------------------------------------
+    def export_stl(self):
+        if not self.scene.objects:
+            self.app_ref.status_label.setText("Add a shape before you export.")
+            return
+        if any(scene_object_visible(self.scene, o) and o.kind == "mesh"
+               for o in self.scene.objects):
+            QMessageBox.information(
+                self, "Export STL",
+                "Imported meshes are shown for reference only. Delete them before you "
+                "export, or the export holds only the shapes you added here.")
+        path, _ = QFileDialog.getSaveFileName(self, "Export STL Mesh",
+                                             "3d_object.stl", "STL Mesh (*.stl)")
+        if not path:
+            return
+        if not path.lower().endswith(".stl"):
+            path += ".stl"
+        self.app_ref.status_label.setText("Building the mesh, with holes cut out...")
+        triangles = build_solid_mesh(self.scene)
+        if not triangles:
+            QMessageBox.warning(self, "Export STL",
+                                "There is nothing to export. A hole alone cuts nothing.")
+            return
+        verts = []
+        faces = []
+        for tri in triangles:
+            base = len(verts)
+            verts.extend(tri)
+            faces.append((base, base + 1, base + 2))
+        try:
+            write_stl_file(path, verts, faces, "OmniPixel Studio object")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export STL", f"Could not write the file:\n{exc}")
+            return
+        self.app_ref.status_label.setText(
+            f"Saved {len(faces)} triangles to {os.path.basename(path)}.")
+
+    def export_obj(self):
+        """Export the same solid mesh as a Wavefront OBJ file."""
+        if not self.scene.objects:
+            self.app_ref.status_label.setText("Add a shape before you export.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export OBJ Object",
+                                              "omnipixel-object.obj",
+                                              "Wavefront OBJ (*.obj)")
+        if not path:
+            return
+        if not path.lower().endswith(".obj"):
+            path += ".obj"
+        self.app_ref.status_label.setText("Building the mesh, with holes cut out...")
+        triangles = build_solid_mesh(self.scene)
+        if not triangles:
+            QMessageBox.warning(self, "Export OBJ",
+                                "There is nothing to export. A hole alone cuts nothing.")
+            return
+        try:
+            write_obj_mesh(path, triangles)
+        except Exception as exc:
+            QMessageBox.critical(self, "Export OBJ", f"Could not write the file:\n{exc}")
+            return
+        self.app_ref.status_label.setText(
+            f"Saved {len(triangles)} triangles to {os.path.basename(path)}.")
+
+    def import_stl(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import 3D File", "",
+                                              "3D Object (*.stl *.obj)")
+        if not path:
+            return
+        try:
+            tris = read_3d_triangles(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Import 3D File", f"Could not read the file:\n{exc}")
+            return
+        if not tris:
+            QMessageBox.warning(self, "Import STL", "The file has no triangles.")
+            return
+        if len(tris) > 20000:
+            tris = tris[:20000]
+            QMessageBox.information(self, "Import STL",
+                                    "The mesh is large. The first 20000 triangles are shown.")
+        self.scene.begin()
+        obj = Obj3D("mesh", self.scene.next_name("Mesh"))
+        obj.mesh = np.array(tris, dtype=float)
+        obj.pos = [0.0, 0.0, 0.0]
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.app_ref.status_label.setText(
+            f"Imported {len(tris)} triangles from {os.path.basename(path)}.")
+
+
+def write_obj_mesh(path, triangles, name="OmniPixel Studio object"):
+    """Write a triangle list as a Wavefront OBJ file."""
+    lines = ["# OmniPixel Studio 3D object", f"o {name}", "s off"]
+    for number, tri in enumerate(triangles):
+        for point in tri:
+            lines.append(f"v {float(point[0]):.5f} {float(point[1]):.5f} "
+                         f"{float(point[2]):.5f}")
+        base = number * 3
+        lines.append(f"f {base + 1} {base + 2} {base + 3}")
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write("\n".join(lines) + "\n")
+
+
+def read_obj_triangles(path):
+    """All triangles of a Wavefront OBJ file."""
+    verts = []
+    tris = []
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            parts = line.split()
+            if not parts:
+                continue
+            if parts[0] == "v" and len(parts) >= 4:
+                verts.append([float(parts[1]), float(parts[2]), float(parts[3])])
+            elif parts[0] == "f" and len(parts) >= 4:
+                indices = []
+                for token in parts[1:]:
+                    piece = token.split("/")[0]
+                    if not piece:
+                        continue
+                    number = int(piece)
+                    indices.append(number - 1 if number > 0 else len(verts) + number)
+                for k in range(1, len(indices) - 1):
+                    a, b, c = indices[0], indices[k], indices[k + 1]
+                    if max(a, b, c) < len(verts) and min(a, b, c) >= 0:
+                        tris.append([verts[a], verts[b], verts[c]])
+    return tris
+
+
+def read_3d_triangles(path):
+    """Read an STL or an OBJ file as a list of triangles."""
+    if str(path).lower().endswith(".obj"):
+        return read_obj_triangles(path)
+    return read_stl_triangles(path)
+
+
+def read_stl_triangles(path):
+    """All triangles of an STL file, binary or text."""
+    with open(path, "rb") as handle:
+        head = handle.read(5)
+        handle.seek(0)
+        data = handle.read()
+    if head == b"solid" and b"facet" in data[:2048]:
+        numbers = []
+        for line in data.decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if parts[:1] == ["vertex"] and len(parts) >= 4:
+                numbers.append([float(parts[1]), float(parts[2]), float(parts[3])])
+        return [numbers[i:i + 3] for i in range(0, len(numbers) - 2, 3)]
+    if len(data) < 84:
+        return []
+    count = struct.unpack("<I", data[80:84])[0]
+    tris = []
+    offset = 84
+    for _ in range(count):
+        if offset + 50 > len(data):
+            break
+        values = struct.unpack("<12f", data[offset:offset + 48])
+        tris.append([values[3:6], values[6:9], values[9:12]])
+        offset += 50
+    return tris
+
+
 HELP_SECTIONS = [
     ("Start here",
      "Open a picture, then find your way around the window.",
@@ -6607,6 +8655,7 @@ HELP_SECTIONS = [
      [
          ("Ctrl+Alt+A", "Actions: records your edits, then plays them again."),
          ("Check for Updates", "Asks GitHub for a newer version, then downloads and installs it."),
+         ("Check at Start", "Turns the update check at start on or off. The app keeps the choice."),
          ("Ctrl+Z / Ctrl+Shift+Z", "Undo and redo. Ctrl+Y also redoes."),
          ("Ctrl+T", "Free Transform on the active layer."),
          ("Arrange Tools", "Sets the tool order, or hides the tools you do not use."),
@@ -6614,6 +8663,14 @@ HELP_SECTIONS = [
          ("Reset Tool Layout", "Goes back to the default tools."),
          ("New Project Tab", "A second picture in the same window. Copy and paste works between tabs."),
          ("Ctrl+Alt+I / Ctrl+Alt+C", "Image Size and Canvas Size."),
+         ("Mode menu", "Animation, Video Mode and the 3D Object Editor live in the Mode menu."),
+         ("3D Object Editor", "Mode menu. A new tab for 3D shapes, holes and STL or OBJ export."),
+         ("3D Assemblies", "Ctrl+click the shapes in OBJECTS, press Group and type a name. The group row moves every shape with X, Y and Z. Show Group hides or shows the body. Groups save in the project."),
+         ("Open a 3D File", "File > Open 3D Object opens an STL or OBJ in the 3D editor. An STL or OBJ picked in Open Image opens there too."),
+         ("Export OBJ", "The 3D editor has Export OBJ below Export STL. Holes are cut in both files."),
+         ("Sketch Constraints", "Sketch edges stay horizontal and vertical. Square keeps the sides equal. A polygon keeps equal sides and equal angles. Width, Height and Extrude are the dimension numbers."),
+         ("Move and Resize in 3D", "Drag a shape with the left mouse button to move it. Drag the green square at the corner to make it bigger or smaller. A whole group moves and resizes together."),
+         ("3D Position Z", "Z is the height of the bottom of the shape above the work plane. Z = 0 stands the shape on the plane. X = 0 and Y = 0 are the middle of the plane."),
      ]),
 ]
 
@@ -7291,6 +9348,8 @@ class DocumentState:
         self.pen_paths = []
         self.pen_active = -1
         self.path_points = []
+        self.kind = "image"
+        self.scene = None
 
     def title(self):
         name = self.doc_name or "Untitled"
@@ -7370,6 +9429,7 @@ class OmniPixelApp(QMainWindow):
         self.tool_hidden = set()
         self.tool_cols = 1
         self.tool_place = "left"
+        self.auto_update = True
         self._tool_last_width = -1
         self._load_tool_layout()
         self.video = None
@@ -7460,6 +9520,7 @@ class OmniPixelApp(QMainWindow):
 
         # LEFT TOOL DOCK
         tool_dock = QWidget()
+        self.tool_dock = tool_dock
         tool_dock.setMinimumWidth(150)
         tool_layout = QVBoxLayout(tool_dock)
         tool_layout.setContentsMargins(2, 2, 2, 2)
@@ -7830,10 +9891,16 @@ class OmniPixelApp(QMainWindow):
         tab_row.addWidget(self.tab_bar, stretch=1)
         tab_row.addWidget(btn_new_tab)
         center_layout.addLayout(tab_row)
-        center_layout.addLayout(top_bar)
+        self.top_bar_widget = QWidget()
+        self.top_bar_widget.setLayout(top_bar)
+        center_layout.addWidget(self.top_bar_widget)
 
         self.canvas = PhotoshopCanvas(self)
-        center_layout.addWidget(self.canvas, stretch=1)
+        self.view3d = ObjectEditor3D(self)
+        self.center_stack = QStackedWidget()
+        self.center_stack.addWidget(self.canvas)
+        self.center_stack.addWidget(self.view3d)
+        center_layout.addWidget(self.center_stack, stretch=1)
 
         # VIDEO FRAME MODE
         self.video_panel = QWidget()
@@ -8169,6 +10236,8 @@ class OmniPixelApp(QMainWindow):
         self._action(m_file, "New Canvas", self.new_blank_canvas, "Ctrl+N")
         self._action(m_file, "Open Image / RAW...", self.open_image, "Ctrl+O")
         self._action(m_file, "Import Image as Layer...", self.import_image_as_layer, "Ctrl+Shift+O")
+        self._action(m_file, "Open 3D Object (STL / OBJ)...",
+                     lambda: self.open_3d_object(), "Ctrl+Shift+3")
         m_file.addSeparator()
         self.m_recent = m_file.addMenu("Open Recent")
         self._refresh_recent_menu()
@@ -8346,6 +10415,14 @@ class OmniPixelApp(QMainWindow):
         self._action(m_convert, "Image to 3D Object...", self.open_object_converter)
         self._action(m_convert, "Video Style Converter...", self.open_video_converter)
 
+        m_mode = bar.addMenu("&Mode")
+        m_anim = m_mode.addMenu("Animation")
+        self._action(m_anim, "Open Animation...", self.open_animation)
+        self._action(m_anim, "New Animation...", self.new_animation)
+        self._action(m_mode, "Video Mode...", self.open_video_frames)
+        m_mode.addSeparator()
+        self._action(m_mode, "3D Object Editor", self.open_object_editor)
+
         m_work = bar.addMenu("&Workstation")
         self._action(m_work, "Arrange Tools...", self.open_tool_layout)
         m_place = m_work.addMenu("Put the Tool Panel")
@@ -8363,11 +10440,6 @@ class OmniPixelApp(QMainWindow):
             self.place_actions[key] = act
         self._sync_place_actions()
         self._action(m_work, "Reset Tool Layout", self.reset_tool_layout)
-        m_work.addSeparator()
-        m_anim = m_work.addMenu("Animation")
-        self._action(m_anim, "Open Animation...", self.open_animation)
-        self._action(m_anim, "New Animation...", self.new_animation)
-        self._action(m_work, "Video Mode...", self.open_video_frames)
 
         m_help = bar.addMenu("&Help")
         self._action(m_help, "Shortcuts & Tool Guide", self._show_help)
@@ -8375,6 +10447,8 @@ class OmniPixelApp(QMainWindow):
         m_help.addSeparator()
         self._action(m_help, "Check for Updates...",
                      lambda: self.check_for_updates(True))
+        self._action(m_help, "Check for Updates at Start", self._set_auto_update,
+                     checkable=True, checked=getattr(self, "auto_update", True))
 
     def _action(self, menu, label, slot, shortcut=None, checkable=False, checked=False):
         act = QAction(label, self)
@@ -9200,10 +11274,14 @@ class OmniPixelApp(QMainWindow):
                 continue
             path = self._tab_autosave_path(index)
             version = getattr(doc.engine, "version", 0)
+            if getattr(doc, "kind", "image") == "3d" and doc.scene is not None:
+                version = (version, int(getattr(doc.scene, "version", 0)))
             if doc.autosaved_version == version and os.path.exists(path):
                 continue
             try:
-                doc.engine.save_project(path)
+                scene = (doc.scene.to_dict()
+                         if getattr(doc, "kind", "image") == "3d" and doc.scene else None)
+                doc.engine.save_project(path, scene)
                 doc.autosaved_version = version
                 if index == self.current_doc:
                     self._autosaved_version = version
@@ -9359,6 +11437,8 @@ class OmniPixelApp(QMainWindow):
         if path.lower().endswith(".omp"):
             self._load_project_file(path)
             return True
+        if path.lower().endswith((".stl", ".obj")):
+            return self.open_3d_object(path)
         try:
             self.engine.load_base_image(path)
             self.engine.params = dict(DEFAULT_PARAMS)
@@ -9399,12 +11479,14 @@ class OmniPixelApp(QMainWindow):
         order = None
         hidden = []
         place = "left"
+        auto_update = True
         try:
             with open(self.tools_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             order = data.get("order")
             hidden = data.get("hidden") or []
             place = data.get("place") or "left"
+            auto_update = bool(data.get("auto_update", True))
         except Exception:
             pass
         if not isinstance(order, list):
@@ -9414,15 +11496,30 @@ class OmniPixelApp(QMainWindow):
         self.tool_order = order
         self.tool_hidden = {k for k in hidden if k in keys}
         self.tool_place = place if place in ("left", "right", "bottom", "float") else "left"
+        self.auto_update = auto_update
 
     def _save_tool_layout(self):
         try:
             with open(self.tools_path, "w", encoding="utf-8") as f:
                 json.dump({"order": list(self.tool_order),
                            "hidden": sorted(self.tool_hidden),
-                           "place": getattr(self, "tool_place", "left")}, f, indent=1)
+                           "place": getattr(self, "tool_place", "left"),
+                           "auto_update": bool(getattr(self, "auto_update", True))},
+                          f, indent=1)
         except Exception:
             pass
+
+    def _set_auto_update(self, checked):
+        """Turn the update check at start on or off, and keep the choice."""
+        self.auto_update = bool(checked)
+        self._save_tool_layout()
+        if self.auto_update:
+            self.status_label.setText(
+                "The app checks for an update each time it opens.")
+        else:
+            self.status_label.setText(
+                "The app no longer checks for an update by itself. "
+                "Use Help > Check for Updates.")
 
     def _tool_available_width(self):
         scroll = getattr(self, "tool_scroll", None)
@@ -10660,7 +12757,35 @@ class OmniPixelApp(QMainWindow):
         self.after_selection_change()
         self.update_preview()
 
+    def _mark_3d_dirty(self):
+        """A change in the 3D tab means the tab has unsaved work."""
+        self._dirty = True
+        if self.docs and 0 <= self.current_doc < len(self.docs):
+            self.docs[self.current_doc].dirty = True
+        self._update_title()
+
+    def _show_loaded_scene(self):
+        """A project file can hold a 3D scene. Show it, or show the picture."""
+        scene_data = getattr(self.engine, "last_scene", None)
+        if scene_data:
+            self._doc_kind = "3d"
+            self.view3d.set_scene(Scene3D.from_dict(scene_data))
+            self.center_stack.setCurrentWidget(self.view3d)
+        else:
+            self._doc_kind = "image"
+            self.center_stack.setCurrentWidget(self.canvas)
+        is_3d = self._doc_kind == "3d"
+        for widget in (getattr(self, "tool_dock_widget", None),
+                       getattr(self, "tool_dock", None),
+                       getattr(self, "top_bar_widget", None),
+                       getattr(self, "right_scroll", None)):
+            if widget is not None:
+                widget.setVisible(not is_3d)
+
     def undo(self):
+        if getattr(self, "_doc_kind", "image") == "3d":
+            self.view3d.undo()
+            return
         if not self.history:
             return
         self.redo_stack.append(self._snapshot_state())
@@ -10668,6 +12793,9 @@ class OmniPixelApp(QMainWindow):
         self.status_label.setText("Undo")
 
     def redo(self):
+        if getattr(self, "_doc_kind", "image") == "3d":
+            self.view3d.redo()
+            return
         if not self.redo_stack:
             return
         self.history.append(self._snapshot_state())
@@ -11507,11 +13635,29 @@ class OmniPixelApp(QMainWindow):
         doc.fps = float(self.video_fps.value()) if hasattr(self, "video_fps") else 12.0
         doc.video_frame_version = self._video_frame_version
         doc.autosaved_version = getattr(self, "_autosaved_version", -1)
+        doc.kind = getattr(self, "_doc_kind", "image")
+        if doc.kind == "3d" and hasattr(self, "view3d"):
+            doc.scene = self.view3d.scene
         return doc
 
     def _apply_doc(self, doc):
         """Put one project back on screen."""
         self.stop_play()
+        kind = getattr(doc, "kind", "image")
+        self._doc_kind = kind
+        stack = getattr(self, "center_stack", None)
+        if stack is not None and hasattr(self, "view3d"):
+            if kind == "3d":
+                self.view3d.set_scene(getattr(doc, "scene", None))
+                stack.setCurrentWidget(self.view3d)
+            else:
+                stack.setCurrentWidget(self.canvas)
+        for widget, show in ((getattr(self, "tool_dock_widget", None), kind != "3d"),
+                             (getattr(self, "tool_dock", None), kind != "3d"),
+                             (getattr(self, "top_bar_widget", None), kind != "3d"),
+                             (getattr(self, "right_scroll", None), kind != "3d")):
+            if widget is not None:
+                widget.setVisible(show)
         self.engine = doc.engine
         self.history = doc.history
         self.redo_stack = doc.redo_stack
@@ -11579,6 +13725,71 @@ class OmniPixelApp(QMainWindow):
         engine.selection = None
         doc.engine = engine
         return doc
+
+    def open_object_editor(self):
+        """Open the 3D object editor in a new tab."""
+        return self._open_object_editor()
+
+    def _open_object_editor(self, scene=None, name=None):
+        """Open the 3D editor with a scene, or an empty one."""
+        if getattr(self, "tab_bar", None) is None or not self.docs:
+            return None
+        self.docs[self.current_doc] = self._capture_doc()
+        doc = self._blank_doc(640, 480)
+        doc.kind = "3d"
+        doc.scene = scene if scene is not None else Scene3D()
+        count = sum(1 for d in self.docs
+                    if getattr(d, "kind", "image") == "3d") + 1
+        doc.doc_name = name or f"3D Object {count}"
+        self.docs.append(doc)
+        index = len(self.docs) - 1
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.addTab(doc.title())
+        self.tab_bar.blockSignals(False)
+        self.tab_bar.setCurrentIndex(index)
+        self.tab_bar.setTabText(index, doc.title())
+        self.status_label.setText(
+            "3D object editor. Add a shape on the left, then export an STL or OBJ file.")
+        return self.view3d
+
+    def open_3d_object(self, path=None):
+        """Open an STL or OBJ file in a new 3D tab."""
+        if path is None:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Open 3D Object", "",
+                "3D Object (*.stl *.obj);;STL Mesh (*.stl);;"
+                "Wavefront OBJ (*.obj);;All Files (*)")
+        if not path:
+            return False
+        try:
+            tris = read_3d_triangles(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Open 3D Object",
+                                 f"Could not read the file:\n{exc}")
+            return False
+        if not tris:
+            QMessageBox.warning(self, "Open 3D Object",
+                                "The file has no triangles to show.")
+            return False
+        note = ""
+        if len(tris) > 20000:
+            tris = tris[:20000]
+            note = " The mesh is large, so the first 20000 triangles are shown."
+        scene = Scene3D()
+        obj = Obj3D("mesh", "Mesh")
+        obj.mesh = np.array(tris, dtype=float)
+        scene.objects.append(obj)
+        scene.selected = 0
+        scene.touch()
+        name = os.path.basename(path) or "3D Object"
+        editor = self._open_object_editor(scene, name)
+        if editor is not None:
+            editor.fit_view()
+        self._add_recent(path)
+        self.status_label.setText(
+            f"Opened {os.path.basename(path)} with {len(tris)} triangles in the 3D editor."
+            + note)
+        return True
 
     def add_tab(self):
         """Open another project in a new tab."""
@@ -11715,8 +13926,12 @@ class OmniPixelApp(QMainWindow):
         path, _ = QFileDialog.getOpenFileName(
             self, "Open Photo or RAW", "",
             "All Supported (*.jpg *.jpeg *.png *.webp *.tiff *.tif *.bmp *.gif *.psd "
-            "*.cr2 *.cr3 *.nef *.arw *.dng *.raf *.orf *.rw2);;All Files (*)"
+            "*.cr2 *.cr3 *.nef *.arw *.dng *.raf *.orf *.rw2);;"
+            "3D Object (*.stl *.obj);;All Files (*)"
         )
+        if path and path.lower().endswith((".stl", ".obj")):
+            self.open_3d_object(path)
+            return
         if path:
             try:
                 self.engine.load_base_image(path)
@@ -11759,7 +13974,9 @@ class OmniPixelApp(QMainWindow):
         if not path.lower().endswith(".omp"):
             path += ".omp"
         try:
-            self.engine.save_project(path)
+            scene = (self.view3d.scene.to_dict()
+                     if getattr(self, "_doc_kind", "image") == "3d" else None)
+            self.engine.save_project(path, scene)
             self._doc_name = os.path.basename(path)
             self._dirty = False
             self.docs[self.current_doc] = self._capture_doc()
@@ -11781,6 +13998,7 @@ class OmniPixelApp(QMainWindow):
     def _load_project_file(self, path, quiet=False, doc_name=None):
         try:
             self.engine.load_project(path)
+            self._show_loaded_scene()
             self._doc_name = doc_name or os.path.basename(path)
             self.history = []
             self.redo_stack = []
@@ -12117,7 +14335,7 @@ def main():
     app = QApplication(sys.argv)
     window = OmniPixelApp()
     window.show()
-    if not os.environ.get("OMNIPIXEL_NO_UPDATE"):
+    if window.auto_update and not os.environ.get("OMNIPIXEL_NO_UPDATE"):
         QTimer.singleShot(6000, lambda: window.check_for_updates(False))
     if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         path = sys.argv[1]

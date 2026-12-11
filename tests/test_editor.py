@@ -26,7 +26,8 @@ from PIL import Image
 from PyQt6.QtCore import Qt, QPoint, QEvent
 from PyQt6.QtGui import QKeyEvent, QContextMenuEvent
 from PyQt6.QtTest import QTest
-from PyQt6.QtWidgets import QApplication, QComboBox, QMessageBox, QPushButton
+from PyQt6.QtWidgets import (QApplication, QComboBox, QFileDialog, QInputDialog,
+                             QMessageBox, QPushButton)
 
 TMP = tempfile.mkdtemp(prefix="omp_tests_")
 RESULTS = []
@@ -1135,6 +1136,139 @@ def main():
           and "as thick as" in note and depth_off and stretch_off
           and abs(min_thick - 0.2) < 1e-9,
           (same_on, same_flat, note, depth_off, stretch_off, min_thick))
+
+    # --- 3D object editor --------------------------------------------------
+    win.open_object_editor()
+    app.processEvents()
+    editor = win.view3d
+    check("3D editor opens in its own tab",
+          win.docs[win.current_doc].kind == "3d"
+          and win.center_stack.currentWidget() is editor)
+
+    editor.add_shape("box", "Box")
+    app.processEvents()
+    check("3D: add a shape", len(editor.scene.objects) == 1
+          and editor.scene.current() is not None
+          and editor.scene.current().kind == "box", len(editor.scene.objects))
+
+    win.undo()
+    app.processEvents()
+    gone = len(editor.scene.objects) == 0
+    win.redo()
+    app.processEvents()
+    check("3D: undo and redo a shape", gone and len(editor.scene.objects) == 1,
+          (gone, len(editor.scene.objects)))
+
+    check("3D: a new shape rests on the work plane",
+          abs(editor.fields["z"].value()) < 1e-6
+          and abs(omp.object_bottom(editor.scene.current())) < 1e-6,
+          (editor.fields["z"].value(), omp.object_bottom(editor.scene.current())))
+
+    editor.fields["z"].setValue(12.0)
+    app.processEvents()
+    lifted = omp.object_bottom(editor.scene.current())
+    editor.fields["z"].setValue(0.0)
+    app.processEvents()
+    check("3D: Z is the height of the base",
+          abs(lifted - 12.0) < 1e-6
+          and abs(omp.object_bottom(editor.scene.current())) < 1e-6,
+          (lifted, omp.object_bottom(editor.scene.current())))
+
+    editor.fields["rx"].setValue(30.0)
+    app.processEvents()
+    turned = omp.object_bottom(editor.scene.current())
+    editor.fields["rx"].setValue(0.0)
+    app.processEvents()
+    check("3D: turning a shape keeps its base on the plane",
+          abs(turned) < 1e-6, turned)
+
+    editor.add_shape("box", "Box")
+    app.processEvents()
+    editor.list.setCurrentRow(0)
+    editor.list.item(1).setSelected(True)
+    app.processEvents()
+    QInputDialog.getText = staticmethod(lambda *a, **k: ("Test Body", True))
+    editor.group_shapes()
+    app.processEvents()
+    rows = [editor.list.item(i).text() for i in range(editor.list.count())]
+    check("3D: group two shapes",
+          list(editor.scene.assemblies) == ["Test Body"]
+          and len(editor.scene.assembly_members("Test Body")) == 2
+          and any("Test Body" in row for row in rows), rows)
+
+    group_row = next((i for i, row in enumerate(editor._row_data) if row[0] == "group"), -1)
+    editor.list.setCurrentRow(group_row)
+    app.processEvents()
+    before = [list(obj.pos) for obj in editor.scene.assembly_members("Test Body")]
+    editor.fields["x"].setValue(editor.fields["x"].value() + 25.0)
+    app.processEvents()
+    after = [list(obj.pos) for obj in editor.scene.assembly_members("Test Body")]
+    check("3D: move the group",
+          len(before) == 2
+          and all(abs(a[0] - b[0] - 25.0) < 1e-6 for a, b in zip(after, before)),
+          (before, after))
+
+    # Mouse: drag a shape to move it, drag the green handle to resize it.
+    view = editor.view
+    view.refresh_items()
+    box = view.selection_screen_box()
+    cx = int((box[0][0] + box[1][0]) / 2)
+    cy = int((box[0][1] + box[1][1]) / 2)
+    start = [list(obj.pos) for obj in editor.scene.assembly_members("Test Body")]
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(cx, cy))
+    QTest.mouseMove(view, QPoint(cx + 60, cy))
+    app.processEvents()
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(cx + 60, cy))
+    app.processEvents()
+    moved = [list(obj.pos) for obj in editor.scene.assembly_members("Test Body")]
+    check("3D: the mouse drags the group",
+          len(moved) == 2 and all(abs(a[0] - b[0]) > 1.0 for a, b in zip(moved, start)),
+          (start, moved))
+
+    view.refresh_items()
+    handle = view.handle_rect()
+    sizes = [list(obj.size) for obj in editor.scene.assembly_members("Test Body")]
+    hx, hy = int(handle.center().x()), int(handle.center().y())
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(hx, hy))
+    QTest.mouseMove(view, QPoint(hx + 40, hy + 40))
+    app.processEvents()
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(hx + 40, hy + 40))
+    app.processEvents()
+    bigger = [list(obj.size) for obj in editor.scene.assembly_members("Test Body")]
+    check("3D: the handle makes the group bigger",
+          len(bigger) == 2 and all(b[0] > s[0] for b, s in zip(bigger, sizes)),
+          (sizes, bigger))
+
+    win.undo()
+    app.processEvents()
+    check("3D: undo puts the size back",
+          all(abs(obj.size[0] - s[0]) < 1e-6
+              for obj, s in zip(editor.scene.assembly_members("Test Body"), sizes)))
+
+    scene_path = os.path.join(TMP, "scene3d.omp")
+    QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (scene_path, ""))
+    win.save_project()
+    second = omp.OmniPixelApp()
+    second.recent_path = os.path.join(TMP, "recent2.json")
+    second.autosave_path = os.path.join(TMP, "auto2.omp")
+    second.autosave_meta_path = second.autosave_path + ".json"
+    second.recent_files = []
+    second.show()
+    QFileDialog.getOpenFileName = staticmethod(lambda *a, **k: (scene_path, ""))
+    second.open_project()
+    app.processEvents()
+    loaded = second.view3d.scene
+    check("3D: save and load the scene",
+          len(loaded.objects) == len(editor.scene.objects)
+          and loaded.objects[0].assembly == "Test Body"
+          and abs(loaded.objects[0].size[0] - editor.scene.objects[0].size[0]) < 1e-6
+          and second.center_stack.currentWidget() is second.view3d,
+          (len(loaded.objects), list(loaded.assemblies)))
+    second.close()
 
     win.close()
     failed = [name for name, ok in RESULTS if not ok]
