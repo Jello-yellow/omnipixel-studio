@@ -4,7 +4,7 @@
 
 #define MyAppName "OmniPixel Studio"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.1.0"
 #endif
 #define MyAppPublisher "Jello-yellow"
 #define MyAppURL "https://github.com/Jello-yellow/omnipixel-studio"
@@ -41,6 +41,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "dist\OmniPixelStudio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; That tree holds source\ and, when built with -FreeCAD, the freecad\ engine.
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

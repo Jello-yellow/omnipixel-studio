@@ -1,0 +1,6 @@
+# Optional: lets OmniPixel Studio use a supported graphics card for the tone
+# and colour steps. The app runs without it.
+#
+# Supported by PyTorch: NVIDIA cards on Windows and Linux, Apple Silicon on macOS.
+# Not supported by PyTorch: AMD and Intel cards on Windows.
+torch

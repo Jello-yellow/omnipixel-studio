@@ -15,6 +15,13 @@ import traceback
 import urllib.request
 import zipfile
 
+# Let the maths libraries use every CPU core. This must happen before numpy and
+# OpenCV load, because they read these values once, at import time.
+CPU_CORES = os.cpu_count() or 4
+for _thread_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
+                    "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    os.environ.setdefault(_thread_var, str(CPU_CORES))
+
 # Global crash catcher so double-clicking on Windows never closes the console silently
 def handle_exception(exc_type, exc_value, exc_traceback):
     if issubclass(exc_type, KeyboardInterrupt):
@@ -39,9 +46,10 @@ try:
         QLabel, QSlider, QPushButton, QFileDialog, QComboBox, QGroupBox,
         QScrollArea, QMessageBox, QCheckBox, QSizePolicy, QListWidget,
         QListWidgetItem, QColorDialog, QInputDialog, QButtonGroup, QTabWidget,
-        QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox, QLineEdit,
+        QDialog, QDialogButtonBox, QRadioButton, QSpinBox, QDoubleSpinBox, QLineEdit,
         QFormLayout, QMenu, QGridLayout, QSplitter, QProgressBar, QDockWidget,
-        QTimeEdit, QTabBar, QTextBrowser, QStackedWidget, QAbstractItemView
+        QTimeEdit, QTabBar, QTextBrowser, QStackedWidget, QAbstractItemView,
+    QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem, QToolButton
     )
     from PyQt6.QtCore import (Qt, QPoint, QRect, QRectF, QPointF, QSize, QTimer,
                               QThread, pyqtSignal, QEvent, QTime, QObject, QUrl)
@@ -57,6 +65,184 @@ except ImportError as e:
     print("pip install PyQt6 Pillow numpy opencv-python")
     input("\nPress Enter to exit...")
     sys.exit(1)
+
+
+def setup_engine_speed():
+    """Give OpenCV every CPU core, and the graphics card when a driver allows it."""
+    info = {"cores": CPU_CORES, "threads": 1, "gpu": False}
+    try:
+        # OpenCV reads 0 as "no threads", so ask for one thread per core.
+        cv2.setNumThreads(int(CPU_CORES))
+        info["threads"] = int(cv2.getNumThreads())
+    except Exception:
+        pass
+    try:
+        if cv2.ocl.haveOpenCL():
+            cv2.ocl.setUseOpenCL(True)
+            info["gpu"] = bool(cv2.ocl.useOpenCL())
+    except Exception:
+        info["gpu"] = False
+    return info
+
+
+ENGINE_INFO = setup_engine_speed()
+
+
+def detect_ram_bytes():
+    """How much memory this computer has, with no extra library."""
+    try:
+        if sys.platform.startswith("win"):
+            import ctypes
+
+            class _Memory(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            status = _Memory()
+            status.dwLength = ctypes.sizeof(_Memory)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullTotalPhys)
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except Exception:
+        return 0
+
+
+RAM_BYTES = detect_ram_bytes()
+RAM_GB = round(RAM_BYTES / (1024.0 ** 3), 1) if RAM_BYTES else 0.0
+
+
+def setup_gpu_backend():
+    """Look for a graphics card that PyTorch can drive. PyTorch is optional."""
+    info = {"name": "none", "device": "cpu", "version": "", "ready": False,
+            "torch": None}
+    try:
+        import torch
+    except Exception:
+        return info
+    info["torch"] = torch
+    info["version"] = str(getattr(torch, "__version__", ""))
+    try:
+        if torch.cuda.is_available():
+            info["name"] = str(torch.cuda.get_device_name(0))
+            info["device"] = "cuda"
+            info["ready"] = True
+        elif getattr(torch.backends, "mps", None) is not None and \
+                torch.backends.mps.is_available():
+            info["name"] = "Apple graphics"
+            info["device"] = "mps"
+            info["ready"] = True
+    except Exception:
+        info.update(name="none", device="cpu", ready=False)
+    return info
+
+
+GPU_INFO = setup_gpu_backend()
+GPU_MIN_PIXELS = 2_000_000     # small pictures are quicker on the CPU
+GPU_COLOUR_ON = {"on": True}
+TONE_COLOUR_NEUTRAL = {
+    "exposure": 0.0, "contrast": 1.0, "highlights": 0.0, "shadows": 0.0,
+    "blacks": 0.0, "whites": 0.0, "gamma": 1.0, "temperature": 0.0,
+    "tint": 0.0, "hue": 0.0, "saturation": 1.0, "vibrance": 0.0,
+    "lightness": 0.0,
+}
+
+
+def gpu_tone_colour(img, p, min_pixels=None):
+    """Do the tone and colour steps on the graphics card.
+
+    Returns None when the CPU must do them. Only steps that need no OpenCV
+    call run here, so a hue turn stays on the CPU.
+    """
+    if not GPU_COLOUR_ON["on"]:
+        return None
+    torch = GPU_INFO.get("torch")
+    if torch is None or not GPU_INFO.get("ready"):
+        return None
+    if float(p["hue"]) != 0.0:
+        return None
+    limit = GPU_MIN_PIXELS if min_pixels is None else float(min_pixels)
+    if img.shape[0] * img.shape[1] < limit:
+        return None
+    device = GPU_INFO["device"]
+    try:
+        t = torch.from_numpy(np.ascontiguousarray(img, dtype=np.float32)).to(device)
+        grey = torch.tensor([0.299, 0.587, 0.114], device=device, dtype=t.dtype)
+        with torch.no_grad():
+            exposure = float(p["exposure"])
+            if exposure != 0.0:
+                t = t * (2.0 ** exposure)
+            contrast = float(p["contrast"])
+            if contrast != 1.0:
+                t = (t - 0.5) * contrast + 0.5
+            highlights, shadows = float(p["highlights"]), float(p["shadows"])
+            if highlights != 0.0 or shadows != 0.0:
+                lum = (torch.clamp(t, 0.0, 1.0)[:, :, :3] * grey).sum(dim=2,
+                                                                      keepdim=True)
+                if highlights != 0.0:
+                    t = t + lum ** 2 * (highlights * 0.6)
+                if shadows != 0.0:
+                    t = t + (1.0 - lum) ** 2 * (shadows * 0.6)
+            blacks = float(p["blacks"])
+            if blacks != 0.0:
+                point = blacks * 0.2
+                t = (t - point) / max(1e-3, 1.0 - point)
+            whites = float(p["whites"])
+            if whites != 0.0:
+                t = t / max(1e-3, 1.0 - whites * 0.2)
+            gamma = float(p["gamma"])
+            if gamma != 1.0:
+                t = torch.clamp(t, 0.0, 1.0) ** (1.0 / max(0.05, gamma))
+            temperature = float(p["temperature"])
+            if temperature != 0.0:
+                warm = temperature * 0.15
+                t = torch.stack([t[:, :, 0] + warm, t[:, :, 1],
+                                 t[:, :, 2] - warm], dim=2)
+            tint = float(p["tint"])
+            if tint != 0.0:
+                t = torch.stack([t[:, :, 0], t[:, :, 1] - tint * 0.1,
+                                 t[:, :, 2]], dim=2)
+            saturation = float(p["saturation"])
+            if saturation != 1.0:
+                g = (t[:, :, :3] * grey).sum(dim=2, keepdim=True)
+                t = g + (t - g) * saturation
+            vibrance = float(p["vibrance"])
+            if vibrance != 0.0:
+                g = (t[:, :, :3] * grey).sum(dim=2, keepdim=True)
+                clipped = torch.clamp(t[:, :, :3], 0.0, 1.0)
+                sat = (clipped.max(dim=2, keepdim=True).values -
+                       clipped.min(dim=2, keepdim=True).values)
+                t = g + (t - g) * (1.0 + vibrance * (1.0 - sat))
+            lightness = float(p["lightness"])
+            if lightness != 0.0:
+                t = t + lightness * 0.3
+        return t.detach().cpu().numpy().astype(np.float32)
+    except Exception:
+        return None
+
+
+# The Speed choice: how many pixels the on-screen preview may hold.
+PERFORMANCE_MODES = (
+    ("Fast", "fast", 1_200_000, 3_000_000),
+    ("Balanced", "balanced", 2_500_000, 6_000_000),
+    ("Best quality", "quality", 8_000_000, 24_000_000),
+)
+PERFORMANCE_LABELS = {key: label for label, key, _base, _zoom in PERFORMANCE_MODES}
+
+
+def default_performance_mode(cores, ram_gb):
+    """Fast on a small computer, Balanced on a roomy one. A saved choice wins."""
+    if cores <= 4 or (0 < ram_gb < 8):
+        return "fast"
+    return "balanced"
+
+
+DEFAULT_PERFORMANCE = default_performance_mode(CPU_CORES, RAM_GB)
 
 # Make rawpy optional so missing RAW DLLs never prevent the app from opening
 try:
@@ -1039,6 +1225,14 @@ class PhotoshopEngine:
             img = img.copy()   # keep the cached composite clean
         img = np.asarray(img, dtype=np.float32)
         p = self.params
+
+        # The graphics card does the tone and colour steps when it can. The
+        # CPU steps below then see neutral values and leave the picture alone.
+        gpu_img = gpu_tone_colour(img, p)
+        if gpu_img is not None:
+            img = gpu_img
+            p = dict(p)
+            p.update(TONE_COLOUR_NEUTRAL)
 
         # TONE
         if p["exposure"] != 0.0:
@@ -4967,6 +5161,819 @@ def mux_audio(ffmpeg, source, silent_video, out_path, start, duration,
     return run.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0
 
 
+# ----------------------------------------------------------------------------
+# Audio conversion
+# ----------------------------------------------------------------------------
+# (name, file ending, ffmpeg kind)
+AUDIO_CONVERT_FORMATS = [
+    ("MP3", ".mp3", "mp3"),
+    ("WAV (no compression)", ".wav", "wav"),
+    ("FLAC (lossless compression)", ".flac", "flac"),
+    ("OGG Vorbis", ".ogg", "ogg"),
+    ("Opus", ".opus", "opus"),
+    ("M4A (AAC)", ".m4a", "m4a"),
+    ("ALAC (Apple lossless, M4A)", ".m4a", "alac"),
+    ("AIFF (no compression)", ".aiff", "aiff"),
+    ("WMA", ".wma", "wma"),
+    ("AC3", ".ac3", "ac3"),
+]
+
+AUDIO_LOSSY_KINDS = ("mp3", "ogg", "opus", "m4a", "wma", "ac3")
+AUDIO_DEPTH_KINDS = ("wav", "aiff", "flac")
+AUDIO_VBR_KINDS = ("mp3", "ogg", "flac")
+
+AUDIO_INPUT_EXTS = (".mp3", ".mp2", ".mpa", ".wav", ".flac", ".ogg", ".oga",
+                    ".opus", ".m4a", ".m4b", ".aac", ".aiff", ".aif", ".aifc",
+                    ".wma", ".ac3", ".amr", ".ape", ".wv", ".mpc", ".au",
+                    ".mp4", ".m4v", ".mkv", ".mov", ".avi", ".webm", ".wmv",
+                    ".flv", ".mpg", ".mpeg", ".ts", ".3gp")
+
+AUDIO_INPUT_FILTER = (
+    "Sound and video files (*.mp3 *.mp2 *.mpa *.wav *.flac *.ogg *.oga *.opus "
+    "*.m4a *.m4b *.aac *.aiff *.aif *.aifc *.wma *.ac3 *.amr *.ape *.wv "
+    "*.mpc *.au *.mp4 *.m4v *.mkv *.mov *.avi *.webm *.wmv *.flv *.mpg "
+    "*.mpeg *.ts *.3gp);;Sound files (*.mp3 *.wav *.flac *.ogg *.opus *.m4a "
+    "*.aac *.aiff *.wma *.ac3);;All Files (*)"
+)
+
+
+def probe_audio_file(ffmpeg, path):
+    """Length, sample rate, channels and codec of one file. Empty when unknown."""
+    info = {"seconds": 0.0, "sample_rate": 0, "channels": 0,
+            "codec": "", "bitrate": 0}
+    if not ffmpeg or not os.path.isfile(path):
+        return info
+    try:
+        run = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-i", path],
+                             capture_output=True, text=True, timeout=60)
+    except Exception:
+        return info
+    text = (run.stderr or "") + (run.stdout or "")
+    found = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if found:
+        info["seconds"] = (int(found.group(1)) * 3600 + int(found.group(2)) * 60
+                           + float(found.group(3)))
+    found = re.search(r"Audio:\s*([A-Za-z0-9_]+)(.*)", text)
+    if found:
+        info["codec"] = found.group(1)
+        tail = found.group(2)
+        rate = re.search(r"(\d+)\s*Hz", tail)
+        if rate:
+            info["sample_rate"] = int(rate.group(1))
+        if re.search(r"\bstereo\b", tail):
+            info["channels"] = 2
+        elif re.search(r"\bmono\b", tail):
+            info["channels"] = 1
+        else:
+            count = re.search(r"\b(\d+)\s*channels?\b", tail)
+            if count:
+                info["channels"] = int(count.group(1))
+        kbps = re.search(r"(\d+)\s*kb/s", tail)
+        if kbps:
+            info["bitrate"] = int(kbps.group(1))
+    return info
+
+
+def audio_filter_chain(settings, span=0.0):
+    """The -af filters for one file, in a safe order. Empty when nothing changes."""
+    parts = []
+    speed = float(settings.get("speed", 1.0) or 1.0)
+    if speed <= 0:
+        speed = 1.0
+    if abs(speed - 1.0) > 1e-3:
+        parts.extend(atempo_chain(speed))
+    bass = float(settings.get("bass", 0.0) or 0.0)
+    treble = float(settings.get("treble", 0.0) or 0.0)
+    if abs(bass) > 0.05:
+        parts.append(f"bass=g={bass:.1f}")
+    if abs(treble) > 0.05:
+        parts.append(f"treble=g={treble:.1f}")
+    if settings.get("normalize"):
+        # -16 LUFS is the usual level for web sound.
+        parts.append("loudnorm=I=-16:TP=-1.5:LRA=11")
+        if not int(settings.get("rate", 0) or 0):
+            parts.append("aresample=48000")
+    volume = float(settings.get("volume", 100.0) or 100.0)
+    if abs(volume - 100.0) > 0.5:
+        parts.append(f"volume={volume / 100.0:.3f}")
+    if settings.get("cut_silence"):
+        parts.append("silenceremove=start_periods=1:start_duration=0.1:"
+                     "start_threshold=-50dB:stop_periods=-1:stop_duration=0.1:"
+                     "stop_threshold=-50dB")
+    fade_in = max(0.0, float(settings.get("fade_in", 0.0) or 0.0))
+    if fade_in > 0:
+        parts.append(f"afade=t=in:st=0:d={fade_in:.2f}")
+    fade_out = max(0.0, float(settings.get("fade_out", 0.0) or 0.0))
+    if fade_out > 0:
+        if span > 0.05:
+            at = max(0.0, span - fade_out)
+            parts.append(f"afade=t=out:st={at:.2f}:d={fade_out:.2f}")
+        else:
+            # The length is not known: play backwards, fade in, play forwards.
+            parts.append(f"areverse,afade=t=in:st=0:d={fade_out:.2f},areverse")
+    if settings.get("reverse"):
+        parts.append("areverse")
+    return parts
+
+
+def build_audio_command(ffmpeg, src, out_path, settings, length=0.0):
+    """The ffmpeg command line that changes one sound file."""
+    start = max(0.0, float(settings.get("start", 0.0) or 0.0))
+    end = max(0.0, float(settings.get("end", 0.0) or 0.0))
+    speed = float(settings.get("speed", 1.0) or 1.0)
+    if speed <= 0:
+        speed = 1.0
+
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if start > 0:
+        cmd += ["-ss", f"{start:.3f}"]
+    keep = (end - start) if end > start else 0.0
+    if keep > 0:
+        cmd += ["-t", f"{keep:.3f}"]
+    cmd += ["-i", src, "-vn", "-sn", "-dn"]
+
+    span = (keep or float(length or 0.0)) / speed
+    parts = audio_filter_chain(settings, span)
+    if parts:
+        cmd += ["-af", ",".join(parts)]
+
+    kind = settings.get("kind", "mp3")
+    bitrate = int(settings.get("bitrate", 192) or 192)
+    vbr = int(settings.get("vbr", -1))
+    depth = int(settings.get("depth", 16) or 16)
+    if kind == "mp3":
+        cmd += ["-c:a", "libmp3lame"]
+        if vbr >= 0:
+            cmd += ["-q:a", str(min(9, max(0, vbr)))]
+        else:
+            cmd += ["-b:a", f"{bitrate}k"]
+    elif kind == "wav":
+        cmd += ["-c:a", f"pcm_s{depth}le"]
+    elif kind == "aiff":
+        cmd += ["-c:a", f"pcm_s{depth}be"]
+    elif kind == "flac":
+        cmd += ["-c:a", "flac", "-sample_fmt", "s16" if depth <= 16 else "s32"]
+        if vbr >= 0:
+            cmd += ["-compression_level", str(min(12, max(0, 12 - vbr)))]
+    elif kind == "ogg":
+        cmd += ["-c:a", "libvorbis"]
+        if vbr >= 0:
+            cmd += ["-q:a", str(min(10, max(0, 10 - vbr)))]
+        else:
+            cmd += ["-b:a", f"{bitrate}k"]
+    elif kind == "opus":
+        cmd += ["-c:a", "libopus", "-b:a", f"{bitrate}k", "-vbr", "on"]
+    elif kind == "m4a":
+        cmd += ["-c:a", "aac", "-b:a", f"{bitrate}k"]
+    elif kind == "alac":
+        cmd += ["-c:a", "alac"]
+    elif kind == "wma":
+        cmd += ["-c:a", "wmav2", "-b:a", f"{bitrate}k"]
+    elif kind == "ac3":
+        cmd += ["-c:a", "ac3", "-b:a", f"{bitrate}k"]
+    else:
+        cmd += ["-c:a", kind]
+
+    rate = int(settings.get("rate", 0) or 0)
+    if rate > 0:
+        cmd += ["-ar", str(rate)]
+    channels = int(settings.get("channels", 0) or 0)
+    if channels > 0:
+        cmd += ["-ac", str(channels)]
+    for tag in ("title", "artist", "album"):
+        value = str(settings.get(tag, "") or "").strip()
+        if value:
+            cmd += ["-metadata", f"{tag}={value}"]
+    cmd += [out_path]
+    return cmd
+
+
+def convert_audio_file(ffmpeg, src, out_dir, settings, suffix="_converted"):
+    """Convert one sound file to another type. Returns the path of the new file."""
+    if not ffmpeg:
+        raise RuntimeError("The ffmpeg program is missing. Run: pip install imageio-ffmpeg")
+    if not os.path.isfile(src):
+        raise RuntimeError("The file does not exist.")
+    os.makedirs(out_dir, exist_ok=True)
+    ext = settings.get("ext") or "." + str(settings.get("kind", "mp3"))
+    stem = os.path.splitext(os.path.basename(src))[0]
+    out = os.path.join(out_dir, f"{stem}{suffix}{ext}")
+    n = 1
+    while os.path.exists(out):
+        out = os.path.join(out_dir, f"{stem}{suffix}_{n}{ext}")
+        n += 1
+
+    length = 0.0
+    needs_length = (float(settings.get("fade_out", 0.0) or 0.0) > 0
+                    and not float(settings.get("end", 0.0) or 0.0))
+    if needs_length:
+        length = probe_audio_file(ffmpeg, src).get("seconds", 0.0)
+
+    cmd = build_audio_command(ffmpeg, src, out, settings, length)
+    try:
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+    except Exception as exc:
+        raise RuntimeError(str(exc))
+    if run.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
+        if os.path.exists(out):
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+        lines = (run.stderr or run.stdout or "").strip().splitlines()
+        raise RuntimeError(lines[-1] if lines else "ffmpeg stopped with an error")
+    return out
+
+
+class AudioDropList(QListWidget):
+    """The sound list of the audio converter. It takes dropped files and folders."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.drop_handler = None
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
+
+    @staticmethod
+    def _local_paths(event):
+        """Every file and folder in the drop, as full paths."""
+        data = event.mimeData()
+        if not data.hasUrls():
+            return []
+        return [url.toLocalFile() for url in data.urls() if url.toLocalFile()]
+
+    def dragEnterEvent(self, event):
+        if self._local_paths(event):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if self._local_paths(event):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event):
+        paths = self._local_paths(event)
+        if not paths:
+            super().dropEvent(event)
+            return
+        event.acceptProposedAction()
+        if self.drop_handler:
+            self.drop_handler(paths)
+
+
+class AudioConverterDialog(QDialog):
+    """Convert one or many sound files to another sound file type."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Audio Converter — any type to any type")
+        self.setMinimumSize(720, 560)
+        self.resize(740, 730)
+        self.ffmpeg = find_ffmpeg()
+        self.files = []
+        self.out_dir = ""
+        self._probe = {}
+        self._stop = False
+        self._running = False
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Source sound files (one or many; video files work too).\n"
+                               "You can also drag files and folders onto the list."))
+
+        self.file_list = AudioDropList(self)
+        self.file_list.drop_handler = self._drop_paths
+        self.file_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.file_list.setMinimumHeight(96)
+        self.file_list.setMaximumHeight(120)
+        self.file_list.currentRowChanged.connect(self._sync_source_info)
+        layout.addWidget(self.file_list)
+
+        file_row = QHBoxLayout()
+        b_files = QPushButton("Add Files...")
+        b_files.clicked.connect(self._add_files)
+        b_folder = QPushButton("Add Folder...")
+        b_folder.clicked.connect(self._add_folder)
+        b_remove = QPushButton("Remove")
+        b_remove.clicked.connect(self._remove_selected)
+        b_clear = QPushButton("Clear List")
+        b_clear.clicked.connect(self._clear_files)
+        for b in (b_files, b_folder, b_remove, b_clear):
+            file_row.addWidget(b)
+        file_row.addStretch()
+        layout.addLayout(file_row)
+
+        self.lbl_source = QLabel("Choose a file to see its details.")
+        self.lbl_source.setStyleSheet("color: #a1a1aa;")
+        self.lbl_source.setWordWrap(True)
+        layout.addWidget(self.lbl_source)
+
+        # The choices sit in a scroll area so the window fits a small screen.
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+
+        save_group = QGroupBox("Save as")
+        save_form = QFormLayout(save_group)
+        self.combo_format = QComboBox()
+        for label, ext, kind in AUDIO_CONVERT_FORMATS:
+            self.combo_format.addItem(f"{label}  ({ext})", (ext, kind))
+        self.combo_format.currentIndexChanged.connect(self._sync_format)
+        save_form.addRow("File type:", self.combo_format)
+
+        self.combo_bitrate = QComboBox()
+        for kbps in (48, 64, 96, 128, 160, 192, 224, 256, 320):
+            self.combo_bitrate.addItem(f"{kbps} kb/s", kbps)
+        for i in range(self.combo_bitrate.count()):
+            if self.combo_bitrate.itemData(i) == 192:
+                self.combo_bitrate.setCurrentIndex(i)
+                break
+        save_form.addRow("Bitrate:", self.combo_bitrate)
+
+        self.chk_vbr = QCheckBox("Variable bitrate")
+        self.chk_vbr.setToolTip("Smaller or better file at the same quality")
+        self.spin_vbr = QSpinBox()
+        self.spin_vbr.setRange(0, 9)
+        self.spin_vbr.setValue(2)
+        self.spin_vbr.setToolTip("0 is the best quality and the largest file")
+        self.chk_vbr.toggled.connect(self._sync_format)
+        vbr_row = QHBoxLayout()
+        vbr_row.addWidget(self.chk_vbr)
+        vbr_row.addWidget(self.spin_vbr)
+        vbr_row.addStretch()
+        save_form.addRow("Quality:", vbr_row)
+
+        self.combo_depth = QComboBox()
+        for bits in (16, 24, 32):
+            self.combo_depth.addItem(f"{bits} bit", bits)
+        save_form.addRow("Bit depth:", self.combo_depth)
+
+        self.combo_rate = QComboBox()
+        for text, value in (("Keep the rate", 0), ("8000 Hz", 8000),
+                            ("16000 Hz", 16000), ("22050 Hz", 22050),
+                            ("32000 Hz", 32000), ("44100 Hz", 44100),
+                            ("48000 Hz", 48000), ("96000 Hz", 96000)):
+            self.combo_rate.addItem(text, value)
+        save_form.addRow("Sample rate:", self.combo_rate)
+
+        self.combo_channels = QComboBox()
+        for text, value in (("Keep the channels", 0), ("Mono", 1), ("Stereo", 2)):
+            self.combo_channels.addItem(text, value)
+        save_form.addRow("Channels:", self.combo_channels)
+        body_layout.addWidget(save_group)
+
+        sound_group = QGroupBox("Change the sound")
+        sound_form = QFormLayout(sound_group)
+
+        trim_row = QHBoxLayout()
+        self.time_start = QTimeEdit()
+        self.time_start.setDisplayFormat("HH:mm:ss")
+        self.time_start.setTime(QTime(0, 0, 0))
+        self.time_start.setFixedWidth(96)
+        self.time_end = QTimeEdit()
+        self.time_end.setDisplayFormat("HH:mm:ss")
+        self.time_end.setTime(QTime(0, 0, 0))
+        self.time_end.setFixedWidth(96)
+        b_whole = QPushButton("Whole file")
+        b_whole.setMinimumWidth(88)
+        b_whole.setToolTip("Keep the file from start to end")
+        b_whole.clicked.connect(self._use_whole_file)
+        trim_row.addWidget(QLabel("Start"))
+        trim_row.addWidget(self.time_start)
+        trim_row.addWidget(QLabel("End"))
+        trim_row.addWidget(self.time_end)
+        trim_row.addStretch()
+        trim_row.addWidget(b_whole)
+        sound_form.addRow("Keep part:", trim_row)
+
+        self.lbl_trim = QLabel("00:00:00 to 00:00:00 keeps the whole file")
+        self.lbl_trim.setStyleSheet("color: #a1a1aa;")
+        sound_form.addRow("", self.lbl_trim)
+        self.time_start.timeChanged.connect(self._sync_trim_label)
+        self.time_end.timeChanged.connect(self._sync_trim_label)
+
+        speed_row = QHBoxLayout()
+        self.spin_speed = QDoubleSpinBox()
+        self.spin_speed.setRange(0.25, 4.0)
+        self.spin_speed.setSingleStep(0.05)
+        self.spin_speed.setDecimals(2)
+        self.spin_speed.setValue(1.0)
+        self.spin_speed.setSuffix(" x")
+        self.spin_volume = QSpinBox()
+        self.spin_volume.setRange(0, 400)
+        self.spin_volume.setValue(100)
+        self.spin_volume.setSuffix(" %")
+        speed_row.addWidget(QLabel("Speed"))
+        speed_row.addWidget(self.spin_speed)
+        speed_row.addWidget(QLabel("Volume"))
+        speed_row.addWidget(self.spin_volume)
+        speed_row.addStretch()
+        sound_form.addRow("Speed and level:", speed_row)
+
+        shape_row = QHBoxLayout()
+        self.spin_fade_in = QDoubleSpinBox()
+        self.spin_fade_in.setRange(0.0, 60.0)
+        self.spin_fade_in.setDecimals(1)
+        self.spin_fade_in.setSuffix(" s")
+        self.spin_fade_out = QDoubleSpinBox()
+        self.spin_fade_out.setRange(0.0, 60.0)
+        self.spin_fade_out.setDecimals(1)
+        self.spin_fade_out.setSuffix(" s")
+        shape_row.addWidget(QLabel("Fade in"))
+        shape_row.addWidget(self.spin_fade_in)
+        shape_row.addWidget(QLabel("Fade out"))
+        shape_row.addWidget(self.spin_fade_out)
+        shape_row.addStretch()
+        sound_form.addRow("Fades:", shape_row)
+
+        tone_row = QHBoxLayout()
+        self.spin_bass = QDoubleSpinBox()
+        self.spin_bass.setRange(-20.0, 20.0)
+        self.spin_bass.setSingleStep(0.5)
+        self.spin_bass.setDecimals(1)
+        self.spin_bass.setSuffix(" dB")
+        self.spin_treble = QDoubleSpinBox()
+        self.spin_treble.setRange(-20.0, 20.0)
+        self.spin_treble.setSingleStep(0.5)
+        self.spin_treble.setDecimals(1)
+        self.spin_treble.setSuffix(" dB")
+        tone_row.addWidget(QLabel("Bass"))
+        tone_row.addWidget(self.spin_bass)
+        tone_row.addWidget(QLabel("Treble"))
+        tone_row.addWidget(self.spin_treble)
+        tone_row.addStretch()
+        sound_form.addRow("Tone:", tone_row)
+
+        self.chk_normalize = QCheckBox("Even level (loudness)")
+        self.chk_normalize.setToolTip("Makes quiet files louder and loud files softer "
+                                      "(-16 LUFS, the usual level for the web)")
+        self.chk_silence = QCheckBox("Cut the silence at both ends")
+        self.chk_reverse = QCheckBox("Play backwards")
+        self.chk_speed_length = QCheckBox("Speed changes the length")
+        self.chk_speed_length.setChecked(True)
+        self.chk_speed_length.setEnabled(False)
+        self.chk_speed_length.setToolTip("Speed keeps the pitch and changes the length")
+        chk_grid = QGridLayout()
+        chk_grid.addWidget(self.chk_normalize, 0, 0)
+        chk_grid.addWidget(self.chk_silence, 0, 1)
+        chk_grid.addWidget(self.chk_reverse, 1, 0)
+        chk_grid.addWidget(self.chk_speed_length, 1, 1)
+        sound_form.addRow(chk_grid)
+        body_layout.addWidget(sound_group)
+
+        tag_group = QGroupBox("Tags (optional)")
+        tag_form = QFormLayout(tag_group)
+        self.edit_title = QLineEdit()
+        self.edit_title.setPlaceholderText("Song name")
+        self.edit_artist = QLineEdit()
+        self.edit_artist.setPlaceholderText("Who made it")
+        self.edit_album = QLineEdit()
+        self.edit_album.setPlaceholderText("Album name")
+        tag_form.addRow("Title:", self.edit_title)
+        tag_form.addRow("Artist:", self.edit_artist)
+        tag_form.addRow("Album:", self.edit_album)
+        body_layout.addWidget(tag_group)
+
+        out_row = QHBoxLayout()
+        self.edit_dir = QLineEdit()
+        self.edit_dir.setPlaceholderText("Choose an output folder")
+        b_browse = QPushButton("Browse...")
+        b_browse.clicked.connect(self._browse_dir)
+        out_row.addWidget(QLabel("Output folder:"))
+        out_row.addWidget(self.edit_dir, stretch=1)
+        out_row.addWidget(b_browse)
+        body_layout.addLayout(out_row)
+
+        name_row = QHBoxLayout()
+        self.edit_suffix = QLineEdit("_converted")
+        self.edit_suffix.setToolTip("Added to the end of the new file name")
+        name_row.addWidget(QLabel("Name suffix:"))
+        name_row.addWidget(self.edit_suffix, stretch=1)
+        name_row.addStretch()
+        body_layout.addLayout(name_row)
+        body_layout.addStretch()
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setMinimumHeight(400)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setWidget(body)
+        layout.addWidget(scroll, stretch=1)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: #a1a1aa;")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        buttons = QHBoxLayout()
+        self.btn_folder = QPushButton("Open Output Folder")
+        self.btn_folder.clicked.connect(self._open_folder)
+        b_close = QPushButton("Close")
+        b_close.clicked.connect(self.reject)
+        self.btn_go = QPushButton("Convert All")
+        self.btn_go.setObjectName("primary")
+        self.btn_go.clicked.connect(self._start)
+        buttons.addWidget(self.btn_folder)
+        buttons.addStretch()
+        buttons.addWidget(b_close)
+        buttons.addWidget(self.btn_go)
+        layout.addLayout(buttons)
+
+        self._sync_format()
+        self._sync_trim_label()
+        if not self.ffmpeg:
+            self.status.setText(
+                "Sound conversion needs the ffmpeg program. Install it with: "
+                "pip install imageio-ffmpeg")
+            self.status.setStyleSheet("color: #f59e0b;")
+            self.btn_go.setEnabled(False)
+
+    # ---- the list of files -------------------------------------------------
+    def _add_paths(self, paths):
+        for path in paths:
+            path = os.path.abspath(path)
+            if path not in self.files and os.path.isfile(path):
+                self.files.append(path)
+                self.file_list.addItem(os.path.basename(path))
+        if not self.files:
+            return
+        if not self.edit_dir.text().strip():
+            self.edit_dir.setText(os.path.join(os.path.dirname(self.files[0]),
+                                               "converted"))
+        if self.file_list.currentRow() < 0:
+            self.file_list.setCurrentRow(0)
+
+    def _add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select sound files", "",
+                                                AUDIO_INPUT_FILTER)
+        self._add_paths(paths)
+
+    def _add_folder(self):
+        folder = QFileDialog.getExistingDirectory(self, "Select a folder of sound files")
+        if not folder:
+            return
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError as exc:
+            QMessageBox.warning(self, "Audio Converter", f"Cannot read the folder:\n{exc}")
+            return
+        paths = [os.path.join(folder, name) for name in names
+                 if os.path.splitext(name)[1].lower() in AUDIO_INPUT_EXTS]
+        self._add_paths(paths)
+        if paths:
+            self.edit_dir.setText(os.path.join(folder, "converted"))
+        else:
+            self.status.setText("That folder has no sound files.")
+
+    def _drop_paths(self, paths):
+        """Add the files and folders that arrived by drag and drop."""
+        before = len(self.files)
+        found = []
+        for path in paths:
+            if os.path.isdir(path):
+                try:
+                    names = sorted(os.listdir(path))
+                except OSError:
+                    continue
+                found += [os.path.join(path, name) for name in names
+                          if os.path.splitext(name)[1].lower() in AUDIO_INPUT_EXTS]
+            elif os.path.isfile(path):
+                found.append(path)
+        self._add_paths(found)
+        added = self.files[before:]
+        if not added:
+            self.status.setStyleSheet("color: #a1a1aa;")
+            self.status.setText("Nothing new was dropped. The list already has those files.")
+            return
+
+        no_sound = 0
+        if self.ffmpeg:
+            for path in added:
+                if self._mark_if_no_sound(path):
+                    no_sound += 1
+        self.status.setStyleSheet("color: #a1a1aa;")
+        text = f"Added {len(added)} file(s) from the drop."
+        if no_sound:
+            text += f" {no_sound} of them has no sound and is marked."
+        if not self.ffmpeg:
+            text += (" Sound conversion needs ffmpeg. Install it with: "
+                     "pip install imageio-ffmpeg")
+        self.status.setText(text)
+
+    def _mark_if_no_sound(self, path):
+        """Put a clear amber mark on a file with no sound. True when it has none."""
+        info = self._probe.get(path)
+        if info is None:
+            info = probe_audio_file(self.ffmpeg, path)
+            self._probe[path] = info
+        if info.get("codec"):
+            return False
+        row = self.files.index(path) if path in self.files else -1
+        item = self.file_list.item(row) if row >= 0 else None
+        if item is None:
+            return False
+        item.setText("\u26a0 no sound  -  " + os.path.basename(path))
+        item.setForeground(QBrush(QColor("#f59e0b")))
+        item.setToolTip("This file has no sound track that the converter can read. "
+                        "Choose a sound file or a video file with sound.")
+        return True
+
+    def _remove_selected(self):
+        rows = sorted({self.file_list.row(item) for item in self.file_list.selectedItems()},
+                      reverse=True)
+        for row in rows:
+            if 0 <= row < len(self.files):
+                self.files.pop(row)
+                self.file_list.takeItem(row)
+        self._sync_source_info()
+
+    def _clear_files(self):
+        self.files = []
+        self.file_list.clear()
+        self.progress.setValue(0)
+        self.status.setText("")
+        self.lbl_source.setText("Choose a file to see its details.")
+
+    def _sync_source_info(self, *args):
+        """Say what the chosen file holds."""
+        row = self.file_list.currentRow()
+        if not (0 <= row < len(self.files)):
+            return
+        path = self.files[row]
+        if path not in self._probe:
+            self._probe[path] = probe_audio_file(self.ffmpeg, path)
+        info = self._probe[path]
+        bits = [os.path.basename(path)]
+        if info.get("seconds"):
+            bits.append(VideoConverterDialog._clock(info["seconds"]))
+        if info.get("codec"):
+            bits.append(info["codec"].upper())
+        if info.get("sample_rate"):
+            bits.append(f"{info['sample_rate']} Hz")
+        if info.get("channels") == 1:
+            bits.append("mono")
+        elif info.get("channels", 0) >= 2:
+            bits.append("stereo" if info["channels"] == 2 else f"{info['channels']} channels")
+        if info.get("bitrate"):
+            bits.append(f"{info['bitrate']} kb/s")
+        if not info.get("codec"):
+            bits.append("no sound found")
+        self.lbl_source.setText("  |  ".join(bits))
+
+    def _browse_dir(self):
+        folder = QFileDialog.getExistingDirectory(self, "Choose the output folder")
+        if folder:
+            self.edit_dir.setText(folder)
+
+    def _open_folder(self):
+        folder = self.edit_dir.text().strip() or self.out_dir
+        if not folder or not os.path.isdir(folder):
+            QMessageBox.information(self, "Audio Converter", "The output folder is not there yet.")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+    # ---- settings ----------------------------------------------------------
+    def _kind(self):
+        return (self.combo_format.currentData() or (".mp3", "mp3"))[1]
+
+    def _sync_format(self, *args):
+        """Show only the choices that matter for the chosen file type."""
+        kind = self._kind()
+        lossy = kind in AUDIO_LOSSY_KINDS
+        self.combo_bitrate.setEnabled(lossy and not (kind in AUDIO_VBR_KINDS
+                                                     and self.chk_vbr.isChecked()))
+        self.chk_vbr.setEnabled(kind in AUDIO_VBR_KINDS)
+        self.spin_vbr.setEnabled(kind in AUDIO_VBR_KINDS and self.chk_vbr.isChecked())
+        self.combo_depth.setEnabled(kind in AUDIO_DEPTH_KINDS)
+
+    def _use_whole_file(self):
+        self.time_start.setTime(QTime(0, 0, 0))
+        self.time_end.setTime(QTime(0, 0, 0))
+        self._sync_trim_label()
+
+    @staticmethod
+    def _time_seconds(edit):
+        handle = edit.time()
+        return (handle.hour() * 3600 + handle.minute() * 60 + handle.second()
+                + handle.msec() / 1000.0)
+
+    def _sync_trim_label(self):
+        start = self._time_seconds(self.time_start)
+        end = self._time_seconds(self.time_end)
+        if end <= 0 or end <= start:
+            self.lbl_trim.setText(f"From {self._clock(start)} to the end of the file")
+        else:
+            self.lbl_trim.setText(
+                f"From {self._clock(start)} to {self._clock(end)} "
+                f"({self._clock(end - start)} long)")
+
+    @staticmethod
+    def _clock(seconds):
+        seconds = max(0.0, float(seconds))
+        hours = int(seconds // 3600)
+        return (f"{hours:02d}:{int(seconds % 3600 // 60):02d}:"
+                f"{int(seconds % 60):02d}")
+
+    def settings(self):
+        ext, kind = self.combo_format.currentData() or (".mp3", "mp3")
+        vbr = -1
+        if kind in AUDIO_VBR_KINDS and self.chk_vbr.isChecked():
+            vbr = int(self.spin_vbr.value())
+        depth = int(self.combo_depth.currentData() or 16)
+        if kind == "flac" and depth == 24:
+            depth = 32          # FLAC keeps 24 bit sound in a 32 bit sample
+        return {
+            "ext": ext, "kind": kind,
+            "bitrate": int(self.combo_bitrate.currentData() or 192),
+            "vbr": vbr, "depth": depth,
+            "rate": int(self.combo_rate.currentData() or 0),
+            "channels": int(self.combo_channels.currentData() or 0),
+            "start": self._time_seconds(self.time_start),
+            "end": self._time_seconds(self.time_end),
+            "speed": float(self.spin_speed.value()),
+            "volume": float(self.spin_volume.value()),
+            "fade_in": float(self.spin_fade_in.value()),
+            "fade_out": float(self.spin_fade_out.value()),
+            "bass": float(self.spin_bass.value()),
+            "treble": float(self.spin_treble.value()),
+            "normalize": bool(self.chk_normalize.isChecked()),
+            "cut_silence": bool(self.chk_silence.isChecked()),
+            "reverse": bool(self.chk_reverse.isChecked()),
+            "title": self.edit_title.text().strip(),
+            "artist": self.edit_artist.text().strip(),
+            "album": self.edit_album.text().strip(),
+        }
+
+    # ---- the work ----------------------------------------------------------
+    def _start(self):
+        if self._running:
+            self._stop = True
+            self.btn_go.setText("Stopping...")
+            return
+        if not self.files:
+            QMessageBox.information(self, "Audio Converter", "Add at least one sound file first.")
+            return
+        if not self.ffmpeg:
+            QMessageBox.critical(self, "Audio Converter",
+                                 "This needs the ffmpeg program.\n\n"
+                                 "Run: pip install imageio-ffmpeg")
+            return
+        out_dir = self.edit_dir.text().strip()
+        if not out_dir:
+            QMessageBox.information(self, "Audio Converter", "Choose an output folder.")
+            return
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Audio Converter",
+                                 f"Cannot create the folder:\n{exc}")
+            return
+
+        self.out_dir = out_dir
+        settings = self.settings()
+        suffix = self.edit_suffix.text().strip()
+        total = len(self.files)
+        self._stop = False
+        self._running = True
+        self.btn_go.setText("Stop")
+        self.progress.setValue(0)
+        ok = 0
+        errors = []
+        for i, path in enumerate(self.files):
+            if self._stop:
+                break
+            self.status.setStyleSheet("color: #a1a1aa;")
+            self.status.setText(f"Converting {i + 1} of {total}: {os.path.basename(path)}")
+            QApplication.processEvents()
+            try:
+                convert_audio_file(self.ffmpeg, path, out_dir, settings, suffix)
+                ok += 1
+            except Exception as exc:
+                errors.append(f"{os.path.basename(path)}: {exc}")
+            self.progress.setValue(int(round(100.0 * (i + 1) / max(1, total))))
+            QApplication.processEvents()
+
+        self._running = False
+        self.btn_go.setText("Convert All")
+        if self._stop:
+            self.status.setText(f"Stopped after {ok} of {total} file(s).")
+            return
+        self.status.setText(f"Done: {ok} file(s) saved to {out_dir}")
+        if errors:
+            QMessageBox.warning(self, "Audio Converter",
+                                f"Saved {ok} file(s).\n\nErrors:\n"
+                                + "\n".join(errors[:8]))
+        elif ok:
+            QMessageBox.information(self, "Audio Converter",
+                                    f"Saved {ok} file(s) to:\n{out_dir}")
+
+
 class VideoConverterDialog(QDialog):
     """Change the look, the size, the speed and the file type of a video."""
 
@@ -5997,7 +7004,7 @@ class ToolOrderDialog(QDialog):
 
 
 # ---------------------------------------------------------------- updater ----
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 GITHUB_REPO = "Jello-yellow/omnipixel-studio"
 GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
 GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"
@@ -6402,6 +7409,10 @@ class UpdateDialog(QDialog):
 SHAPE_KINDS = [("Box", "box"), ("Cylinder", "cylinder"), ("Sphere", "sphere"),
                ("Cone", "cone"), ("Torus", "torus"), ("Tube", "tube"),
                ("Wedge", "wedge"), ("Pyramid", "pyramid")]
+
+WORKBENCHES_3D = ("Part Design", "Sketcher", "Part")
+
+SHAPE_LABELS = {kind: label for label, kind in SHAPE_KINDS}
 
 SHAPE_COLORS = {"box": "#f97316", "cylinder": "#38bdf8", "sphere": "#a3e635",
                 "cone": "#f472b6", "torus": "#facc15", "tube": "#2dd4bf",
@@ -6815,6 +7826,464 @@ def inset_profile(profile, wall):
              float(centre[1] + (y - centre[1]) * scale)) for x, y in points]
 
 
+FREECAD_CMD = {"path": None}   # a test can put its own starter here
+
+
+def app_folder():
+    """The folder of the app, or of the exe when it is frozen."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_freecad_cmd():
+    """The FreeCAD console program, or None when it is not installed."""
+    if FREECAD_CMD["path"]:
+        return FREECAD_CMD["path"]
+    found = []
+    base = app_folder()
+    for name in ("FreeCADCmd.exe", "freecadcmd", "FreeCADCmd"):
+        for folder in (os.path.join(base, "freecad"),
+                       os.path.join(base, "freecad", "bin")):
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate):
+                found.append(candidate)
+    for name in ("FreeCADCmd", "freecadcmd"):
+        located = shutil.which(name)
+        if located:
+            found.append(located)
+    program_files = [os.environ.get("ProgramFiles"),
+                     os.environ.get("ProgramFiles(x86)"),
+                     os.environ.get("LOCALAPPDATA")]
+    for root in program_files:
+        if not root:
+            continue
+        for version in ("FreeCAD 1.1", "FreeCAD 1.0", "FreeCAD 0.21",
+                        "FreeCAD 0.20", "FreeCAD"):
+            for tail in (os.path.join("bin", "FreeCADCmd.exe"), "FreeCADCmd.exe"):
+                candidate = os.path.join(root, version, tail)
+                if os.path.isfile(candidate):
+                    found.append(candidate)
+    for candidate in ("/usr/bin/FreeCADCmd", "/usr/local/bin/FreeCADCmd",
+                      "/Applications/FreeCAD.app/Contents/Resources/bin/FreeCADCmd"):
+        if os.path.isfile(candidate):
+            found.append(candidate)
+    return found[0] if found else None
+
+
+def freecad_status_text():
+    """One line about the engine, for the 3D tab."""
+    command = find_freecad_cmd()
+    if not command:
+        return "FreeCAD engine: not found. Exact Solid asks you to install it."
+    path = command[0] if isinstance(command, (list, tuple)) else command
+    return "FreeCAD engine: %s" % os.path.basename(str(path))
+
+
+def find_freecad_gui():
+    """The FreeCAD window program, or None when it is not installed."""
+    found = []
+    base = app_folder()
+    for name in ("FreeCAD.exe", "freecad", "FreeCAD"):
+        for folder in (os.path.join(base, "freecad"),
+                       os.path.join(base, "freecad", "bin")):
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate):
+                found.append(candidate)
+    for name in ("FreeCAD", "freecad"):
+        located = shutil.which(name)
+        if located:
+            found.append(located)
+    for root in (os.environ.get("ProgramFiles"),
+                 os.environ.get("ProgramFiles(x86)"),
+                 os.environ.get("LOCALAPPDATA")):
+        if not root:
+            continue
+        for version in ("FreeCAD 1.1", "FreeCAD 1.0", "FreeCAD 0.21",
+                        "FreeCAD 0.20", "FreeCAD"):
+            for tail in (os.path.join("bin", "FreeCAD.exe"), "FreeCAD.exe"):
+                candidate = os.path.join(root, version, tail)
+                if os.path.isfile(candidate):
+                    found.append(candidate)
+    for candidate in ("/usr/bin/freecad", "/usr/local/bin/freecad",
+                      "/Applications/FreeCAD.app/Contents/MacOS/FreeCAD"):
+        if os.path.isfile(candidate):
+            found.append(candidate)
+    return found[0] if found else None
+
+
+def freecad_document_script(scene, fcstd_path):
+    """A FreeCAD script that saves the pads and pockets as a FreeCAD document."""
+    builder = freecad_build_script(scene, "", "")
+    if builder is None:
+        return None
+    body = builder.split("result.exportStl", 1)[0]
+    lines = [body]
+    lines.append("doc = App.newDocument('OmniPixel')")
+    lines.append("Part.show(result, 'Exact Solid')")
+    lines.append("doc.recompute()")
+    lines.append("doc.saveAs(%r)" % fcstd_path)
+    lines.append("print('saved', doc.FileName)")
+    lines.append("")
+    return "\n".join(lines)
+
+
+
+def freecad_build_script(scene, stl_path, step_path):
+    """A FreeCAD script that rebuilds the pads and pockets as one exact solid."""
+    items = [obj for obj in scene.objects
+             if obj.pad_source and obj.kind == "prism"
+             and scene_object_visible(scene, obj)]
+    unsupported = [obj for obj in scene.objects
+                   if scene_object_visible(scene, obj)
+                   and (obj.hole or obj.pad_source)
+                   and not (obj.pad_source and obj.kind == "prism")]
+    if unsupported or not items or all(obj.hole for obj in items):
+        return None
+    items.sort(key=lambda obj: bool(obj.hole))
+    lines = [
+        "# Made by OmniPixel Studio.",
+        "import FreeCAD as App",
+        "import Part",
+        "from FreeCAD import Vector",
+        "",
+        "stl_path = %r" % stl_path,
+        "step_path = %r" % step_path,
+        "",
+    ]
+    for index, obj in enumerate(items):
+        depth = max(0.1, float(obj.size[2]))
+        half = depth * 0.5
+        profile = [(float(x), float(y)) for x, y in (obj.profile or [])]
+        if len(profile) < 3:
+            return None
+        points = ", ".join("Vector(%.6f, %.6f, %.6f)" % (x, y, -half)
+                           for x, y in profile)
+        first = "Vector(%.6f, %.6f, %.6f)" % (profile[0][0], profile[0][1], -half)
+        lines.append("wire_%d = Part.makePolygon([%s, %s])" % (index, points, first))
+        lines.append("face_%d = Part.Face(wire_%d)" % (index, index))
+        lines.append("solid_%d = face_%d.extrude(Vector(0, 0, %.6f))"
+                     % (index, index, depth))
+        rx, ry, rz = [float(v) for v in obj.rot]
+        if rx:
+            lines.append("solid_%d.rotate(Vector(0,0,0), Vector(1,0,0), %.6f)"
+                         % (index, rx))
+        if ry:
+            lines.append("solid_%d.rotate(Vector(0,0,0), Vector(0,1,0), %.6f)"
+                         % (index, ry))
+        if rz:
+            lines.append("solid_%d.rotate(Vector(0,0,0), Vector(0,0,1), %.6f)"
+                         % (index, rz))
+        lines.append("solid_%d.translate(Vector(%.6f, %.6f, %.6f))"
+                     % (index, float(obj.pos[0]), float(obj.pos[1]),
+                        float(obj.pos[2])))
+        lines.append("cut_%d = %s" % (index, "True" if obj.hole else "False"))
+    lines.append("result = None")
+    for index in range(len(items)):
+        lines.append("if cut_%d:" % index)
+        lines.append("    if result is not None:")
+        lines.append("        result = result.cut(solid_%d)" % index)
+        lines.append("else:")
+        lines.append("    result = solid_%d if result is None else result.fuse(solid_%d)"
+                     % (index, index))
+    lines.extend([
+        "if hasattr(result, 'removeSplitter'):",
+        "    result = result.removeSplitter()",
+        "result.exportStl(stl_path)",
+        "try:",
+        "    result.exportStep(step_path)",
+        "except Exception as exc:",
+        "    print('STEP was not saved:', exc)",
+        "print('volume', result.Volume)",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+class Sketch2D:
+    """A 2D sketch with constraints that are solved, as in FreeCAD."""
+
+    def __init__(self, plane="xy"):
+        self.plane = plane
+        self.points = []
+        self.lines = []
+        self.circles = []
+        self.constraints = []
+        self.features = []
+        self.solved_error = 0.0
+        self.dof = 0
+
+    # --- building ---------------------------------------------------------
+    def add_point(self, u, v):
+        self.points.append([float(u), float(v)])
+        return len(self.points) - 1
+
+    def add_line(self, a, b):
+        self.lines.append([int(a), int(b)])
+
+    def add_rectangle(self, width, height):
+        width, height = max(0.1, float(width)), max(0.1, float(height))
+        i0 = self.add_point(0.0, 0.0)
+        i1 = self.add_point(width, 0.0)
+        i2 = self.add_point(width, height)
+        i3 = self.add_point(0.0, height)
+        for a, b in ((i0, i1), (i1, i2), (i2, i3), (i3, i0)):
+            self.add_line(a, b)
+        self.constraints.append({"kind": "fixed", "a": i0,
+                                 "value": [0.0, 0.0]})
+        for a, b in ((i0, i1), (i3, i2)):
+            self.constraints.append({"kind": "horizontal", "a": a, "b": b})
+        for a, b in ((i1, i2), (i0, i3)):
+            self.constraints.append({"kind": "vertical", "a": a, "b": b})
+        self.constraints.append({"kind": "distance", "a": i0, "b": i1,
+                                 "value": width})
+        self.constraints.append({"kind": "distance", "a": i1, "b": i2,
+                                 "value": height})
+        return [i0, i1, i2, i3]
+
+    def add_circle(self, radius):
+        radius = max(0.1, float(radius))
+        centre = self.add_point(0.0, 0.0)
+        self.circles.append({"c": centre, "r": radius})
+        self.constraints.append({"kind": "fixed", "a": centre,
+                                 "value": [0.0, 0.0]})
+        self.constraints.append({"kind": "radius", "circle": len(self.circles) - 1,
+                                 "value": radius})
+        return centre
+
+    def add_polygon(self, sides, radius):
+        sides = max(3, int(sides))
+        radius = max(0.1, float(radius))
+        first = len(self.points)
+        for index in range(sides):
+            angle = 2.0 * np.pi * index / sides
+            point = self.add_point(radius * np.cos(angle), radius * np.sin(angle))
+            self.constraints.append({"kind": "fixed", "a": point,
+                                     "value": [float(self.points[point][0]),
+                                               float(self.points[point][1])]})
+        for index in range(sides):
+            self.add_line(first + index, first + (index + 1) % sides)
+        return list(range(first, first + sides))
+
+    def add_loose_line(self, u1, v1, u2, v2):
+        a = self.add_point(u1, v1)
+        b = self.add_point(u2, v2)
+        self.add_line(a, b)
+        return a, b
+
+    def delete_constraint(self, index):
+        if 0 <= index < len(self.constraints):
+            self.constraints.pop(index)
+            return True
+        return False
+
+    # --- solving ----------------------------------------------------------
+    def variables(self):
+        values = []
+        for point in self.points:
+            values.extend([point[0], point[1]])
+        for circle in self.circles:
+            values.append(circle["r"])
+        return np.array(values, dtype=float)
+
+    def apply(self, values):
+        values = np.asarray(values, dtype=float)
+        for index in range(len(self.points)):
+            self.points[index][0] = float(values[2 * index])
+            self.points[index][1] = float(values[2 * index + 1])
+        base = 2 * len(self.points)
+        for index, circle in enumerate(self.circles):
+            circle["r"] = float(values[base + index])
+
+    def residuals(self, values):
+        rows = []
+        for c in self.constraints:
+            kind = c.get("kind")
+            if kind == "fixed":
+                a = int(c["a"])
+                x, y = c.get("value", [0.0, 0.0])
+                rows.append(values[2 * a] - float(x))
+                rows.append(values[2 * a + 1] - float(y))
+            elif kind in ("horizontal", "vertical"):
+                a, b = int(c["a"]), int(c["b"])
+                axis = 1 if kind == "horizontal" else 0
+                rows.append(values[2 * a + axis] - values[2 * b + axis])
+            elif kind == "distance":
+                a, b = int(c["a"]), int(c["b"])
+                dx = values[2 * a] - values[2 * b]
+                dy = values[2 * a + 1] - values[2 * b + 1]
+                rows.append(np.hypot(dx, dy) - float(c.get("value", 0.0)))
+            elif kind == "radius":
+                base = 2 * len(self.points)
+                rows.append(values[base + int(c["circle"])] - float(c.get("value", 0.0)))
+        return np.array(rows, dtype=float)
+
+    def solve(self, iterations=60):
+        """Least-squares solve of the constraints. Returns the degrees of freedom."""
+        values = self.variables()
+        error = 0.0
+        jacobian = None
+        for _ in range(iterations):
+            f = self.residuals(values)
+            if f.size == 0:
+                error = 0.0
+                jacobian = np.zeros((0, values.size))
+                break
+            error = float(np.abs(f).max())
+            if error < 1e-9:
+                jacobian = self._jacobian(values)
+                break
+            jacobian = self._jacobian(values)
+            step, *_ = np.linalg.lstsq(jacobian, -f, rcond=None)
+            values = values + step
+        self.apply(values)
+        final = self.residuals(self.variables())
+        self.solved_error = float(np.abs(final).max()) if final.size else 0.0
+        if jacobian is None:
+            jacobian = self._jacobian(values)
+        self.dof = max(0, values.size - int(np.linalg.matrix_rank(jacobian)))
+        return self.dof
+
+    def _jacobian(self, values):
+        step = 1e-6
+        base = self.residuals(values)
+        jacobian = np.zeros((base.size, values.size))
+        for index in range(values.size):
+            moved = values.copy()
+            moved[index] += step
+            jacobian[:, index] = (self.residuals(moved) - base) / step
+        return jacobian
+
+    # --- outline ----------------------------------------------------------
+    def outline(self):
+        """The closed outline of the sketch, as [[u, v], ...]."""
+        if self.circles:
+            circle = self.circles[0]
+            centre = self.points[int(circle["c"])]
+            radius = float(circle["r"])
+            return [[float(centre[0] + radius * np.cos(2.0 * np.pi * i / 48)),
+                     float(centre[1] + radius * np.sin(2.0 * np.pi * i / 48))]
+                    for i in range(48)]
+        if len(self.lines) < 3:
+            return None
+        order = [int(self.lines[0][0]), int(self.lines[0][1])]
+        used = {0}
+        while len(order) < len(self.lines) + 1:
+            last = order[-1]
+            found = False
+            for index, (a, b) in enumerate(self.lines):
+                if index in used:
+                    continue
+                if a == last:
+                    order.append(int(b))
+                    used.add(index)
+                    found = True
+                    break
+                if b == last:
+                    order.append(int(a))
+                    used.add(index)
+                    found = True
+                    break
+            if not found:
+                break
+        if len(order) < 4 or order[0] != order[-1]:
+            return None
+        return [[float(self.points[i][0]), float(self.points[i][1])]
+                for i in order[:-1]]
+
+    # --- files ------------------------------------------------------------
+    def to_dict(self):
+        return {"plane": self.plane,
+                "points": [[float(u), float(v)] for u, v in self.points],
+                "lines": [[int(a), int(b)] for a, b in self.lines],
+                "circles": [{"c": int(c["c"]), "r": float(c["r"])}
+                            for c in self.circles],
+                "constraints": [dict(c) for c in self.constraints],
+                "features": [dict(f) for f in self.features]}
+
+    @classmethod
+    def from_dict(cls, data):
+        sketch = cls("xy")
+        if not isinstance(data, dict):
+            return sketch
+        sketch.plane = str(data.get("plane", "xy"))
+        for point in data.get("points", []):
+            try:
+                sketch.points.append([float(point[0]), float(point[1])])
+            except (TypeError, ValueError, IndexError):
+                continue
+        for line in data.get("lines", []):
+            try:
+                sketch.lines.append([int(line[0]), int(line[1])])
+            except (TypeError, ValueError, IndexError):
+                continue
+        for circle in data.get("circles", []):
+            try:
+                sketch.circles.append({"c": int(circle["c"]),
+                                       "r": max(0.1, float(circle["r"]))})
+            except (TypeError, ValueError, KeyError):
+                continue
+        for constraint in data.get("constraints", []):
+            if isinstance(constraint, dict) and constraint.get("kind"):
+                sketch.constraints.append(dict(constraint))
+        for feature in data.get("features", []):
+            if isinstance(feature, dict):
+                sketch.features.append(dict(feature))
+        saved_points = [[p[0], p[1]] for p in sketch.points]
+        sketch.solve()
+        sketch.points = saved_points
+        return sketch
+
+
+CONSTRAINT_NAMES = {
+    "fixed": "Fixed",
+    "horizontal": "Horizontal",
+    "vertical": "Vertical",
+    "distance": "Distance",
+    "radius": "Radius",
+}
+
+
+def constraint_text(constraint):
+    kind = CONSTRAINT_NAMES.get(constraint.get("kind"), constraint.get("kind"))
+    value = constraint.get("value")
+    if constraint.get("kind") == "fixed":
+        return kind
+    if isinstance(value, (int, float)):
+        return "%s %g mm" % (kind, float(value))
+    return str(kind)
+
+
+def sketch_plane_map(plane):
+    """Sketch (u, v, w) to world (x, y, z) for the three planes."""
+    if plane == "xz":
+        return lambda u, v, w: (u, w, v)
+    if plane == "yz":
+        return lambda u, v, w: (w, u, v)
+    return lambda u, v, w: (u, v, w)
+
+
+def feature_volume(obj):
+    """The volume of a pad or a pocket, in mm3."""
+    try:
+        verts, faces = object_local_mesh(obj)
+        volume = mesh_volume(np.asarray(verts)[np.asarray(faces)])
+    except Exception:
+        return 0.0
+    return volume if volume > 1e-6 else 0.0
+
+
+def mesh_volume(mesh):
+    """The volume inside a closed triangle mesh, in mm3."""
+    if mesh is None or len(mesh) == 0:
+        return 0.0
+    tris = np.asarray(mesh, dtype=float)
+    a = tris[:, 0]
+    b = tris[:, 1] - a
+    c = tris[:, 2] - a
+    return float(abs(np.einsum("ij,ij->i", np.cross(b, c), a).sum()) / 6.0)
+
+
 class Obj3D:
     """One solid or hole. All numbers are millimetres."""
 
@@ -6836,6 +8305,9 @@ class Obj3D:
         self.mesh = None
         self.assembly = None
         self.equal_sides = False
+        self.sketch = None
+        self.pad_source = None
+        self.pad_depth = 0.0
 
     # --- position ---------------------------------------------------------
     def matrix(self):
@@ -6882,6 +8354,9 @@ class Obj3D:
             "mesh": mesh,
             "assembly": self.assembly,
             "equal_sides": bool(self.equal_sides),
+            "sketch": self.sketch.to_dict() if self.sketch is not None else None,
+            "pad_source": self.pad_source,
+            "pad_depth": float(self.pad_depth),
         }
 
     @classmethod
@@ -6921,6 +8396,14 @@ class Obj3D:
         name = data.get("assembly")
         obj.assembly = str(name) if name else None
         obj.equal_sides = bool(data.get("equal_sides", False))
+        if data.get("sketch") is not None:
+            obj.sketch = Sketch2D.from_dict(data.get("sketch"))
+        source = data.get("pad_source")
+        obj.pad_source = str(source) if source else None
+        try:
+            obj.pad_depth = max(0.0, float(data.get("pad_depth", 0.0)))
+        except (TypeError, ValueError):
+            obj.pad_depth = 0.0
         return obj
 
 
@@ -7279,6 +8762,44 @@ def combine_objects(objects, resolution=48):
     return build_solid_mesh(scene, resolution=resolution)
 
 
+class NavCube(QWidget):
+    """The small cube in the corner of the view, as in FreeCAD."""
+
+    def __init__(self, editor, parent):
+        super().__init__(parent)
+        self.editor = editor
+        self.setFixedSize(96, 96)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Press a side to look from that side")
+
+    def faces(self):
+        return (("Top", [(48, 4), (92, 28), (48, 52), (4, 28)], 0.0, 89.0),
+                ("Front", [(4, 30), (46, 54), (46, 94), (4, 70)], 0.0, 0.0),
+                ("Right", [(92, 30), (50, 54), (50, 94), (92, 70)], -90.0, 0.0))
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(QPen(QColor("#3f3f46"), 1))
+        for label, points, _yaw, _pitch in self.faces():
+            polygon = QPolygonF([QPointF(float(x), float(y)) for x, y in points])
+            painter.setBrush(QBrush(QColor("#1f2937")))
+            painter.drawPolygon(polygon)
+            painter.setPen(QPen(QColor("#e5e7eb")))
+            painter.drawText(polygon.boundingRect(), Qt.AlignmentFlag.AlignCenter,
+                             label)
+            painter.setPen(QPen(QColor("#3f3f46"), 1))
+
+    def mousePressEvent(self, event):
+        point = event.position()
+        for label, points, yaw, pitch in self.faces():
+            polygon = QPolygonF([QPointF(float(x), float(y)) for x, y in points])
+            if polygon.containsPoint(point, Qt.FillRule.WindingFill):
+                self.editor.look(yaw, pitch)
+                return
+        self.editor.look(-38.0, 24.0)
+
+
 class Viewport3D(QWidget):
     """A software 3D view: orbit, pan, zoom, flat shading, click to select."""
 
@@ -7395,6 +8916,28 @@ class Viewport3D(QWidget):
             else:
                 painter.setPen(QPen(QColor("#0b0b0e"), 0.6))
             painter.drawPolygon(QPolygonF([QPointF(float(p[0]), float(p[1])) for p in pts]))
+        # Sketches show as green outlines, as they do in FreeCAD.
+        for obj in self.editor.scene.objects:
+            if obj.kind != "sketch" or obj.sketch is None:
+                continue
+            if not scene_object_visible(self.editor.scene, obj):
+                continue
+            outline = obj.sketch.outline()
+            if not outline:
+                continue
+            to_world = sketch_plane_map(obj.sketch.plane)
+            loop = np.array([to_world(u, v, 0.0) for u, v in outline], dtype=float)
+            pts, depth = self.project(loop, eye, right, up, forward)
+            if float(depth.min()) <= 1.01:
+                continue
+            painter.setPen(QPen(QColor("#4ade80"), 2))
+            path = QPainterPath()
+            path.moveTo(float(pts[0][0]), float(pts[0][1]))
+            for point in pts[1:]:
+                path.lineTo(float(point[0]), float(point[1]))
+            path.closeSubpath()
+            painter.drawPath(path)
+
         handle = self.handle_rect()
         if handle is not None:
             painter.setPen(QPen(QColor("#ffffff"), 1))
@@ -7571,117 +9114,343 @@ class ObjectEditor3D(QWidget):
         self._syncing = False
         self.selected_group = None
         self._row_data = []
+        self._row_items = []
         self._drag_start = None
         self._drag_pushed = False
 
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
-        layout.setSpacing(8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSpacing(6)
 
-        left = QVBoxLayout()
-        left.setSpacing(4)
-        title = QLabel("ADD SHAPE")
-        title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
-        left.addWidget(title)
-        grid = QGridLayout()
-        grid.setSpacing(4)
-        for number, (label, kind) in enumerate(SHAPE_KINDS):
-            btn = QPushButton(label)
-            btn.setMinimumWidth(70)
-            btn.clicked.connect(lambda _checked=False, k=kind, l=label: self.add_shape(k, l))
-            grid.addWidget(btn, number // 2, number % 2)
-        left.addLayout(grid)
-        left.addSpacing(8)
-        edit_title = QLabel("EDIT")
-        edit_title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
-        left.addWidget(edit_title)
-        self.btn_undo = QPushButton("Undo")
-        self.btn_undo.clicked.connect(self.undo)
-        left.addWidget(self.btn_undo)
-        self.btn_redo = QPushButton("Redo")
-        self.btn_redo.clicked.connect(self.redo)
-        left.addWidget(self.btn_redo)
-        self.btn_hole = QPushButton("A Hole")
-        self.btn_hole.setCheckable(True)
-        self.btn_hole.setToolTip("A hole cuts away the solids it touches when you export")
-        self.btn_hole.toggled.connect(self._set_hole)
-        left.addWidget(self.btn_hole)
-        self.btn_dup = QPushButton("Duplicate")
-        self.btn_dup.clicked.connect(self.duplicate)
-        left.addWidget(self.btn_dup)
-        self.btn_del = QPushButton("Delete")
-        self.btn_del.clicked.connect(self.delete)
-        left.addWidget(self.btn_del)
-        self.btn_combine = QPushButton("Combine (Cut Holes)")
-        self.btn_combine.setToolTip("Cut the hole shapes out of the solid shapes, "
-                                    "and make one new shape")
-        self.btn_combine.clicked.connect(self.combine_shapes)
-        left.addWidget(self.btn_combine)
-        resize_row = QHBoxLayout()
-        resize_row.addWidget(QLabel("Resize"))
-        self.resize_combo = QComboBox()
-        for text, key in (("All axes", -1), ("X only", 0), ("Y only", 1), ("Z only", 2)):
-            self.resize_combo.addItem(text, key)
-        self.resize_combo.setToolTip("The axis that the green handle changes")
-        resize_row.addWidget(self.resize_combo)
-        left.addLayout(resize_row)
-        left.addSpacing(8)
-        view_title = QLabel("VIEW")
-        view_title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
-        left.addWidget(view_title)
-        for label, slot in (("Front", lambda: self.look(0.0, 0.0)),
-                            ("Top", lambda: self.look(0.0, 89.0)),
-                            ("Side", lambda: self.look(-90.0, 0.0)),
-                            ("3D", lambda: self.look(-38.0, 24.0))):
-            btn = QPushButton(label)
-            btn.clicked.connect(slot)
-            left.addWidget(btn)
-        left.addStretch()
-        layout.addLayout(left)
+        # The combo view holds the model tree and the task panel, as in FreeCAD.
+        self.combo_panel = self._build_combo_view()
 
+        # One toolbar page for each workbench.
+        self.toolbar_stack = QStackedWidget()
+        self.toolbar_pages = {}
+        for name in WORKBENCHES_3D:
+            page = self._build_workbench_toolbars(name)
+            self.toolbar_pages[name] = page
+            self.toolbar_stack.addWidget(page)
+        self.workbench_pages = dict(self.toolbar_pages)
+
+        wb_row = QHBoxLayout()
+        wb_row.setSpacing(6)
+        wb_row.addWidget(QLabel("Workbench:"))
+        self.workbench_combo = QComboBox()
+        for name in WORKBENCHES_3D:
+            self.workbench_combo.addItem(name)
+        self.workbench_combo.setMinimumWidth(160)
+        self.workbench_combo.currentTextChanged.connect(self._set_workbench)
+        wb_row.addWidget(self.workbench_combo)
+        self.workbench_hint = QLabel("")
+        self.workbench_hint.setStyleSheet("color: #a1a1aa;")
+        wb_row.addWidget(self.workbench_hint)
+        wb_row.addStretch()
+
+        outer.addLayout(wb_row)
+        outer.addWidget(self.toolbar_stack)
+        outer.addWidget(self._build_common_toolbars())
+
+        body = QHBoxLayout()
+        body.setSpacing(8)
+        body.addWidget(self.combo_panel)
         self.view = Viewport3D(self)
         self.view.picked.connect(self._picked_shape)
-        layout.addWidget(self.view, stretch=1)
+        self.nav_cube = NavCube(self, self.view)
+        self.nav_cube.show()
+        self.view.installEventFilter(self)
+        body.addWidget(self.view, stretch=1)
+        outer.addLayout(body, stretch=1)
 
-        side = QWidget()
-        right = QVBoxLayout(side)
-        right.setContentsMargins(4, 0, 4, 0)
-        right.setSpacing(5)
-        list_title = QLabel("OBJECTS")
-        list_title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
-        right.addWidget(list_title)
-        self.list = QListWidget()
-        self.list.setMinimumWidth(150)
-        self.list.currentRowChanged.connect(self._list_clicked)
-        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.list.setToolTip("Ctrl+click or Shift+click to pick several shapes, then press Group.")
-        right.addWidget(self.list, stretch=1)
-        self.info = QLabel("")
+        self.info = QLabel("Ready")
         self.info.setStyleSheet("color: #a1a1aa;")
         self.info.setWordWrap(True)
-        right.addWidget(self.info)
+        outer.addWidget(self.info)
 
-        group_box = QGroupBox("ASSEMBLY")
-        group_row = QGridLayout(group_box)
-        group_row.setSpacing(3)
-        self.btn_group = QPushButton("Group")
-        self.btn_group.setToolTip("Put the selected shapes into one named body")
-        self.btn_group.clicked.connect(self.group_shapes)
-        self.btn_ungroup = QPushButton("Ungroup")
-        self.btn_ungroup.clicked.connect(self.ungroup_shapes)
-        self.btn_group_show = QPushButton("Show Group")
+        self.engine_label = QLabel(freecad_status_text())
+        self.engine_label.setStyleSheet("color: #71717a; font-size: 11px;")
+        self.engine_label.setToolTip(
+            "Exact Solid runs FreeCADCmd.exe. The app looks beside itself, "
+            "on the PATH, and in Program Files.")
+        outer.addWidget(self.engine_label)
+
+        self._sketch_shape_changed(0)
+        self._place_nav_cube()
+        self._set_workbench(WORKBENCHES_3D[0])
+        self.refresh()
+
+    # --- the FreeCAD frame -------------------------------------------------
+    def _tool_button(self, label, slot, tip=""):
+        button = QToolButton()
+        button.setText(label)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        button.setAutoRaise(True)
+        if tip:
+            button.setToolTip(tip)
+        button.clicked.connect(lambda _checked=False, fn=slot: fn())
+        return button
+
+    def _scroll_row(self, widget):
+        """Keep a toolbar row inside the window, however narrow it is."""
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(widget)
+        area.setMaximumHeight(widget.sizeHint().height() + 18)
+        return area
+
+    def _toolbar_group(self, title, widgets):
+        box = QGroupBox(title)
+        row = QHBoxLayout(box)
+        row.setContentsMargins(6, 4, 6, 4)
+        row.setSpacing(3)
+        for widget in widgets:
+            row.addWidget(widget)
+        row.addStretch()
+        return box
+
+    def _shape_button(self, label, kind, name):
+        return self._tool_button(
+            label, lambda: self.add_shape(kind, name),
+            "Add a " + name.lower() + " on the working plane")
+
+    def _sketch_button(self, label, shape):
+        def run():
+            index = self.sketch_shape.findData(shape)
+            if index >= 0:
+                self.sketch_shape.setCurrentIndex(index)
+            self.new_sketch()
+        return self._tool_button(label, run, "A sketch with this outline")
+
+    def _build_workbench_toolbars(self, workbench):
+        """The tools of one workbench, named as in FreeCAD."""
+        page = QWidget()
+        column = QVBoxLayout(page)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(4)
+
+        if workbench == "Part Design":
+            self.btn_hole = QToolButton()
+            self.btn_hole.setText("Hole")
+            self.btn_hole.setCheckable(True)
+            self.btn_hole.setToolTip("The shape cuts away the solids it touches")
+            self.btn_hole.toggled.connect(self._set_hole)
+            self.btn_combine = self._tool_button(
+                "Boolean", self.combine_shapes,
+                "Cut the picked shapes out of the first solid and make one new "
+                "shape")
+            helper = self._toolbar_group(
+                "Part Design Helper Features",
+                [self._tool_button("Create Sketch", self.add_sketch,
+                                   "A new sketch on the picked plane"),
+                 self._tool_button("Check Geometry", self.check_geometry,
+                                   "Report the size and the triangle count")])
+            modeling = self._toolbar_group(
+                "Part Design Modeling Features",
+                [self._shape_button("Additive Box", "box", "Box"),
+                 self._shape_button("Additive Cylinder", "cylinder", "Cylinder"),
+                 self._shape_button("Additive Sphere", "sphere", "Sphere"),
+                 self._shape_button("Additive Cone", "cone", "Cone"),
+                 self._shape_button("Additive Torus", "torus", "Torus"),
+                 self._tool_button("Pad", self.pad_sketch,
+                                   "Add material from the picked sketch"),
+                 self._tool_button("Pocket", self.pocket_sketch,
+                                   "Cut material with the picked sketch"),
+                 self._tool_button("Exact Solid", self.exact_solid,
+                                   "Build the exact solid with FreeCAD"),
+                 self._tool_button("Open in FreeCAD", self.open_in_freecad,
+                                   "Edit the model in FreeCAD itself"),
+                 self.btn_hole, self.btn_combine])
+            dress = self._toolbar_group(
+                "Part Design Dress-Up Features",
+                [self._tool_button("Fillet", self._open_dress_up,
+                                   "Round the edges: set the size in the Tasks tab"),
+                 self._tool_button("Chamfer", self._open_dress_up,
+                                   "Cut the edges: set the size in the Tasks tab"),
+                 self._tool_button("Thickness", self._open_dress_up,
+                                   "Hollow the shape: set the wall in the Tasks tab")])
+            column.addWidget(helper)
+            column.addWidget(modeling)
+            column.addWidget(dress)
+        elif workbench == "Sketcher":
+            geometry = self._toolbar_group(
+                "Sketcher Geometries",
+                [self._sketch_button("Create Rectangle", "rect"),
+                 self._sketch_button("Create Circle", "circle"),
+                 self._sketch_button("Create Polygon", "polygon")])
+            equal = QToolButton()
+            equal.setText("Equal Sides")
+            equal.setCheckable(True)
+            equal.setToolTip("Keep the width and the height equal")
+            equal.toggled.connect(self.sketch_equal.setChecked)
+            self.sketch_equal.toggled.connect(equal.setChecked)
+            constraints = self._toolbar_group(
+                "Sketcher Constraints",
+                [equal, self._tool_button("Delete Constraint",
+                                          self.delete_constraint,
+                                          "Remove the picked constraint")])
+            column.addWidget(geometry)
+            column.addWidget(constraints)
+            column.addWidget(self._toolbar_group(
+                "Sketcher Tools",
+                [self._tool_button("Close Sketch", self._open_tasks,
+                                   "Open the sketch numbers")]))
+        else:
+            cut = self._tool_button(
+                "Cut", self.combine_shapes,
+                "Cut the picked shapes out of the first solid")
+            primitives = self._toolbar_group(
+                "Part Primitives",
+                [self._shape_button("Box", "box", "Box"),
+                 self._shape_button("Cylinder", "cylinder", "Cylinder"),
+                 self._shape_button("Sphere", "sphere", "Sphere"),
+                 self._shape_button("Cone", "cone", "Cone"),
+                 self._shape_button("Torus", "torus", "Torus")])
+            column.addWidget(primitives)
+            column.addWidget(self._toolbar_group("Part Booleans", [cut]))
+        column.addStretch()
+        return self._scroll_row(page)
+
+    def _build_common_toolbars(self):
+        """The rows that stay on every workbench: Edit, Body, View and File."""
+        self.btn_undo = self._tool_button("Undo", self.undo, "Step back")
+        self.btn_redo = self._tool_button("Redo", self.redo, "Step forward")
+        self.btn_dup = self._tool_button("Duplicate", self.duplicate)
+        self.btn_del = self._tool_button("Delete", self.delete)
+        self.btn_group = self._tool_button(
+            "Create Body", self.group_shapes,
+            "Put the picked shapes into one named body")
+        self.btn_ungroup = self._tool_button("Ungroup", self.ungroup_shapes)
+        self.btn_group_show = QToolButton()
+        self.btn_group_show.setText("Show Body")
         self.btn_group_show.setCheckable(True)
+        self.btn_group_show.setToolTip("Show or hide the picked body")
         self.btn_group_show.toggled.connect(self._toggle_group_shown)
-        group_row.addWidget(self.btn_group, 0, 0)
-        group_row.addWidget(self.btn_ungroup, 0, 1)
-        group_row.addWidget(self.btn_group_show, 1, 0, 1, 2)
-        right.addWidget(group_box)
+        self.btn_import = self._tool_button(
+            "Import", self.import_stl, "Open an STL or OBJ file")
+        self.btn_export = self._tool_button(
+            "Export STL", self.export_stl, "Save the shapes as an STL file")
+        self.btn_export_obj = self._tool_button(
+            "Export OBJ", self.export_obj, "Save the shapes as an OBJ file")
+        self.btn_clear = self._tool_button("Clear All", self.clear)
+
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(self._toolbar_group(
+            "Edit", [self.btn_undo, self.btn_redo, self.btn_dup, self.btn_del]))
+        layout.addWidget(self._toolbar_group(
+            "Body", [self.btn_group, self.btn_ungroup, self.btn_group_show]))
+        layout.addWidget(self._toolbar_group(
+            "View", [self._tool_button("Fit", self.fit_view),
+                     self._tool_button("Front", lambda: self.look(0.0, 0.0)),
+                     self._tool_button("Top", lambda: self.look(0.0, 89.0)),
+                     self._tool_button("Right", lambda: self.look(-90.0, 0.0)),
+                     self._tool_button("Isometric",
+                                       lambda: self.look(-38.0, 24.0))]))
+        layout.addWidget(self._toolbar_group(
+            "File", [self.btn_import, self.btn_export, self.btn_export_obj,
+                     self.btn_clear]))
+        layout.addStretch()
+        return self._scroll_row(row)
+
+    def eventFilter(self, watched, event):
+        if watched is getattr(self, "view", None) and \
+                event.type() == QEvent.Type.Resize:
+            self._place_nav_cube()
+        return super().eventFilter(watched, event)
+
+    def _place_nav_cube(self):
+        cube = getattr(self, "nav_cube", None)
+        if cube is None:
+            return
+        cube.move(max(6, self.view.width() - cube.width() - 12), 34)
+        cube.raise_()
+
+    def _set_workbench(self, name):
+        page = self.toolbar_pages.get(name)
+        if page is not None:
+            self.toolbar_stack.setCurrentWidget(page)
+        hints = {
+            "Part Design": "Bodies and their features.",
+            "Sketcher": "Sketches on the XY, XZ or YZ plane.",
+            "Part": "Plain shapes and booleans.",
+        }
+        self.workbench_hint.setText(hints.get(name, ""))
+
+    def _open_tasks(self):
+        self.combo_tabs.setCurrentIndex(1)
+
+    def _open_dress_up(self):
+        self.combo_tabs.setCurrentIndex(1)
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick a shape first.")
+            return
+        self.info.setText("Set the dress-up size in the Dress-Up Features box, "
+                          "on the Tasks tab.")
+
+    def _build_combo_view(self):
+        """The left panel of FreeCAD: Model and Tasks on two tabs."""
+        panel = QWidget()
+        panel.setFixedWidth(330)
+        wrap = QVBoxLayout(panel)
+        wrap.setContentsMargins(0, 0, 0, 0)
+        self.combo_tabs = QTabWidget()
+
+        model = QWidget()
+        model_layout = QVBoxLayout(model)
+        model_layout.setContentsMargins(2, 2, 2, 2)
+        split = QSplitter(Qt.Orientation.Vertical)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Labels"])
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setToolTip("Ctrl+click or Shift+click to pick several shapes, "
+                             "then press Create Body.")
+        self.tree.itemSelectionChanged.connect(self._tree_selection_changed)
+        self.tree.itemDoubleClicked.connect(self._tree_double_clicked)
+        split.addWidget(self.tree)
+        self.prop_tabs = QTabWidget()
+        self.prop_data = self._make_prop_table()
+        self.prop_view = self._make_prop_table()
+        self.prop_tabs.addTab(self.prop_data, "Data")
+        self.prop_tabs.addTab(self.prop_view, "View")
+        split.addWidget(self.prop_tabs)
+        split.setSizes([300, 220])
+        model_layout.addWidget(split)
+        self.combo_tabs.addTab(model, "Model")
+        self.combo_tabs.addTab(self._build_tasks_page(), "Tasks")
+        wrap.addWidget(self.combo_tabs)
+        return panel
+
+    def _make_prop_table(self):
+        table = QTableWidget(0, 2)
+        table.setHorizontalHeaderLabels(["Property", "Value"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.horizontalHeader().setStretchLastSection(True)
+        return table
+
+    def _build_tasks_page(self):
+        page = QScrollArea()
+        page.setWidgetResizable(True)
+        page.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        column = QVBoxLayout(inner)
+        column.setContentsMargins(4, 4, 4, 4)
+        column.setSpacing(5)
 
         self.fields = {}
         for group_name, keys, labels, low, high in (
-                ("POSITION (mm)", ("x", "y", "z"), ("X", "Y", "Z"), -500.0, 500.0),
-                ("ROTATE (deg)", ("rx", "ry", "rz"), ("X", "Y", "Z"), -360.0, 360.0),
-                ("SIZE (mm)", ("sx", "sy", "sz"), ("X", "Y", "Z"), 1.0, 500.0)):
+                ("Placement", ("x", "y", "z"), ("X", "Y", "Z"), -500.0, 500.0),
+                ("Angle", ("rx", "ry", "rz"), ("X", "Y", "Z"), -360.0, 360.0),
+                ("Length, Width, Height", ("sx", "sy", "sz"), ("X", "Y", "Z"),
+                 1.0, 500.0)):
             box = QGroupBox(group_name)
             row = QHBoxLayout(box)
             row.setSpacing(3)
@@ -7699,21 +9468,31 @@ class ObjectEditor3D(QWidget):
                 spin.valueChanged.connect(self._field_changed)
                 if key == "z":
                     spin.setToolTip("Height of the bottom of the shape above the "
-                                    "work plane. 0 means it stands on the plane.")
+                                    "working plane. 0 means it stands on the plane.")
                 col.addWidget(tag)
                 col.addWidget(spin)
                 row.addLayout(col)
                 self.fields[key] = spin
-            right.addWidget(box)
+            column.addWidget(box)
 
-        shape_box = QGroupBox("EDGE AND WALL (mm)")
+        resize_row = QHBoxLayout()
+        resize_row.addWidget(QLabel("Handle"))
+        self.resize_combo = QComboBox()
+        for text, key in (("All axes", -1), ("X only", 0), ("Y only", 1),
+                          ("Z only", 2)):
+            self.resize_combo.addItem(text, key)
+        self.resize_combo.setToolTip("The axis that the green handle changes")
+        resize_row.addWidget(self.resize_combo)
+        column.addLayout(resize_row)
+
+        shape_box = QGroupBox("Dress-Up Features")
         shape_form = QGridLayout(shape_box)
         shape_form.setSpacing(3)
         self.mod_fields = {}
         for row_number, (key, label, tip) in enumerate((
                 ("fillet", "Fillet", "Round the edges of a box"),
                 ("chamfer", "Chamfer", "Cut the edges of a box at 45 degrees"),
-                ("shell", "Shell wall", "Hollow the shape, with this wall thickness"),
+                ("shell", "Thickness", "Hollow the shape, with this wall thickness"),
                 ("thread", "Thread pitch", "Add a helical thread to a cylinder"),
                 ("thread_depth", "Thread depth", "How deep the thread ridge is"))):
             tag = QLabel(label)
@@ -7730,9 +9509,9 @@ class ObjectEditor3D(QWidget):
             shape_form.addWidget(tag, row_number, 0)
             shape_form.addWidget(spin, row_number, 1)
             self.mod_fields[key] = spin
-        right.addWidget(shape_box)
+        column.addWidget(shape_box)
 
-        sketch_box = QGroupBox("SKETCH AND EXTRUDE")
+        sketch_box = QGroupBox("Sketch")
         sketch_form = QGridLayout(sketch_box)
         sketch_form.setSpacing(3)
         self.sketch_plane = QComboBox()
@@ -7745,7 +9524,8 @@ class ObjectEditor3D(QWidget):
         self.sketch_sides = QSpinBox()
         self.sketch_sides.setRange(3, 12)
         self.sketch_sides.setValue(6)
-        self.sketch_sides.setToolTip("A regular polygon keeps equal sides and equal angles")
+        self.sketch_sides.setToolTip("A regular polygon keeps equal sides and "
+                                     "equal angles")
         self.sketch_w = QDoubleSpinBox()
         self.sketch_h = QDoubleSpinBox()
         self.sketch_d = QDoubleSpinBox()
@@ -7761,62 +9541,197 @@ class ObjectEditor3D(QWidget):
         self.sketch_shape.currentIndexChanged.connect(self._sketch_shape_changed)
         labels = (("Plane", self.sketch_plane), ("Shape", self.sketch_shape),
                   ("Sides", self.sketch_sides), ("Width", self.sketch_w),
-                  ("Height", self.sketch_h), ("Extrude", self.sketch_d))
+                  ("Height", self.sketch_h), ("Pad", self.sketch_d))
         for row, (text, widget) in enumerate(labels):
             tag = QLabel(text)
             tag.setStyleSheet("color: #a1a1aa;")
             sketch_form.addWidget(tag, row, 0)
             sketch_form.addWidget(widget, row, 1)
-        self.sketch_equal = QCheckBox("Square (equal sides)")
+        self.sketch_equal = QCheckBox("Equal sides")
         self.sketch_equal.setToolTip("Keep the width and the height equal")
         sketch_form.addWidget(self.sketch_equal, len(labels), 0, 1, 2)
-        self.sketch_note = QLabel("Edges stay horizontal and vertical. The size numbers "
-                                  "set the sketch, so it stays exact.")
+        self.sketch_note = QLabel("The edges stay horizontal and vertical. The "
+                                  "numbers set the sketch, so it stays exact.")
         self.sketch_note.setStyleSheet("color: #a1a1aa;")
         self.sketch_note.setWordWrap(True)
         sketch_form.addWidget(self.sketch_note, len(labels) + 1, 0, 1, 2)
-        btn_sketch = QPushButton("Add Sketch")
-        btn_sketch.setObjectName("primary")
-        btn_sketch.clicked.connect(self.add_sketch)
-        sketch_form.addWidget(btn_sketch, len(labels) + 2, 0, 1, 2)
-        right.addWidget(sketch_box)
+        column.addWidget(sketch_box)
+
+        feature_box = QGroupBox("Feature")
+        feature_row = QHBoxLayout(feature_box)
+        feature_row.addWidget(QLabel("Depth"))
+        self.pad_depth_field = QDoubleSpinBox()
+        self.pad_depth_field.setRange(0.5, 500.0)
+        self.pad_depth_field.setDecimals(1)
+        self.pad_depth_field.setKeyboardTracking(False)
+        self.pad_depth_field.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+        self.pad_depth_field.valueChanged.connect(self._pad_depth_changed)
+        feature_row.addWidget(self.pad_depth_field)
+        feature_row.addWidget(self._tool_button("Rebuild", self._rebuild_feature))
+        column.addWidget(feature_box)
+
+        tasks_box = QGroupBox("Sketch Constraints")
+        tasks_column = QVBoxLayout(tasks_box)
+        self.sketch_info = QLabel("No sketch yet. Press Create Sketch.")
+        self.sketch_info.setWordWrap(True)
+        self.sketch_info.setStyleSheet("color: #a1a1aa;")
+        tasks_column.addWidget(self.sketch_info)
+        self.constraint_list = QListWidget()
+        self.constraint_list.setMinimumHeight(90)
+        self.constraint_list.setToolTip("The constraints that hold the sketch. "
+                                        "Pick one and press Delete Constraint.")
+        tasks_column.addWidget(self.constraint_list)
+        task_row = QHBoxLayout()
+        task_row.addWidget(self._tool_button("Line", self.add_loose_line,
+                                             "Add a line to the sketch"))
+        task_row.addWidget(self._tool_button("Pad", self.pad_sketch,
+                                             "Add material from the sketch"))
+        task_row.addWidget(self._tool_button("Pocket", self.pocket_sketch,
+                                             "Cut material with the sketch"))
+        task_row.addWidget(self._tool_button("Delete Constraint",
+                                             self.delete_constraint))
+        tasks_column.addLayout(task_row)
+        column.addWidget(tasks_box)
 
         snap_row = QHBoxLayout()
         snap_row.addWidget(QLabel("Snap"))
         self.snap_combo = QComboBox()
-        for text, value in (("Off", 0.0), ("1 mm", 1.0), ("5 mm", 5.0), ("10 mm", 10.0)):
+        for text, value in (("Off", 0.0), ("1 mm", 1.0), ("5 mm", 5.0),
+                            ("10 mm", 10.0)):
             self.snap_combo.addItem(text, value)
         self.snap_combo.setCurrentIndex(1)
         self.snap_combo.currentIndexChanged.connect(self._snap_changed)
         snap_row.addWidget(self.snap_combo)
-        right.addLayout(snap_row)
+        column.addLayout(snap_row)
+        column.addStretch()
+        page.setWidget(inner)
+        return page
 
-        btn_import = QPushButton("Import STL / OBJ...")
-        btn_import.clicked.connect(self.import_stl)
-        right.addWidget(btn_import)
-        btn_export = QPushButton("Export STL...")
-        btn_export.setObjectName("primary")
-        btn_export.clicked.connect(self.export_stl)
-        right.addWidget(btn_export)
-        btn_export_obj = QPushButton("Export OBJ...")
-        btn_export_obj.setToolTip("Save the shapes as a Wavefront OBJ file")
-        btn_export_obj.clicked.connect(self.export_obj)
-        right.addWidget(btn_export_obj)
-        btn_clear = QPushButton("Clear All")
-        btn_clear.clicked.connect(self.clear)
-        right.addWidget(btn_clear)
+    # --- tree and property view -------------------------------------------
+    def row_count(self):
+        return len(self._row_items)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(side)
-        scroll.setFixedWidth(320)
-        layout.addWidget(scroll)
+    def row_text(self, row):
+        if 0 <= row < len(self._row_items):
+            return self._row_items[row].text(0)
+        return ""
 
-        self._sketch_shape_changed(0)
-        self.refresh()
+    def select_row(self, row):
+        if 0 <= row < len(self._row_items):
+            self.tree.setCurrentItem(self._row_items[row])
 
-    # --- scene in and out -------------------------------------------------
+    def extend_selection(self, row):
+        if 0 <= row < len(self._row_items):
+            self._row_items[row].setSelected(True)
+
+    def selected_rows(self):
+        rows = []
+        for item in self.tree.selectedItems():
+            try:
+                rows.append(self._row_data[self._row_items.index(item)])
+            except ValueError:
+                continue
+        return rows
+
+    def _tree_selection_changed(self):
+        if self._syncing:
+            return
+        items = self.tree.selectedItems()
+        if not items:
+            return
+        marker = items[0].data(0, Qt.ItemDataRole.UserRole)
+        if isinstance(marker, str) and marker.startswith("plane:"):
+            key = marker.split(":", 1)[1]
+            index = self.sketch_plane.findData(key)
+            if index >= 0:
+                self.sketch_plane.setCurrentIndex(index)
+            self.info.setText("%s picked. Press Create Sketch to sketch on it."
+                              % items[0].text(0))
+            return
+        try:
+            row = self._row_items.index(items[0])
+        except ValueError:
+            return
+        self._row_clicked(row)
+
+    def _tree_double_clicked(self, _item, _column):
+        self.combo_tabs.setCurrentIndex(1)
+
+    def _tree_changed_to_sketch(self):
+        obj = self.scene.current()
+        return obj is not None and obj.kind == "sketch"
+
+    def _sync_tree_selection(self):
+        row = self._row_for_selection()
+        if row is None or row >= len(self._row_items):
+            return
+        item = self._row_items[row]
+        if self.tree.currentItem() is item:
+            return
+        self._syncing = True
+        try:
+            self.tree.setCurrentItem(item)
+        finally:
+            self._syncing = False
+
+    def _fill_props(self):
+        for table in (self.prop_data, self.prop_view):
+            table.setRowCount(0)
+        group = self.selected_group
+        obj = self.scene.current()
+        if group is not None:
+            info = self.scene.assemblies.get(group, {})
+            centre = self._group_centre(group)
+            rot = info.get("rot", [0.0, 0.0, 0.0])
+            data = [("Label", group), ("Type", "Body"),
+                    ("Shapes", str(len(self.scene.assembly_members(group)))),
+                    ("Placement.X (mm)", "%.3f" % centre[0]),
+                    ("Placement.Y (mm)", "%.3f" % centre[1]),
+                    ("Placement.Z (mm)", "%.3f" % self._group_bottom(group)),
+                    ("Angle.X (deg)", "%.3f" % float(rot[0])),
+                    ("Angle.Y (deg)", "%.3f" % float(rot[1])),
+                    ("Angle.Z (deg)", "%.3f" % float(rot[2]))]
+            view = [("Visibility",
+                     "true" if info.get("visible", True) else "false")]
+        elif obj is not None:
+            data = [("Label", obj.name),
+                    ("Type", SHAPE_LABELS.get(obj.kind, obj.kind)),
+                    ("Placement.X (mm)", "%.3f" % obj.pos[0]),
+                    ("Placement.Y (mm)", "%.3f" % obj.pos[1]),
+                    ("Placement.Z (mm)", "%.3f" % object_bottom(obj)),
+                    ("Angle.X (deg)", "%.3f" % obj.rot[0]),
+                    ("Angle.Y (deg)", "%.3f" % obj.rot[1]),
+                    ("Angle.Z (deg)", "%.3f" % obj.rot[2]),
+                    ("Length (mm)", "%.3f" % obj.size[0]),
+                    ("Width (mm)", "%.3f" % obj.size[1]),
+                    ("Height (mm)", "%.3f" % obj.size[2]),
+                    ("Body", obj.assembly or "-")]
+            view = [("Visibility", "true" if obj.visible else "false"),
+                    ("Pocket", "true" if obj.hole else "false"),
+                    ("Fillet (mm)", "%g" % obj.fillet),
+                    ("Chamfer (mm)", "%g" % obj.chamfer),
+                    ("Thickness (mm)", "%g" % obj.shell),
+                    ("Thread (mm)", "%g" % obj.thread)]
+        else:
+            return
+        for table, rows in ((self.prop_data, data), (self.prop_view, view)):
+            table.setRowCount(len(rows))
+            for index, (name, value) in enumerate(rows):
+                table.setItem(index, 0, QTableWidgetItem(name))
+                table.setItem(index, 1, QTableWidgetItem(str(value)))
+            table.resizeColumnToContents(0)
+            table.setColumnWidth(0, min(190, table.columnWidth(0)))
+
+    def check_geometry(self):
+        """Report the size and the triangle count of the picked shape."""
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick a shape first.")
+            return
+        self.info.setText("%s: %g x %g x %g mm, %d triangles"
+                          % (obj.name, obj.size[0], obj.size[1], obj.size[2],
+                             len(obj.mesh)))
+
     def set_scene(self, scene):
         self.scene = scene if scene is not None else Scene3D()
         self.view._cache_key = None
@@ -7866,44 +9781,52 @@ class ObjectEditor3D(QWidget):
         self._validate_group()
         self._syncing = True
         try:
-            self.list.clear()
+            self.tree.clear()
             self._row_data = self._scene_rows()
+            self._row_items = []
+            body_item = None
             for kind, value in self._row_data:
                 if kind == "group":
                     shown = self.scene.assemblies.get(value, {}).get("visible", True)
                     count = len(self.scene.assembly_members(value))
-                    item = QListWidgetItem(
-                        f"▸ {value}  ({count}){'   hidden' if not shown else ''}")
-                    item.setData(Qt.ItemDataRole.UserRole, ("group", value))
-                    font = item.font()
+                    item = QTreeWidgetItem([value])
+                    font = item.font(0)
                     font.setBold(True)
-                    item.setFont(font)
-                    item.setBackground(QBrush(QColor("#262636")))
-                    item.setForeground(QBrush(QColor("#c7d2fe")))
-                    item.setToolTip("A named body. Pick it, then the X, Y and Z fields "
-                                    "move every shape in the group.")
-                    self.list.addItem(item)
+                    item.setFont(0, font)
+                    item.setForeground(0, QBrush(QColor("#c7d2fe")))
+                    item.setBackground(0, QBrush(QColor("#262636")))
+                    tip = "A named body with %d shape(s)." % count
+                    if not shown:
+                        tip += " It is hidden."
+                    item.setToolTip(0, tip)
+                    self.tree.addTopLevelItem(item)
+                    origin = QTreeWidgetItem(["Origin"])
+                    origin.setToolTip(0, "The three base planes of this body.")
+                    for plane, key in (("XY_Plane", "xy"), ("XZ_Plane", "xz"),
+                                       ("YZ_Plane", "yz")):
+                        child = QTreeWidgetItem([plane])
+                        child.setData(0, Qt.ItemDataRole.UserRole, "plane:" + key)
+                        child.setToolTip(0, "Pick this plane, then press Create Sketch.")
+                        origin.addChild(child)
+                    item.addChild(origin)
+                    self._row_items.append(item)
+                    body_item = item
                     continue
                 obj = self.scene.objects[value]
-                extras = []
+                item = QTreeWidgetItem([obj.name])
+                item.setToolTip(0, "%s: %g x %g x %g mm"
+                                % (obj.name, obj.size[0], obj.size[1], obj.size[2]))
                 if obj.hole:
-                    extras.append("hole")
-                if obj.fillet > 0:
-                    extras.append(f"fillet {obj.fillet:g}")
-                if obj.chamfer > 0:
-                    extras.append(f"chamfer {obj.chamfer:g}")
-                if obj.shell > 0:
-                    extras.append(f"shell {obj.shell:g}")
-                if obj.thread > 0:
-                    extras.append(f"thread {obj.thread:g}")
-                tail = ", " + ", ".join(extras) if extras else ""
-                text = f"{obj.name}{tail}"
-                item = QListWidgetItem("    " + text if obj.assembly else text)
-                item.setData(Qt.ItemDataRole.UserRole, ("object", value))
-                self.list.addItem(item)
+                    item.setForeground(0, QBrush(QColor("#f87171")))
+                if obj.assembly and body_item is not None:
+                    body_item.addChild(item)
+                else:
+                    self.tree.addTopLevelItem(item)
+                self._row_items.append(item)
+            self.tree.expandAll()
             row = self._row_for_selection()
             if row is not None:
-                self.list.setCurrentRow(row)
+                self.tree.setCurrentItem(self._row_items[row])
         finally:
             self._syncing = False
         self.selection_changed()
@@ -8036,7 +9959,8 @@ class ObjectEditor3D(QWidget):
                 spin.setEnabled(has_object)
             for key in ("x", "y", "z", "rx", "ry", "rz"):
                 self.fields[key].setEnabled(has_object or group is not None)
-            self.btn_hole.setEnabled(has_object)
+            if self.btn_hole is not None:
+                self.btn_hole.setEnabled(has_object)
             self.btn_dup.setEnabled(has_object)
             self.btn_del.setEnabled(has_object)
             self.btn_group.setEnabled(has_object or group is not None)
@@ -8060,7 +9984,8 @@ class ObjectEditor3D(QWidget):
                                   f"around its middle.")
             else:
                 if has_object:
-                    self.btn_hole.setChecked(obj.hole)
+                    if self.btn_hole is not None:
+                        self.btn_hole.setChecked(obj.hole)
                     values = {"x": obj.pos[0], "y": obj.pos[1],
                               "z": object_bottom(obj),
                               "rx": obj.rot[0], "ry": obj.rot[1], "rz": obj.rot[2],
@@ -8080,10 +10005,20 @@ class ObjectEditor3D(QWidget):
                     self.info.setText("Add a shape on the left.")
         finally:
             self._syncing = False
+        self._sync_tree_selection()
+        self._fill_props()
+        if self._tree_changed_to_sketch():
+            self._show_sketch_info()
+        if has_object and obj is not None and obj.pad_source:
+            self._syncing = True
+            try:
+                self.pad_depth_field.setValue(float(obj.pad_depth))
+            finally:
+                self._syncing = False
         self.view.update()
 
     # --- changes ----------------------------------------------------------
-    def _list_clicked(self, row):
+    def _row_clicked(self, row):
         if self._syncing:
             return
         if row < 0 or row >= len(self._row_data):
@@ -8158,8 +10093,7 @@ class ObjectEditor3D(QWidget):
     def group_shapes(self):
         """Put the picked shapes into one named body."""
         picks = []
-        for item in self.list.selectedItems():
-            kind, value = self._row_data[self.list.row(item)]
+        for kind, value in self.selected_rows():
             if kind == "object":
                 picks.append(value)
         if not picks:
@@ -8347,6 +10281,305 @@ class ObjectEditor3D(QWidget):
         self.after_scene_change(True)
         self.app_ref.status_label.setText(f"Added a {label.lower()} to the 3D scene.")
 
+    # --- the FreeCAD engine ------------------------------------------------
+    def exact_solid(self):
+        """Ask FreeCAD for the exact solid of the pads and pockets."""
+        command = find_freecad_cmd()
+        if not command:
+            self.info.setText("FreeCAD is not installed. Get it from freecad.org, "
+                              "or run the installer that carries it.")
+            return None
+        folder = tempfile.mkdtemp(prefix="omp_freecad_")
+        stl_path = os.path.join(folder, "exact.stl")
+        step_path = os.path.join(folder, "exact.step")
+        script = freecad_build_script(self.scene, stl_path, step_path)
+        if script is None:
+            self.info.setText(
+                "Exact Solid sends prism Pads and Pockets to FreeCAD. Make a Pad "
+                "first, or hide the other holes and pads; a Pocket cannot stand alone.")
+            return None
+        script_path = os.path.join(folder, "build.py")
+        with open(script_path, "w", encoding="utf-8") as handle:
+            handle.write(script)
+        argv = (list(command) if isinstance(command, (list, tuple))
+                else [command])
+        # FreeCAD owns its command line, so only the script goes on it.
+        argv = argv + [script_path]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        self.info.setText("FreeCAD is building the exact solid...")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True,
+                                    timeout=280, creationflags=flags)
+        except Exception as exc:
+            self.info.setText("FreeCAD did not start: %s" % exc)
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not os.path.isfile(stl_path):
+            lines = ((result.stdout or "") + (result.stderr or "")).strip().splitlines()
+            tail = lines[-1] if lines else ""
+            self.info.setText("FreeCAD made no solid. " + tail)
+            return None
+        triangles = read_stl_triangles(stl_path)
+        if not triangles:
+            self.info.setText("FreeCAD made a file with no triangles.")
+            return None
+        mesh = np.asarray(triangles, dtype=float)
+        low = mesh.reshape(-1, 3).min(axis=0)
+        high = mesh.reshape(-1, 3).max(axis=0)
+        self.scene.begin()
+        obj = Obj3D("mesh", self.scene.next_name("Exact Solid"))
+        obj.mesh = mesh
+        obj.size = [max(0.1, float(high[i] - low[i])) for i in range(3)]
+        obj.pos = [0.0, 0.0, 0.0]
+        obj.color = "#fbbf24"
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.scene.touch()
+        self.after_scene_change(True)
+        saved_step = ("STEP: %s" % step_path if os.path.isfile(step_path) else "")
+        self.info.setText("%s from FreeCAD: %.1f mm3, %d triangles. %s"
+                          % (obj.name, mesh_volume(mesh), len(mesh), saved_step))
+        return obj
+
+    def open_in_freecad(self):
+        """Save the pads and pockets as a FreeCAD document and open the real FreeCAD."""
+        command = find_freecad_cmd()
+        gui = find_freecad_gui()
+        if not command or not gui:
+            self.info.setText("FreeCAD is not installed. Get it from freecad.org, "
+                              "or run the installer that carries it.")
+            return None
+        if freecad_build_script(self.scene, "", "") is None:
+            self.info.setText(
+                "Open in FreeCAD sends prism Pads and Pockets to FreeCAD. Make a "
+                "Pad first, or hide the other holes and pads; a Pocket cannot stand alone.")
+            return None
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save FreeCAD Document", "exact_model.FCStd",
+            "FreeCAD Document (*.FCStd)")
+        if not path:
+            return None
+        if not path.lower().endswith(".fcstd"):
+            path += ".FCStd"
+        folder = tempfile.mkdtemp(prefix="omp_freecad_doc_")
+        script_path = os.path.join(folder, "make_doc.py")
+        with open(script_path, "w", encoding="utf-8") as handle:
+            handle.write(freecad_document_script(self.scene, path) or "")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        self.info.setText("FreeCAD is writing the document...")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        QApplication.processEvents()
+        try:
+            result = subprocess.run([command, script_path], capture_output=True,
+                                    text=True, timeout=280, creationflags=flags)
+        except Exception as exc:
+            self.info.setText("FreeCAD did not start: %s" % exc)
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not os.path.isfile(path):
+            output = ((result.stdout or "") + (result.stderr or "")).strip()
+            lines = output.splitlines()
+            self.info.setText("FreeCAD saved no document. "
+                              + (lines[-1] if lines else ""))
+            return None
+        try:
+            subprocess.Popen([gui, path])
+        except Exception as exc:
+            self.info.setText("The document is saved, but FreeCAD did not open: %s" % exc)
+            return None
+        self.info.setText("FreeCAD is open with %s. Save it there with File > Save."
+                          % os.path.basename(path))
+        return path
+
+    # --- Sketcher ---------------------------------------------------------
+    def new_sketch(self):
+        """Make a sketch from the numbers and the plane that are picked."""
+        plane = self.sketch_plane.currentData() or "xy"
+        shape = self.sketch_shape.currentData() or "rect"
+        width = float(self.sketch_w.value())
+        height = float(self.sketch_h.value())
+        sketch = Sketch2D(plane)
+        if shape == "circle":
+            sketch.add_circle(width * 0.5)
+        elif shape == "polygon":
+            sketch.add_polygon(self.sketch_sides.value(), width * 0.5)
+        else:
+            sketch.add_rectangle(width, height)
+        sketch.solve()
+        self.scene.begin()
+        obj = Obj3D("sketch", self.scene.next_name("Sketch"))
+        obj.sketch = sketch
+        obj.pos = [0.0, 0.0, 0.0]
+        obj.size = [max(1.0, width), max(1.0, height), 0.0]
+        obj.assembly = None
+        if self.selected_group:
+            obj.assembly = self.selected_group
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.scene.touch()
+        self.selected_group = None
+        self.after_scene_change(True)
+        self._show_sketch_info()
+        self.info.setText("Sketch made. Press Pad to add material, or Pocket to cut it.")
+        return obj
+
+    def _current_sketch(self):
+        obj = self.scene.current()
+        if obj is not None and obj.kind == "sketch" and obj.sketch is not None:
+            return obj
+        for other in reversed(self.scene.objects):
+            if other.kind == "sketch" and other.sketch is not None:
+                return other
+        return None
+
+    def _pad_depth_changed(self, value):
+        if self._syncing:
+            return
+        obj = self.scene.current()
+        if obj is None or not obj.pad_source:
+            return
+        self.scene.begin(merge=True)
+        self.edit_feature_depth(float(value))
+        self.scene.touch()
+        self.after_scene_change(True)
+
+    def _rebuild_feature(self):
+        obj = self.scene.current()
+        if obj is None or not obj.pad_source:
+            self.info.setText("Pick a pad or a pocket first.")
+            return
+        self.scene.begin()
+        self.edit_feature_depth(float(self.pad_depth_field.value()))
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("%s built again: depth %g mm."
+                          % (obj.name, self.pad_depth_field.value()))
+
+    def _show_sketch_info(self):
+        obj = self._current_sketch()
+        self.constraint_list.clear()
+        if obj is None:
+            self.sketch_info.setText("No sketch yet. Press Create Sketch.")
+            return
+        sketch = obj.sketch
+        for constraint in sketch.constraints:
+            item = QListWidgetItem(constraint_text(constraint))
+            item.setToolTip(constraint.get("kind", ""))
+            self.constraint_list.addItem(item)
+        self.sketch_info.setText(
+            "%s: %d point(s), %d line(s), %d constraint(s), %d DoF. "
+            "Error %.1e mm." % (obj.name, len(sketch.points), len(sketch.lines),
+                                len(sketch.constraints), sketch.dof,
+                                sketch.solved_error))
+
+    def delete_constraint(self):
+        obj = self._current_sketch()
+        if obj is None:
+            return
+        row = self.constraint_list.currentRow()
+        if row < 0:
+            self.info.setText("Pick a constraint in the list first.")
+            return
+        self.scene.begin()
+        obj.sketch.delete_constraint(row)
+        obj.sketch.solve()
+        self.scene.touch()
+        self.after_scene_change(True)
+        self._show_sketch_info()
+
+    def add_loose_line(self):
+        obj = self._current_sketch()
+        if obj is None:
+            obj = self.new_sketch()
+        self.scene.begin()
+        size = max(5.0, float(self.sketch_w.value()) * 0.5)
+        obj.sketch.add_loose_line(size, 0.0, size, size)
+        obj.sketch.solve()
+        self.scene.touch()
+        self.after_scene_change(True)
+        self._show_sketch_info()
+
+    def sketch_feature(self, sketch_obj, depth, cut, obj=None):
+        """A Pad or a Pocket from a sketch, as a prism on the sketch plane."""
+        outline = sketch_obj.sketch.outline()
+        if not outline:
+            return None
+        points = np.asarray(outline, dtype=float)
+        centre = points.mean(axis=0)
+        low, high = points.min(axis=0), points.max(axis=0)
+        plane = sketch_obj.sketch.plane
+        to_world = sketch_plane_map(plane)
+        base = to_world(float(centre[0]), float(centre[1]), 0.0)
+        normal = {"xy": (0.0, 0.0, 1.0), "xz": (0.0, 1.0, 0.0),
+                  "yz": (1.0, 0.0, 0.0)}.get(plane, (0.0, 0.0, 1.0))
+        rotation = {"xy": [0.0, 0.0, 0.0], "xz": [90.0, 0.0, 0.0],
+                    "yz": [0.0, 90.0, 0.0]}.get(plane, [0.0, 0.0, 0.0])
+        if obj is None:
+            obj = Obj3D("prism", self.scene.next_name("Pocket" if cut else "Pad"))
+            self.scene.objects.append(obj)
+            self.scene.selected = len(self.scene.objects) - 1
+        obj.profile = [(float(x - centre[0]), float(y - centre[1]))
+                       for x, y in points]
+        obj.size = [max(0.1, float(high[0] - low[0])),
+                    max(0.1, float(high[1] - low[1])), max(0.1, float(depth))]
+        obj.rot = rotation
+        obj.pos = [float(base[i] + normal[i] * float(depth) * 0.5)
+                   for i in range(3)]
+        obj.hole = bool(cut)
+        obj.color = "#f87171" if cut else SHAPE_COLORS.get("prism", "#fbbf24")
+        obj.assembly = sketch_obj.assembly
+        obj.pad_source = sketch_obj.name
+        obj.pad_depth = float(depth)
+        return obj
+
+    def _make_feature(self, cut):
+        sketch_obj = self._current_sketch()
+        if sketch_obj is None:
+            self.info.setText("Make a sketch first.")
+            return None
+        if not sketch_obj.sketch.outline():
+            self.info.setText("The sketch has no closed outline to use.")
+            return None
+        depth = float(self.sketch_d.value())
+        self.scene.begin()
+        obj = self.sketch_feature(sketch_obj, depth, cut)
+        if obj is None:
+            self.scene.undo_stack.pop()
+            return None
+        sketch_obj.sketch.features.append(
+            {"kind": "pocket" if cut else "pad", "name": obj.name,
+             "depth": depth})
+        self.scene.touch()
+        self.selected_group = None
+        self.after_scene_change(True)
+        self.info.setText("%s made: %.1f mm3, depth %g mm."
+                          % (obj.name, feature_volume(obj), depth))
+        return obj
+
+    def pad_sketch(self):
+        return self._make_feature(False)
+
+    def pocket_sketch(self):
+        return self._make_feature(True)
+
+    def edit_feature_depth(self, value):
+        """Change the depth of the picked pad or pocket and build it again."""
+        obj = self.scene.current()
+        if obj is None or not obj.pad_source:
+            return
+        source = next((o for o in self.scene.objects
+                       if o.name == obj.pad_source and o.kind == "sketch"), None)
+        if source is None or not source.sketch.outline():
+            self.info.setText("The sketch of this feature is gone.")
+            return
+        self.sketch_feature(source, float(value), obj.hole, obj=obj)
+        for record in source.sketch.features:
+            if record.get("name") == obj.name:
+                record["depth"] = float(value)
     def add_sketch(self):
         plane = self.sketch_plane.currentData()
         shape = self.sketch_shape.currentData()
@@ -8396,8 +10629,7 @@ class ObjectEditor3D(QWidget):
     def combine_shapes(self):
         """Cut the hole shapes out of the solids, and make one new shape."""
         picks = []
-        for item in self.list.selectedItems():
-            kind, value = self._row_data[self.list.row(item)]
+        for kind, value in self.selected_rows():
             if kind == "object":
                 picks.append(value)
         if not picks:
@@ -8879,6 +11111,10 @@ HELP_SECTIONS = [
      "The Convert menu holds the tools that work on whole files.",
      [
          ("Image Converter", "PNG, JPEG, WebP, TIFF, BMP, GIF, ICO, TGA, PPM or PDF."),
+         ("Audio Converter", "MP3, WAV, FLAC, OGG, Opus, M4A, ALAC, AIFF, WMA or AC3. "
+                             "It also cuts the file, changes the speed, the level, "
+                             "the fades, the tone, the channels and the tags. "
+                             "Ctrl+Shift+A."),
          ("Image to 3D Object", "Builds a simple 3D object from the light and dark of the picture."),
          ("Video Style Converter", "Applies a look to a video and writes a new file."),
          ("Video Mode", "Opens a video as frames you can edit."),
@@ -8900,6 +11136,7 @@ HELP_SECTIONS = [
          ("Reset Tool Layout", "Goes back to the default tools."),
          ("New Project Tab", "A second picture in the same window. Copy and paste works between tabs."),
          ("Ctrl+Alt+I / Ctrl+Alt+C", "Image Size and Canvas Size."),
+         ("Speed and Memory", "View > Speed and Memory picks Fast, Balanced or Best quality for the preview. On first start the app picks a fit for the computer: Fast on a small one. Fast uses less memory, Best quality uses more. Image maths gets every CPU core, and the graphics card through OpenCL when the driver has it. The optional PyTorch library lets a graphics card that PyTorch supports do the tone and colour steps; install it with: pip install torch"),
          ("Mode menu", "Animation, Video Mode and the 3D Object Editor live in the Mode menu."),
          ("3D Object Editor", "Mode menu. A new tab for 3D shapes, holes and STL or OBJ export."),
          ("3D Assemblies", "Ctrl+click the shapes in OBJECTS, press Group and type a name. The group row moves every shape with X, Y and Z. Show Group hides or shows the body. Groups save in the project."),
@@ -8913,6 +11150,79 @@ HELP_SECTIONS = [
          ("3D Position Z", "Z is the height of the bottom of the shape above the work plane. Z = 0 stands the shape on the plane. X = 0 and Y = 0 are the middle of the plane."),
      ]),
 ]
+
+
+class PerformanceDialog(QDialog):
+    """Pick how much memory and computer power the preview may use."""
+
+    def __init__(self, mode, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Speed and Memory")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+        if ENGINE_INFO["gpu"]:
+            gpu_text = "OpenCL is on."
+        else:
+            gpu_text = "No OpenCL driver was found."
+        memory_text = f"Memory: {RAM_GB:g} GB." if RAM_GB else ""
+        info = QLabel(f"CPU cores in use: {ENGINE_INFO['cores']}. {memory_text} "
+                      f"{gpu_text}")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        box = QGroupBox("Preview")
+        column = QVBoxLayout(box)
+        self.buttons = []
+        group = QButtonGroup(self)
+        for label, key, base_cap, zoom_cap in PERFORMANCE_MODES:
+            radio = QRadioButton(
+                f"{label}  \u2014  up to {base_cap // 1_000_000} million pixels, "
+                f"{zoom_cap // 1_000_000} million when you zoom in")
+            radio.setChecked(key == mode)
+            radio.setProperty("mode", key)
+            group.addButton(radio)
+            column.addWidget(radio)
+            self.buttons.append(radio)
+        layout.addWidget(box)
+        card_box = QGroupBox("Graphics card")
+        card_column = QVBoxLayout(card_box)
+        if GPU_INFO["torch"] is None:
+            card_text = ("PyTorch is not installed, so the CPU does all the work. "
+                         "Install it with: pip install torch")
+        elif GPU_INFO["ready"]:
+            card_text = (f"Card: {GPU_INFO['name']} (PyTorch "
+                         f"{GPU_INFO['version']}).")
+        else:
+            card_text = (f"PyTorch {GPU_INFO['version']} found no graphics card "
+                         "it can use, so the CPU does all the work.")
+        card_label = QLabel(card_text)
+        card_label.setWordWrap(True)
+        card_column.addWidget(card_label)
+        self.gpu_check = QCheckBox("Use the graphics card for the tone and colour steps")
+        self.gpu_check.setChecked(bool(GPU_COLOUR_ON["on"]))
+        self.gpu_check.setEnabled(bool(GPU_INFO["ready"]))
+        card_column.addWidget(self.gpu_check)
+        layout.addWidget(card_box)
+        note = QLabel("Fast uses less memory and is best on a big picture or a small "
+                      "computer. Best quality uses more memory and shows a sharper "
+                      "picture. The app keeps your choice.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def chosen(self):
+        for radio in self.buttons:
+            if radio.isChecked():
+                return str(radio.property("mode"))
+        return DEFAULT_PERFORMANCE
+
+    def gpu_wanted(self):
+        return bool(self.gpu_check.isChecked() and GPU_INFO["ready"])
 
 
 class HelpGuideDialog(QDialog):
@@ -9590,6 +11900,7 @@ class DocumentState:
         self.path_points = []
         self.kind = "image"
         self.scene = None
+        self.audio = None
 
     def title(self):
         name = self.doc_name or "Untitled"
@@ -9624,11 +11935,1653 @@ class LayerListWidget(QListWidget):
         super().mousePressEvent(event)
 
 
+# ---------------------------------------------------------------------------
+# Audio editor
+# ---------------------------------------------------------------------------
+AUDIO_OPEN_FILTER = ("Sound files (*.wav *.mp3 *.flac *.ogg *.opus *.m4a *.aac "
+                     "*.aiff *.aif *.wma *.mp4 *.mov *.mkv *.webm);;All Files (*)")
+AUDIO_SAVE_TYPES = (("WAV (no compression)", ".wav"), ("MP3", ".mp3"),
+                    ("FLAC (lossless)", ".flac"), ("OGG Vorbis", ".ogg"),
+                    ("M4A (AAC)", ".m4a"))
+_AUDIO_CLIP = {"data": None, "rate": 44100}
+
+
+def fmt_clock(seconds, decimals=2):
+    """A time as minutes:seconds, for the ruler and the transport."""
+    seconds = max(0.0, float(seconds))
+    minutes = int(seconds // 60)
+    rest = seconds - minutes * 60
+    text = f"{rest:.{decimals}f}"
+    if len(text.split(".")[0]) < 2:
+        text = "0" + text
+    return f"{minutes}:{text}"
+
+
+def _read_wav(path):
+    """Read a PCM wave file. Returns (float32 samples shaped frames x channels, rate)."""
+    import wave
+    with wave.open(path, "rb") as handle:
+        channels = handle.getnchannels()
+        width = handle.getsampwidth()
+        rate = handle.getframerate()
+        raw = handle.readframes(handle.getnframes())
+    if width == 1:
+        data = (np.frombuffer(raw, np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif width == 2:
+        data = np.frombuffer(raw, "<i2").astype(np.float32) / 32768.0
+    elif width == 3:
+        bytes3 = np.frombuffer(raw, np.uint8).reshape(-1, 3).astype(np.int32)
+        value = bytes3[:, 0] | (bytes3[:, 1] << 8) | (bytes3[:, 2] << 16)
+        value = np.where(value >= (1 << 23), value - (1 << 24), value)
+        data = value.astype(np.float32) / float(1 << 23)
+    elif width == 4:
+        data = np.frombuffer(raw, "<i4").astype(np.float32) / 2147483648.0
+    else:
+        raise RuntimeError("This wave file uses a sample size the editor cannot read.")
+    if channels < 1:
+        channels = 1
+    data = data.reshape(-1, channels)
+    return np.ascontiguousarray(data, dtype=np.float32), int(rate)
+
+
+def write_wav(path, data, rate):
+    """Write samples as a 16 bit PCM wave file."""
+    import wave
+    data = np.asarray(data, dtype=np.float32)
+    if data.ndim == 1:
+        data = data[:, None]
+    pcm = (np.clip(data, -1.0, 1.0) * 32767.0).astype("<i2")
+    with wave.open(path, "wb") as handle:
+        handle.setnchannels(max(1, int(data.shape[1])))
+        handle.setsampwidth(2)
+        handle.setframerate(max(1, int(rate)))
+        handle.writeframes(pcm.tobytes())
+
+
+def read_audio_file(path):
+    """Read any sound file ffmpeg knows. Returns (samples, rate)."""
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        temp_dir = tempfile.mkdtemp(prefix="omnipixel_audio_")
+        out = os.path.join(temp_dir, "decode.wav")
+        try:
+            run = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                 "-i", path, "-vn", "-acodec", "pcm_s16le", out],
+                capture_output=True, text=True, timeout=3600)
+            if run.returncode == 0 and os.path.isfile(out):
+                return _read_wav(out)
+            lines = [line for line in (run.stderr or "").splitlines() if line.strip()]
+            raise RuntimeError(lines[-1] if lines else "ffmpeg could not read this file")
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+    return _read_wav(path)
+
+
+def export_audio_file(path, data, rate):
+    """Write the samples to a file. Non-wave types go through ffmpeg."""
+    ffmpeg = find_ffmpeg()
+    ext = os.path.splitext(path)[1].lower()
+    if not ffmpeg or ext == ".wav":
+        write_wav(path, data, rate)
+        return
+    temp_dir = tempfile.mkdtemp(prefix="omnipixel_export_")
+    source = os.path.join(temp_dir, "source.wav")
+    try:
+        write_wav(source, data, rate)
+        run = subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-i", source, "-vn", "-b:a", "192k", path],
+            capture_output=True, text=True, timeout=3600)
+        if run.returncode != 0:
+            lines = [line for line in (run.stderr or "").splitlines() if line.strip()]
+            raise RuntimeError(lines[-1] if lines else "ffmpeg could not write this file")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def audio_gain(data, db):
+    return (data * float(10.0 ** (db / 20.0))).astype(np.float32)
+
+
+def audio_normalize(data, peak=0.98):
+    top = float(np.max(np.abs(data))) if data.size else 0.0
+    if top <= 1e-9:
+        return data.copy()
+    return (data * (peak / top)).astype(np.float32)
+
+
+def audio_fade(data, rate, seconds, fade_in=True):
+    count = min(len(data), max(1, int(rate * max(0.001, seconds))))
+    if count < 1:
+        return data.copy()
+    ramp = np.linspace(0.0, 1.0, count, dtype=np.float32) ** 2
+    out = data.astype(np.float32, copy=True)
+    if fade_in:
+        out[:count] *= ramp[:, None]
+    else:
+        out[-count:] *= ramp[::-1, None]
+    return out
+
+
+def audio_shape_fft(data, rate, shaper):
+    """Change the loudness of each pitch band with a smooth curve."""
+    total = len(data)
+    if total < 8:
+        return data.copy()
+    freqs = np.fft.rfftfreq(total, 1.0 / max(1, rate))
+    curve = np.asarray(shaper(freqs), dtype=np.float32)
+    out = np.empty_like(data)
+    for channel in range(data.shape[1]):
+        spectrum = np.fft.rfft(data[:, channel].astype(np.float64))
+        out[:, channel] = np.fft.irfft(spectrum * curve, total)
+    return out.astype(np.float32)
+
+
+def _lowpass_curve(cutoff, order=4.0):
+    cutoff = max(10.0, float(cutoff))
+    return lambda f: 1.0 / np.sqrt(1.0 + (f / cutoff) ** (2.0 * order))
+
+
+def _highpass_curve(cutoff, order=4.0):
+    cutoff = max(10.0, float(cutoff))
+    return lambda f: 1.0 / np.sqrt(1.0 + (cutoff / np.maximum(f, 0.01)) ** (2.0 * order))
+
+
+def _shelf_curve(freq, db, high=True, width=0.6):
+    freq = max(20.0, float(freq))
+    amount = float(10.0 ** (db / 20.0))
+
+    def curve(f):
+        place = np.clip((np.log10(np.maximum(f, 1.0)) - np.log10(freq)) / width,
+                        -1.0, 1.0)
+        weight = (place + 1.0) * 0.5 if high else (1.0 - place) * 0.5
+        return 1.0 + (amount - 1.0) * weight
+    return curve
+
+
+def _smooth_envelope(data, rate, window=0.02, hold=0.01):
+    """A loudness envelope of the loudest channel."""
+    mono = np.max(np.abs(data), axis=1) if data.ndim > 1 else np.abs(data)
+    step = max(1, int(rate * hold))
+    pad = (-len(mono)) % step
+    folded = np.pad(mono, (0, pad)).reshape(-1, step).mean(axis=1)
+    held = np.repeat(folded, step)[:len(mono)]
+    size = max(1, int(rate * window))
+    return np.convolve(held, np.ones(size, dtype=np.float32) / size, mode="same")
+
+
+def audio_noise_gate(data, rate, threshold_db):
+    threshold = float(10.0 ** (threshold_db / 20.0))
+    envelope = _smooth_envelope(data, rate)
+    knee = max(threshold * 0.5, 1e-6)
+    gain = np.clip((envelope - knee) / knee, 0.0, 1.0)
+    gain = np.convolve(gain, np.ones(max(1, int(rate * 0.03)), dtype=np.float32) /
+                       max(1, int(rate * 0.03)), mode="same")
+    return (data * gain[:, None]).astype(np.float32)
+
+
+def audio_compress(data, rate, threshold_db, ratio):
+    threshold = float(10.0 ** (threshold_db / 20.0))
+    ratio = max(1.0, float(ratio))
+    envelope = _smooth_envelope(data, rate, window=0.03, hold=0.005)
+    gain = np.where(envelope > threshold,
+                    (threshold / np.maximum(envelope, 1e-9)) ** (1.0 - 1.0 / ratio),
+                    1.0)
+    return (data * np.clip(gain, 0.0, 1.0)[:, None]).astype(np.float32)
+
+
+def audio_echo(data, rate, delay_s, feedback, mix):
+    out = data.astype(np.float32, copy=True)
+    delay = max(1, int(rate * max(0.001, delay_s)))
+    feedback = max(0.0, min(0.95, float(feedback)))
+    mix = max(0.0, min(1.0, float(mix)))
+    for tap in range(1, 6):
+        step = delay * tap
+        if step >= len(data):
+            break
+        out[step:] += data[:-step] * (feedback ** (tap - 1)) * mix
+    return out
+
+
+def audio_reverb(data, rate, mix, decay=0.5):
+    out = data.astype(np.float32, copy=True)
+    mix = max(0.0, min(1.0, float(mix)))
+    for milliseconds, level in ((23, 0.55), (37, 0.42), (53, 0.32),
+                                (79, 0.22), (113, 0.14)):
+        step = max(1, int(rate * milliseconds / 1000.0))
+        if step >= len(data):
+            continue
+        out[step:] += data[:-step] * mix * level * decay
+    return out
+
+
+def audio_change_speed(data, factor):
+    """Make the sound faster or slower. The pitch changes with the speed."""
+    factor = max(0.25, min(4.0, float(factor)))
+    if abs(factor - 1.0) < 1e-6 or len(data) < 2:
+        return data.copy()
+    new_len = max(1, int(round(len(data) / factor)))
+    place = np.linspace(0.0, len(data) - 1.0, new_len)
+    out = np.empty((new_len, data.shape[1]), dtype=np.float32)
+    for channel in range(data.shape[1]):
+        out[:, channel] = np.interp(place, np.arange(len(data), dtype=np.float32),
+                                    data[:, channel]).astype(np.float32)
+    return out
+
+
+class AudioWaveform(QWidget):
+    """The sound on screen: a time ruler, the wave shape, the selection and the playhead."""
+
+    RULER = 22
+
+    def __init__(self, editor):
+        super().__init__()
+        self.editor = editor
+        self.setMinimumHeight(220)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setToolTip("Drag to select part of the sound. Click to move the playhead. "
+                        "Use the wheel to zoom, and the middle button to move the view.")
+        self._anchor = None
+        self._pan_x = None
+        self._pan_start = 0
+
+    # --- mapping --------------------------------------------------------
+    def _sample_at(self, x):
+        width = max(1, self.width())
+        ed = self.editor
+        return int(ed.view_start + max(0.0, min(float(width), float(x))) /
+                   width * ed.view_span)
+
+    def _x_of(self, sample):
+        width = max(1, self.width())
+        return (sample - self.editor.view_start) / max(1, self.editor.view_span) * width
+
+    # --- painting -------------------------------------------------------
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        width, height = self.width(), self.height()
+        painter.fillRect(self.rect(), QColor("#101012"))
+        ed = self.editor
+        painter.setPen(QColor("#3f3f46"))
+        painter.drawLine(0, self.RULER, width, self.RULER)
+        if ed.data is None or len(ed.data) == 0:
+            painter.setPen(QColor("#71717a"))
+            font = QFont("Segoe UI", 11)
+            painter.setFont(font)
+            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
+                             "No sound open.\nClick Open Sound to choose a file.")
+            return
+        total = len(ed.data)
+        channels = ed.data.shape[1]
+        span = max(1, ed.view_span)
+        start = max(0, int(ed.view_start))
+
+        # Time ruler. Pick a step that leaves room for each label.
+        per_pixel = span / max(1, width)
+        step = next((candidate for candidate in
+                     (0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10,
+                      15, 30, 60, 120, 300, 600, 1800)
+                     if candidate / per_pixel >= 86), 3600)
+        first = int(start / ed.rate / step) * step
+        last = (start + span) / ed.rate + step
+        painter.setFont(QFont("Segoe UI", 8))
+        mark = first
+        while mark <= last:
+            x = (mark * ed.rate - start) / span * width
+            if -40 <= x <= width + 40:
+                painter.setPen(QColor("#3f3f46"))
+                painter.drawLine(int(x), self.RULER - 4, int(x), self.RULER)
+                painter.setPen(QColor("#a1a1aa"))
+                painter.drawText(int(x) + 3, self.RULER - 7,
+                                 fmt_clock(mark, 3 if step < 1 else 0))
+            mark += step
+
+        # Selection.
+        begin, end = ed.sel
+        if end > begin:
+            x1, x2 = self._x_of(begin), self._x_of(end)
+            painter.fillRect(QRectF(x1, self.RULER, max(1.0, x2 - x1),
+                                    height - self.RULER),
+                             QColor(34, 211, 238, 42))
+            painter.setPen(QPen(QColor("#22d3ee"), 1))
+            painter.drawLine(QPointF(x1, self.RULER), QPointF(x1, height))
+            painter.drawLine(QPointF(x2, self.RULER), QPointF(x2, height))
+
+        # Wave shape, one lane for each channel.
+        lane_h = (height - self.RULER - 6) / max(1, channels)
+        columns = max(1, min(width, 2600))
+        for channel in range(channels):
+            top = self.RULER + channel * lane_h
+            middle = top + lane_h / 2.0
+            painter.setPen(QColor("#27272a"))
+            painter.drawLine(0, int(middle), width, int(middle))
+            painter.setPen(QPen(QColor("#38bdf8" if channel == 0 else "#4ade80"), 1))
+            amplitude = (lane_h / 2.0 - 4.0) * ed.view_gain
+            for column in range(columns):
+                s0 = start + int(column * span / columns)
+                s1 = start + int((column + 1) * span / columns)
+                s0 = max(0, min(total - 1, s0))
+                s1 = max(s0 + 1, min(total, s1))
+                piece = ed.data[s0:s1, channel]
+                if piece.size == 0:
+                    continue
+                low = float(np.min(piece)) * amplitude
+                high = float(np.max(piece)) * amplitude
+                x = column * width / columns
+                painter.drawLine(QPointF(x, middle - high), QPointF(x, middle - low))
+            label = "L" if channel == 0 else ("R" if channel == 1 else f"C{channel + 1}")
+            painter.setPen(QColor("#52525b"))
+            painter.drawText(6, int(top) + 12, label)
+
+        # Playhead.
+        x = self._x_of(ed.playhead)
+        if -2 <= x <= width + 2:
+            painter.setPen(QPen(QColor("#f43f5e"), 1.6))
+            painter.drawLine(QPointF(x, self.RULER - 10), QPointF(x, height))
+            painter.setBrush(QColor("#f43f5e"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawPolygon(QPolygonF([QPointF(x - 5, self.RULER - 11),
+                                           QPointF(x + 5, self.RULER - 11),
+                                           QPointF(x, self.RULER - 3)]))
+
+    # --- mouse ----------------------------------------------------------
+    def mousePressEvent(self, event):
+        ed = self.editor
+        if ed.data is None:
+            return
+        position = event.position().x()
+        sample = self._sample_at(position)
+        if event.button() == Qt.MouseButton.MiddleButton:
+            self._pan_x = position
+            self._pan_start = ed.view_start
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self._menu(event)
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
+            if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                    and ed.sel[1] > ed.sel[0]):
+                self._anchor = ed.sel[0]
+            else:
+                self._anchor = sample
+                ed.set_playhead(sample)
+                ed.set_selection(sample, sample)
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        ed = self.editor
+        if ed.data is None:
+            return
+        if self._anchor is not None:
+            sample = self._sample_at(event.position().x())
+            ed.set_selection(min(self._anchor, sample), max(self._anchor, sample))
+            self.update()
+            return
+        if self._pan_x is not None:
+            shift = int((self._pan_x - event.position().x()) *
+                        ed.view_span / max(1, self.width()))
+            ed.view_start = self._pan_start + shift
+            ed.clamp_view()
+            self.update()
+            ed.sync_info()
+
+    def mouseReleaseEvent(self, _event):
+        self._anchor = None
+        self._pan_x = None
+
+    def mouseDoubleClickEvent(self, _event):
+        self.editor.select_all()
+
+    def wheelEvent(self, event):
+        if self.editor.data is None:
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        self.editor.zoom_at(event.position().x(), 1 / 1.25 if delta > 0 else 1.25)
+
+    def _menu(self, event):
+        ed = self.editor
+        menu = QMenu(self)
+        menu.addAction("Select All", ed.select_all)
+        menu.addAction("Clear Selection", ed.clear_selection)
+        menu.addAction("Play / Pause", ed.toggle_play)
+        menu.addAction("Stop", ed.stop)
+        menu.addSeparator()
+        menu.addAction("Zoom In", lambda: ed.zoom_at(self.width() / 2, 1 / 1.5))
+        menu.addAction("Zoom Out", lambda: ed.zoom_at(self.width() / 2, 1.5))
+        menu.addAction("Fit the Whole Sound", ed.fit_view)
+        menu.exec(event.globalPosition().toPoint())
+        menu.deleteLater()
+
+    def event(self, event):
+        """Keep the editor keys when a menu shortcut uses the same keys."""
+        if event.type() == QEvent.Type.ShortcutOverride and self.editor.data is not None:
+            control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+            key = event.key()
+            if key in (Qt.Key.Key_Space, Qt.Key.Key_Delete, Qt.Key.Key_Home,
+                       Qt.Key.Key_End, Qt.Key.Key_Left, Qt.Key.Key_Right):
+                event.accept()
+                return True
+            if control and key in (Qt.Key.Key_A, Qt.Key.Key_C, Qt.Key.Key_X,
+                                   Qt.Key.Key_V, Qt.Key.Key_Z, Qt.Key.Key_Y):
+                event.accept()
+                return True
+        return super().event(event)
+
+    def keyPressEvent(self, event):
+        if not self.editor.handle_key(event):
+            super().keyPressEvent(event)
+
+
+class AudioSpectrum(QWidget):
+    """A small analyzer: the loudness of each pitch band in the part on screen."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(84)
+        self.setMaximumHeight(104)
+        self.setToolTip("How loud each pitch band is in the part of the sound on screen.")
+        self.bars = np.zeros(40, dtype=np.float32)
+
+    def set_audio(self, samples, rate):
+        if samples is None or len(samples) < 64 or rate <= 0:
+            self.bars = np.zeros(40, dtype=np.float32)
+            self.update()
+            return
+        block = np.asarray(samples[:65536], dtype=np.float64)
+        if block.ndim > 1:
+            block = block.mean(axis=1)
+        block = block * np.hanning(len(block))
+        spectrum = np.abs(np.fft.rfft(block))
+        freqs = np.fft.rfftfreq(len(block), 1.0 / max(1, rate))
+        edges = np.geomspace(30.0, max(40.0, min(16000.0, rate / 2.0)), 41)
+        bars = np.zeros(40, dtype=np.float32)
+        for index in range(40):
+            part = spectrum[(freqs >= edges[index]) & (freqs < edges[index + 1])]
+            bars[index] = float(part.mean()) if part.size else 0.0
+        level = 20.0 * np.log10(bars + 1e-9)
+        self.bars = np.clip((level + 62.0) / 72.0, 0.0, 1.0).astype(np.float32)
+        self.update()
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#111113"))
+        width, height = self.width(), self.height()
+        count = len(self.bars)
+        gap = 2.0
+        bar_width = max(1.0, (width - gap * count) / count)
+        gradient = QLinearGradient(0, height, 0, 0)
+        gradient.setColorAt(0.0, QColor("#0369a1"))
+        gradient.setColorAt(0.6, QColor("#22d3ee"))
+        gradient.setColorAt(1.0, QColor("#f472b6"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(gradient))
+        for index, value in enumerate(self.bars):
+            x = index * (bar_width + gap)
+            painter.drawRect(QRectF(x, height - height * float(value), bar_width,
+                                    height * float(value)))
+
+
+class AudioEditor(QWidget):
+    """A whole sound studio in one tab: wave view, transport, tools and effects."""
+
+    def __init__(self, app_ref=None):
+        super().__init__()
+        self.app = app_ref
+        self.data = None
+        self.rate = 44100
+        self.path = None
+        self.name = "Audio"
+        self.sel = (0, 0)
+        self.playhead = 0
+        self.view_start = 0
+        self.view_span = 44100 * 5
+        self.view_gain = 1.0
+        self.undo_stack = []
+        self.redo_stack = []
+        self.dirty = False
+        self.loop = False
+        self.volume = 80
+        self._player = None
+        self._out = None
+        self._play_origin = 0
+        self._play_end = 0
+        self._looping = False
+        self._pending_seek = None
+        self._temp_dir = None
+        self._play_file = None
+        self._timer = QTimer(self)
+        self._timer.setInterval(40)
+        self._timer.timeout.connect(self._tick)
+        self._needs_audio = []
+        # The sound tools must not make the picture workspace any wider.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self._build_ui()
+
+    # --- building --------------------------------------------------------
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(4)
+
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        self.btn_open = QPushButton("Open Sound...")
+        self.btn_open.setToolTip("Open a sound file, or a video file to take its sound")
+        self.btn_open.clicked.connect(lambda: self.open_file())
+        self.btn_save = QPushButton("Save As...")
+        self.btn_save.setToolTip("Write the whole sound to a file")
+        self.btn_save.clicked.connect(self.save_as)
+        self.btn_export = QPushButton("Export Selection...")
+        self.btn_export.setToolTip("Write only the selected part to a file")
+        self.btn_export.clicked.connect(self.export_selection)
+        self.btn_play = QPushButton("Play")
+        self.btn_play.setToolTip("Play the sound (Space)")
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setToolTip("Stop the sound and keep the playhead") 
+        self.btn_stop.clicked.connect(self.stop)
+        self.chk_loop = QCheckBox("Loop Selection")
+        self.chk_loop.setToolTip("Play the selected part again and again")
+        self.chk_loop.toggled.connect(self._set_loop)
+        self.combo_rate = QComboBox()
+        for label, value in (("1.0x Speed", 1.0), ("0.5x Speed", 0.5),
+                             ("0.75x Speed", 0.75), ("1.5x Speed", 1.5),
+                             ("2.0x Speed", 2.0)):
+            self.combo_rate.addItem(label, value)
+        self.combo_rate.setToolTip("Play faster or slower without changing the pitch")
+        self.combo_rate.currentIndexChanged.connect(self._set_playback_rate)
+        self.slider_volume = QSlider(Qt.Orientation.Horizontal)
+        self.slider_volume.setRange(0, 100)
+        self.slider_volume.setValue(self.volume)
+        self.slider_volume.setFixedWidth(110)
+        self.slider_volume.setToolTip("Playback volume")
+        self.slider_volume.valueChanged.connect(self._set_volume)
+        self.lbl_clock = QLabel("0:00.00 / 0:00.00")
+        self.lbl_clock.setStyleSheet("color: #a1a1aa; font-family: Consolas;")
+        self.lbl_clock.setMinimumWidth(150)
+        self.btn_undo = QPushButton("Undo")
+        self.btn_undo.setToolTip("Undo the last sound change (Ctrl+Z)")
+        self.btn_undo.clicked.connect(self.undo)
+        self.btn_redo = QPushButton("Redo")
+        self.btn_redo.setToolTip("Redo the last undone change")
+        self.btn_redo.clicked.connect(self.redo)
+        for widget in (self.btn_open, self.btn_save, self.btn_export):
+            top.addWidget(widget)
+        top.addSpacing(8)
+        for widget in (self.btn_play, self.btn_stop, self.chk_loop, self.combo_rate):
+            top.addWidget(widget)
+        top.addWidget(QLabel("Vol:"))
+        top.addWidget(self.slider_volume)
+        top.addWidget(self.lbl_clock)
+        top.addStretch(1)
+        top.addWidget(self.btn_undo)
+        top.addWidget(self.btn_redo)
+        root.addLayout(top)
+
+        edit_row = QHBoxLayout()
+        edit_row.setSpacing(4)
+        self.btn_all = QPushButton("Select All")
+        self.btn_all.clicked.connect(self.select_all)
+        self.btn_none = QPushButton("Clear Selection")
+        self.btn_none.clicked.connect(self.clear_selection)
+        self.btn_cut = QPushButton("Cut")
+        self.btn_cut.setToolTip("Take the selection out and keep it (Ctrl+X)")
+        self.btn_cut.clicked.connect(self.cut)
+        self.btn_copy = QPushButton("Copy")
+        self.btn_copy.clicked.connect(self.copy)
+        self.btn_paste = QPushButton("Paste")
+        self.btn_paste.setToolTip("Put the copied sound at the playhead (Ctrl+V)")
+        self.btn_paste.clicked.connect(self.paste)
+        self.btn_delete = QPushButton("Delete")
+        self.btn_delete.setToolTip("Remove the selected sound (Delete)")
+        self.btn_delete.clicked.connect(self.delete_selection)
+        self.btn_trim = QPushButton("Trim to Selection")
+        self.btn_trim.clicked.connect(self.trim_to_selection)
+        self.btn_zero = QPushButton("Silence")
+        self.btn_zero.setToolTip("Make the selected sound quiet")
+        self.btn_zero.clicked.connect(self.silence)
+        self.btn_loud = QPushButton("Normalize")
+        self.btn_loud.setToolTip("Make the loudest peak near the top without clipping")
+        self.btn_loud.clicked.connect(self.normalize)
+        self.btn_reverse = QPushButton("Reverse")
+        self.btn_reverse.clicked.connect(self.reverse)
+        self.btn_invert = QPushButton("Invert Phase")
+        self.btn_invert.setToolTip("Turn the wave upside down")
+        self.btn_invert.clicked.connect(self.invert)
+        for widget in (self.btn_all, self.btn_none):
+            edit_row.addWidget(widget)
+        edit_row.addSpacing(8)
+        for widget in (self.btn_cut, self.btn_copy, self.btn_paste, self.btn_delete):
+            edit_row.addWidget(widget)
+        edit_row.addSpacing(8)
+        for widget in (self.btn_trim, self.btn_zero, self.btn_loud,
+                       self.btn_reverse, self.btn_invert):
+            edit_row.addWidget(widget)
+        edit_row.addStretch(1)
+        root.addLayout(edit_row)
+
+        body = QHBoxLayout()
+        body.setSpacing(6)
+        body.addWidget(self._build_tool_panel())
+
+        center = QVBoxLayout()
+        center.setSpacing(3)
+        self.wave = AudioWaveform(self)
+        center.addWidget(self.wave, stretch=1)
+        self.lbl_hint = QLabel("Drag on the wave to select part of the sound. "
+                               "Click to move the playhead. Wheel to zoom.")
+        self.lbl_hint.setStyleSheet("color: #71717a; font-size: 11px;")
+        center.addWidget(self.lbl_hint)
+        self.status = QLabel("Open a sound file to start.")
+        self.status.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        center.addWidget(self.status)
+        body.addLayout(center, stretch=1)
+
+        body.addWidget(self._build_effect_panel())
+        root.addLayout(body, stretch=1)
+        self._needs_audio += [self.btn_save, self.btn_export, self.btn_play, self.btn_stop,
+                              self.btn_cut, self.btn_copy, self.btn_paste, self.btn_delete,
+                              self.btn_trim, self.btn_zero, self.btn_loud,
+                              self.btn_reverse, self.btn_invert]
+        self._sync_buttons()
+
+    def _build_tool_panel(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(196)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        column = QVBoxLayout(holder)
+        column.setContentsMargins(2, 2, 2, 2)
+        column.setSpacing(6)
+
+        selection = QGroupBox("SELECTION")
+        sel_box = QVBoxLayout(selection)
+        btn_all = QPushButton("Select All")
+        btn_all.clicked.connect(self.select_all)
+        btn_none = QPushButton("Clear Selection")
+        btn_none.clicked.connect(self.clear_selection)
+        btn_start = QPushButton("Playhead to Start")
+        btn_start.clicked.connect(lambda: self.set_playhead(0))
+        btn_end = QPushButton("Playhead to End")
+        btn_end.clicked.connect(lambda: self.set_playhead(self._frames() - 1))
+        for widget in (btn_all, btn_none, btn_start, btn_end):
+            sel_box.addWidget(widget)
+        sel_box.addWidget(QLabel("Select the time:\n"))
+        self.spin_seconds = QDoubleSpinBox()
+        self.spin_seconds.setRange(0.01, 3600.0)
+        self.spin_seconds.setDecimals(2)
+        self.spin_seconds.setValue(1.0)
+        self.spin_seconds.setSuffix(" s")
+        self.spin_seconds.setToolTip("Length of a timed selection or fade")
+        btn_span = QPushButton("Select This Length")
+        btn_span.setToolTip("Select the length above, starting at the playhead")
+        btn_span.clicked.connect(self.select_seconds)
+        sel_box.addWidget(self.spin_seconds)
+        sel_box.addWidget(btn_span)
+        column.addWidget(selection)
+
+        edit = QGroupBox("EDIT")
+        edit_box = QVBoxLayout(edit)
+        self.btn_insert = QPushButton("Insert 1 s Silence")
+        self.btn_insert.clicked.connect(self.insert_silence)
+        self.btn_mono = QPushButton("Downmix to Mono")
+        self.btn_mono.clicked.connect(self.downmix_mono)
+        self.btn_stereo = QPushButton("Make Stereo")
+        self.btn_stereo.setToolTip("Copy a mono sound to the left and right channels")
+        self.btn_stereo.clicked.connect(self.make_stereo)
+        for widget in (self.btn_insert, self.btn_mono, self.btn_stereo):
+            edit_box.addWidget(widget)
+        column.addWidget(edit)
+
+        view = QGroupBox("VIEW")
+        view_box = QVBoxLayout(view)
+        btn_zin = QPushButton("Zoom In")
+        btn_zin.clicked.connect(lambda: self.zoom_by(1 / 1.6))
+        btn_zout = QPushButton("Zoom Out")
+        btn_zout.clicked.connect(lambda: self.zoom_by(1.6))
+        btn_fit = QPushButton("Fit the Whole Sound")
+        btn_fit.clicked.connect(self.fit_view)
+        self.lbl_gain = QLabel("Wave size: 100%")
+        self.slider_gain = QSlider(Qt.Orientation.Horizontal)
+        self.slider_gain.setRange(20, 400)
+        self.slider_gain.setValue(100)
+        self.slider_gain.setToolTip("Make the wave taller or shorter on screen")
+        self.slider_gain.valueChanged.connect(self._set_view_gain)
+        for widget in (btn_zin, btn_zout, btn_fit, self.lbl_gain, self.slider_gain):
+            view_box.addWidget(widget)
+        column.addWidget(view)
+        column.addStretch(1)
+        scroll.setWidget(holder)
+        return scroll
+
+    def _build_effect_panel(self):
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(310)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        column = QVBoxLayout(holder)
+        column.setContentsMargins(2, 2, 2, 2)
+        column.setSpacing(6)
+
+        level = QGroupBox("LEVEL && FADES")
+        level_box = QVBoxLayout(level)
+        self.spin_gain = QDoubleSpinBox()
+        self.spin_gain.setRange(-36.0, 36.0)
+        self.spin_gain.setDecimals(1)
+        self.spin_gain.setSuffix(" dB")
+        self.spin_gain.setValue(3.0)
+        self.spin_gain.setToolTip("Add or take away loudness")
+        btn_gain = QPushButton("Apply Gain")
+        btn_gain.clicked.connect(self.apply_gain)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_gain)
+        row.addWidget(btn_gain)
+        level_box.addLayout(row)
+        self.spin_fade = QDoubleSpinBox()
+        self.spin_fade.setRange(0.01, 60.0)
+        self.spin_fade.setDecimals(2)
+        self.spin_fade.setValue(1.0)
+        self.spin_fade.setSuffix(" s")
+        self.spin_fade.setToolTip("Length of a fade in or a fade out")
+        level_box.addWidget(self.spin_fade)
+        fade_row = QHBoxLayout()
+        self.btn_fade_in = QPushButton("Fade In")
+        self.btn_fade_in.clicked.connect(self.fade_in)
+        self.btn_fade_out = QPushButton("Fade Out")
+        self.btn_fade_out.clicked.connect(self.fade_out)
+        fade_row.addWidget(self.btn_fade_in)
+        fade_row.addWidget(self.btn_fade_out)
+        level_box.addLayout(fade_row)
+        column.addWidget(level)
+
+        filters = QGroupBox("FILTERS && TONE")
+        filter_box = QVBoxLayout(filters)
+        self.spin_low = QDoubleSpinBox()
+        self.spin_low.setRange(20.0, 20000.0)
+        self.spin_low.setDecimals(0)
+        self.spin_low.setSingleStep(100.0)
+        self.spin_low.setValue(3000.0)
+        self.spin_low.setSuffix(" Hz")
+        self.spin_low.setToolTip("Low-pass: keep the low notes, cut the high ones")
+        btn_low = QPushButton("Low-pass")
+        btn_low.clicked.connect(self.low_pass)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_low)
+        row.addWidget(btn_low)
+        filter_box.addLayout(row)
+        self.spin_high = QDoubleSpinBox()
+        self.spin_high.setRange(20.0, 20000.0)
+        self.spin_high.setDecimals(0)
+        self.spin_high.setSingleStep(10.0)
+        self.spin_high.setValue(80.0)
+        self.spin_high.setSuffix(" Hz")
+        self.spin_high.setToolTip("High-pass: cut the rumble, keep the rest")
+        btn_high = QPushButton("High-pass")
+        btn_high.clicked.connect(self.high_pass)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_high)
+        row.addWidget(btn_high)
+        filter_box.addLayout(row)
+        self.spin_bass = QDoubleSpinBox()
+        self.spin_bass.setRange(-24.0, 24.0)
+        self.spin_bass.setDecimals(1)
+        self.spin_bass.setSuffix(" dB")
+        self.spin_bass.setValue(3.0)
+        self.spin_bass.setToolTip("Bass amount")
+        btn_bass = QPushButton("Bass")
+        btn_bass.clicked.connect(self.bass)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_bass)
+        row.addWidget(btn_bass)
+        filter_box.addLayout(row)
+        self.spin_treble = QDoubleSpinBox()
+        self.spin_treble.setRange(-24.0, 24.0)
+        self.spin_treble.setDecimals(1)
+        self.spin_treble.setSuffix(" dB")
+        self.spin_treble.setValue(3.0)
+        self.spin_treble.setToolTip("Treble amount")
+        btn_treble = QPushButton("Treble")
+        btn_treble.clicked.connect(self.treble)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_treble)
+        row.addWidget(btn_treble)
+        filter_box.addLayout(row)
+        column.addWidget(filters)
+
+        dynamics = QGroupBox("DYNAMICS && SPACE")
+        dyn_box = QVBoxLayout(dynamics)
+        self.spin_gate = QDoubleSpinBox()
+        self.spin_gate.setRange(-80.0, 0.0)
+        self.spin_gate.setDecimals(0)
+        self.spin_gate.setSuffix(" dB")
+        self.spin_gate.setValue(-45.0)
+        self.spin_gate.setToolTip("Quiet parts under this level become silent")
+        btn_gate = QPushButton("Noise Gate")
+        btn_gate.clicked.connect(self.noise_gate)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_gate)
+        row.addWidget(btn_gate)
+        dyn_box.addLayout(row)
+        self.spin_threshold = QDoubleSpinBox()
+        self.spin_threshold.setRange(-60.0, 0.0)
+        self.spin_threshold.setDecimals(0)
+        self.spin_threshold.setSuffix(" dB")
+        self.spin_threshold.setValue(-24.0)
+        self.spin_threshold.setToolTip("Compressor: the level where it starts to work")
+        self.spin_ratio = QDoubleSpinBox()
+        self.spin_ratio.setRange(1.0, 20.0)
+        self.spin_ratio.setDecimals(1)
+        self.spin_ratio.setValue(4.0)
+        self.spin_ratio.setToolTip("Compressor: how hard it holds the loud parts")
+        row = QHBoxLayout()
+        row.addWidget(self.spin_threshold)
+        row.addWidget(self.spin_ratio)
+        self.btn_compress = QPushButton("Compress")
+        self.btn_compress.clicked.connect(self.compress)
+        row.addWidget(self.btn_compress)
+        dyn_box.addLayout(row)
+        self.spin_delay = QDoubleSpinBox()
+        self.spin_delay.setRange(30.0, 2000.0)
+        self.spin_delay.setDecimals(0)
+        self.spin_delay.setSingleStep(10.0)
+        self.spin_delay.setSuffix(" ms")
+        self.spin_delay.setValue(320.0)
+        self.spin_delay.setToolTip("Echo: the time between the repeats")
+        self.spin_feedback = QDoubleSpinBox()
+        self.spin_feedback.setRange(0.0, 90.0)
+        self.spin_feedback.setDecimals(0)
+        self.spin_feedback.setSuffix(" %")
+        self.spin_feedback.setValue(35.0)
+        self.spin_feedback.setToolTip("Echo: how much of each repeat comes back")
+        self.btn_echo = QPushButton("Echo")
+        self.btn_echo.clicked.connect(self.echo)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_delay)
+        row.addWidget(self.spin_feedback)
+        row.addWidget(self.btn_echo)
+        dyn_box.addLayout(row)
+        self.spin_reverb = QDoubleSpinBox()
+        self.spin_reverb.setRange(0.0, 100.0)
+        self.spin_reverb.setDecimals(0)
+        self.spin_reverb.setSuffix(" %")
+        self.spin_reverb.setValue(25.0)
+        self.spin_reverb.setToolTip("Reverb mix")
+        self.btn_reverb = QPushButton("Reverb")
+        self.btn_reverb.clicked.connect(self.reverb)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_reverb)
+        row.addWidget(self.btn_reverb)
+        dyn_box.addLayout(row)
+        column.addWidget(dynamics)
+
+        speed = QGroupBox("SPEED")
+        speed_box = QVBoxLayout(speed)
+        self.spin_speed = QDoubleSpinBox()
+        self.spin_speed.setRange(0.25, 4.0)
+        self.spin_speed.setDecimals(2)
+        self.spin_speed.setSingleStep(0.05)
+        self.spin_speed.setValue(1.25)
+        self.spin_speed.setSuffix(" x")
+        self.spin_speed.setToolTip("Changes the length and the pitch together")
+        self.btn_speed = QPushButton("Change Speed")
+        self.btn_speed.clicked.connect(self.change_speed)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_speed)
+        row.addWidget(self.btn_speed)
+        speed_box.addLayout(row)
+        column.addWidget(speed)
+
+        analyzer = QGroupBox("ANALYZER")
+        an_box = QVBoxLayout(analyzer)
+        self.spectrum = AudioSpectrum()
+        an_box.addWidget(self.spectrum)
+        self.lbl_levels = QLabel("Peak: —   RMS: —")
+        self.lbl_levels.setStyleSheet("color: #a1a1aa;")
+        an_box.addWidget(self.lbl_levels)
+        column.addWidget(analyzer)
+
+        self.info = {}
+        clip = QGroupBox("CLIP INFO")
+        clip_box = QFormLayout(clip)
+        for key, label in (("file", "File"), ("rate", "Sample rate"),
+                           ("channels", "Channels"), ("length", "Length"),
+                           ("part", "Selected")):
+            value = QLabel("—")
+            value.setWordWrap(True)
+            value.setStyleSheet("color: #d4d4d8;")
+            self.info[key] = value
+            clip_box.addRow(label + ":", value)
+        column.addWidget(clip)
+        column.addStretch(1)
+        scroll.setWidget(holder)
+        self._needs_audio += [w for w in holder.findChildren(QPushButton)
+                              if w not in self._needs_audio]
+        return scroll
+
+    # --- small helpers ---------------------------------------------------
+    def _frames(self):
+        return 0 if self.data is None else int(len(self.data))
+
+    def _say(self, text):
+        self.status.setText(text)
+
+    def _notify_name(self):
+        if self.app is not None:
+            self.app._doc_name = self.name
+            try:
+                self.app._sync_tab_name()
+            except Exception:
+                pass
+
+    def mark_dirty(self, dirty):
+        self.dirty = bool(dirty)
+        if self.app is not None:
+            self.app._dirty = self.dirty
+            try:
+                self.app._update_title()
+            except Exception:
+                pass
+
+    def _sync_buttons(self):
+        ready = self.data is not None and self._frames() > 0
+        for widget in getattr(self, "_needs_audio", []):
+            widget.setEnabled(ready)
+        if hasattr(self, "btn_undo"):
+            self.btn_undo.setEnabled(bool(self.undo_stack))
+            self.btn_redo.setEnabled(bool(self.redo_stack))
+
+    def clamp_view(self):
+        total = self._frames()
+        if total <= 0:
+            self.view_start, self.view_span = 0, 1
+            return
+        span = int(max(64, min(int(self.view_span), total)))
+        start = int(max(0, min(int(self.view_start), total - span)))
+        self.view_start, self.view_span = start, span
+
+    def clamp_sel(self):
+        total = self._frames()
+        begin = int(max(0, min(total, int(self.sel[0]))))
+        end = int(max(0, min(total, int(self.sel[1]))))
+        self.sel = (min(begin, end), max(begin, end))
+        self.playhead = int(max(0, min(max(0, total - 1), int(self.playhead))))
+
+    def sync_info(self):
+        total = self._frames()
+        seconds = total / float(self.rate) if self.rate else 0.0
+        position = self.playhead / float(self.rate) if self.rate else 0.0
+        self.lbl_clock.setText(f"{fmt_clock(position)} / {fmt_clock(seconds)}")
+        begin, end = self.sel
+        if end > begin:
+            part = f"{fmt_clock(begin / self.rate)} to {fmt_clock(end / self.rate)}"
+            self.lbl_hint.setText(f"Selected {fmt_clock((end - begin) / self.rate)} "
+                                  f"({part}). Effects use the selection.")
+        else:
+            self.lbl_hint.setText("No selection: effects use the whole sound. "
+                                  "Drag on the wave to select part of it.")
+        self.info["file"].setText(os.path.basename(self.path) if self.path else "Not saved")
+        self.info["rate"].setText(f"{self.rate:,} Hz" if total else "—")
+        channels = self.data.shape[1] if self.data is not None else 0
+        self.info["channels"].setText("Mono" if channels == 1 else
+                                      (f"Stereo ({channels} channels)" if channels else "—"))
+        self.info["length"].setText(fmt_clock(seconds) if total else "—")
+        self.info["part"].setText(fmt_clock((end - begin) / self.rate) if end > begin else "—")
+        self.lbl_gain.setText(f"Wave size: {int(self.view_gain * 100)}%")
+        if self.data is not None and total:
+            peak = float(np.max(np.abs(self.data)))
+            rms = float(np.sqrt(np.mean(np.square(self.data, dtype=np.float32))))
+            self.lbl_levels.setText(
+                f"Peak: {20 * np.log10(peak + 1e-9):.1f} dB   "
+                f"RMS: {20 * np.log10(rms + 1e-9):.1f} dB")
+            block = self.data[self.view_start:self.view_start + self.view_span]
+            self.spectrum.set_audio(block, self.rate)
+        else:
+            self.lbl_levels.setText("Peak: —   RMS: —")
+            self.spectrum.set_audio(None, self.rate)
+        self._sync_buttons()
+        if hasattr(self, "wave"):
+            self.wave.update()
+
+    def refresh(self, message=None):
+        self.clamp_sel()
+        self.clamp_view()
+        self.sync_info()
+        if message:
+            self._say(message)
+
+    # --- view ------------------------------------------------------------
+    def zoom_by(self, factor):
+        self.zoom_at(self.wave.width() / 2.0, factor)
+
+    def zoom_at(self, x, factor):
+        if self.data is None:
+            return
+        total = self._frames()
+        width = max(1, self.wave.width())
+        sample = self.view_start + max(0.0, min(float(width), float(x))) / width * self.view_span
+        span = int(max(64, min(total, self.view_span * factor)))
+        self.view_span = span
+        self.view_start = int(sample - (x / width) * span)
+        self.clamp_view()
+        self.sync_info()
+
+    def fit_view(self):
+        total = self._frames()
+        self.view_start = 0
+        self.view_span = max(64, total)
+        self.sync_info()
+
+    def _set_view_gain(self, value):
+        self.view_gain = max(0.2, value / 100.0)
+        self.lbl_gain.setText(f"Wave size: {int(value)}%")
+        self.wave.update()
+
+    # --- selection and playhead -----------------------------------------
+    def set_playhead(self, sample, select=True):
+        sample = int(max(0, min(max(0, self._frames() - 1), int(sample))))
+        self.playhead = sample
+        if select:
+            self.set_selection(sample, sample)
+        if self._is_playing() and self._play_origin <= sample < self._play_end:
+            self._player.setPosition(int((sample - self._play_origin) /
+                                         float(self.rate) * 1000))
+        self.sync_info()
+
+    def set_selection(self, begin, end):
+        total = self._frames()
+        begin = int(max(0, min(total, int(begin))))
+        end = int(max(0, min(total, int(end))))
+        self.sel = (min(begin, end), max(begin, end))
+        self.sync_info()
+
+    def select_all(self):
+        if self.data is None:
+            return
+        self.sel = (0, self._frames())
+        self.sync_info()
+        self._say("The whole sound is selected.")
+
+    def clear_selection(self):
+        self.sel = (0, 0)
+        self.sync_info()
+        self._say("Selection cleared. Effects now change the whole sound.")
+
+    def select_seconds(self):
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return
+        begin = self.playhead
+        end = min(self._frames(), begin + int(self.rate * self.spin_seconds.value()))
+        self.set_selection(begin, end)
+        self._say(f"Selected {fmt_clock((end - begin) / self.rate)} from the playhead.")
+
+    # --- files -----------------------------------------------------------
+    def open_file(self, path=None):
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(self, "Open a Sound", "",
+                                                  AUDIO_OPEN_FILTER)
+        if not path:
+            return False
+        try:
+            data, rate = read_audio_file(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Sound",
+                                 f"Could not read this sound file:\n{exc}")
+            return False
+        self.load_data(data, rate, path, os.path.basename(path))
+        return True
+
+    def load_data(self, data, rate, path=None, name=None):
+        self.stop()
+        self.data = np.ascontiguousarray(data, dtype=np.float32)
+        self.rate = max(1, int(rate))
+        self.path = path
+        self.name = name or (os.path.basename(path) if path else "Audio")
+        self.sel = (0, 0)
+        self.playhead = 0
+        self.undo_stack = []
+        self.redo_stack = []
+        self.view_start = 0
+        self.view_span = max(64, min(self._frames(), self.rate * 10))
+        self.mark_dirty(False)
+        self._notify_name()
+        self.refresh(f"Opened {os.path.basename(path) if path else self.name}: "
+                     f"{fmt_clock(self._frames() / self.rate)} at {self.rate:,} Hz.")
+
+    def clear_all(self):
+        self.stop()
+        self.data = None
+        self.path = None
+        self.name = "Audio"
+        self.sel = (0, 0)
+        self.playhead = 0
+        self.view_start = 0
+        self.view_span = self.rate * 5
+        self.undo_stack = []
+        self.redo_stack = []
+        self.mark_dirty(False)
+        self.status.setText("Open a sound file to start.")
+        self.sync_info()
+
+    def _suggest_name(self):
+        root = os.path.splitext(self.name or "Audio")[0] or "Audio"
+        return root + "_edited.wav"
+
+    def _ask_save_path(self, title):
+        filters = ";;".join(f"{label} (*{ext})" for label, ext in AUDIO_SAVE_TYPES)
+        path, chosen = QFileDialog.getSaveFileName(self, title, self._suggest_name(), filters)
+        if not path:
+            return None
+        ext = next((value for label, value in AUDIO_SAVE_TYPES if label == chosen),
+                   AUDIO_SAVE_TYPES[0][1])
+        known = [value for _label, value in AUDIO_SAVE_TYPES]
+        if os.path.splitext(path)[1].lower() not in known:
+            path = os.path.splitext(path)[0] + ext
+        return path
+
+    def _write_to(self, path, data, label):
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            export_audio_file(path, data, self.rate)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Save Sound", f"Could not write the file:\n{exc}")
+            return False
+        QApplication.restoreOverrideCursor()
+        self._say(f"Wrote {os.path.basename(path)} — {label}.")
+        return True
+
+    def save_as(self):
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return
+        path = self._ask_save_path("Save the Sound")
+        if not path or not self._write_to(path, self.data, fmt_clock(self._frames() / self.rate)):
+            return
+        self.path = path
+        self.name = os.path.basename(path)
+        self.mark_dirty(False)
+        self._notify_name()
+        self.sync_info()
+
+    def export_selection(self):
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return
+        begin, end = self._target()
+        if end <= begin:
+            self._say("There is no sound to write.")
+            return
+        path = self._ask_save_path("Export the Selection")
+        if not path:
+            return
+        self._write_to(path, self.data[begin:end],
+                       fmt_clock((end - begin) / self.rate))
+
+    # --- playback --------------------------------------------------------
+    def _ensure_player(self):
+        if self._player is not None:
+            return self._player
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+            player = QMediaPlayer(self)
+            output = QAudioOutput(self)
+            player.setAudioOutput(output)
+            player.positionChanged.connect(self._on_position)
+            player.mediaStatusChanged.connect(self._on_media_status)
+            self._player, self._out = player, output
+        except Exception:
+            self._player = False
+        return self._player
+
+    def _is_playing(self):
+        player = self._player
+        if not player or player is False:
+            return self._timer.isActive()
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer
+            return player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        except Exception:
+            return False
+
+    def _play_range(self):
+        begin, end = self._target()
+        if self.loop and self.sel[1] > self.sel[0]:
+            begin, end = self.sel
+        return int(begin), int(end)
+
+    def _write_play_file(self, begin, end):
+        if self._temp_dir is None:
+            self._temp_dir = tempfile.mkdtemp(prefix="omnipixel_play_")
+        path = os.path.join(self._temp_dir, "play.wav")
+        write_wav(path, self.data[begin:end], self.rate)
+        return path
+
+    def toggle_play(self):
+        if self._is_playing():
+            self.pause()
+        else:
+            self.play()
+
+    def play(self):
+        if self.data is None or self._frames() == 0:
+            self._say("Open a sound file first.")
+            return
+        begin, end = self._play_range()
+        if end - begin < 1:
+            return
+        self._play_origin, self._play_end = begin, end
+        if self.playhead < begin or self.playhead >= end:
+            self.playhead = begin
+        player = self._ensure_player()
+        if player is False or player is None:
+            self._timer.start()
+            self.btn_play.setText("Pause")
+            self._say("Playing without sound: the sound player is not ready.")
+            return
+        try:
+            player.stop()
+            path = self._write_play_file(begin, end)
+            player.setSource(QUrl.fromLocalFile(path))
+            player.setPlaybackRate(float(self.combo_rate.currentData() or 1.0))
+            self._pending_seek = int((self.playhead - begin) / float(self.rate) * 1000)
+            player.setPosition(self._pending_seek)
+            self._out.setVolume(max(0.0, min(1.0, self.volume / 100.0)))
+            player.play()
+            self._timer.start()
+            self.btn_play.setText("Pause")
+            self._say(f"Playing {fmt_clock((end - begin) / self.rate)} of sound.")
+        except Exception as exc:
+            self._say(f"The sound player did not start: {exc}")
+
+    def pause(self):
+        self._timer.stop()
+        if self._player and self._player is not False:
+            self._player.pause()
+        self.btn_play.setText("Play")
+        self._say("Paused. Press Play or Space to go on.")
+
+    def stop(self):
+        self._timer.stop()
+        if self._player and self._player is not False:
+            try:
+                self._player.stop()
+            except Exception:
+                pass
+        self.btn_play.setText("Play")
+        if self.data is not None:
+            self.sync_info()
+
+    def _tick(self):
+        player = self._player
+        if not player or player is False:
+            step = int(self.rate * 0.04 * float(self.combo_rate.currentData() or 1.0))
+            self.playhead += max(1, step)
+            if self.playhead >= self._play_end:
+                if self.loop and self._play_end > self._play_origin:
+                    self.playhead = self._play_origin
+                else:
+                    self.playhead = max(0, self._play_end - 1)
+                    self.stop()
+            self.sync_info()
+            return
+        if not self._is_playing():
+            self._timer.stop()
+            self.btn_play.setText("Play")
+
+    def _on_position(self, milliseconds):
+        if not self._play_end:
+            return
+        self._looping = True
+        try:
+            frame = self._play_origin + int(milliseconds / 1000.0 * self.rate)
+            if self.loop and frame >= self._play_end - 1:
+                self._player.setPosition(0)
+                frame = self._play_origin
+            self.playhead = int(max(0, min(self._frames() - 1, frame)))
+            self.sync_info()
+        finally:
+            self._looping = False
+
+    def _on_media_status(self, status):
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer
+            if status == QMediaPlayer.MediaStatus.LoadedMedia and self._pending_seek is not None:
+                self._player.setPosition(int(self._pending_seek))
+                self._player.setPlaybackRate(float(self.combo_rate.currentData() or 1.0))
+                self._pending_seek = None
+            if status == QMediaPlayer.MediaStatus.EndOfMedia:
+                if self.loop:
+                    self._player.setPosition(0)
+                    self._player.play()
+                else:
+                    self.stop()
+        except Exception:
+            pass
+
+    def _set_loop(self, checked):
+        self.loop = bool(checked)
+
+    def _set_volume(self, value):
+        self.volume = int(value)
+        if self._out is not None:
+            self._out.setVolume(max(0.0, min(1.0, self.volume / 100.0)))
+
+    def _set_playback_rate(self, _index):
+        if self._player and self._player is not False:
+            try:
+                self._player.setPlaybackRate(float(self.combo_rate.currentData() or 1.0))
+            except Exception:
+                pass
+
+    # --- editing ---------------------------------------------------------
+    def handle_key(self, event):
+        key = event.key()
+        control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
+        shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if self.data is None:
+            return False
+        if key == Qt.Key.Key_Space:
+            self.toggle_play()
+        elif key == Qt.Key.Key_Delete:
+            self.delete_selection()
+        elif key == Qt.Key.Key_Home:
+            self.set_playhead(0)
+        elif key == Qt.Key.Key_End:
+            self.set_playhead(self._frames() - 1)
+        elif key == Qt.Key.Key_Left:
+            self.set_playhead(self.playhead - int(self.rate * (0.001 if shift else 0.1)))
+        elif key == Qt.Key.Key_Right:
+            self.set_playhead(self.playhead + int(self.rate * (0.001 if shift else 0.1)))
+        elif control and key == Qt.Key.Key_A:
+            self.select_all()
+        elif control and key == Qt.Key.Key_C:
+            self.copy()
+        elif control and key == Qt.Key.Key_X:
+            self.cut()
+        elif control and key == Qt.Key.Key_V:
+            self.paste()
+        elif control and key == Qt.Key.Key_Z:
+            self.undo() if not shift else self.redo()
+        elif control and key == Qt.Key.Key_Y:
+            self.redo()
+        else:
+            return False
+        return True
+
+    def keyPressEvent(self, event):
+        if not self.handle_key(event):
+            super().keyPressEvent(event)
+
+    def _target(self):
+        total = self._frames()
+        begin, end = self.sel
+        if end > begin:
+            return int(begin), int(end)
+        return 0, total
+
+    def _begin_change(self):
+        self.undo_stack.append((self.data, self.sel))
+        if len(self.undo_stack) > 60:
+            self.undo_stack.pop(0)
+        self.redo_stack.clear()
+
+    def _commit(self, data, message):
+        self.data = np.ascontiguousarray(np.clip(data, -1.0, 1.0), dtype=np.float32)
+        self.clamp_sel()
+        self.clamp_view()
+        self.mark_dirty(True)
+        self.refresh(message)
+        self._sync_buttons()
+
+    def _effect(self, func, message):
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return
+        begin, end = self._target()
+        if end - begin < 1:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            part = func(self.data[begin:end].copy())
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"The sound change did not run: {exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self._begin_change()
+        merged = np.concatenate([self.data[:begin], part.astype(np.float32),
+                                 self.data[end:]], axis=0)
+        self._commit(merged, message)
+
+    def undo(self):
+        if not self.undo_stack:
+            self._say("Nothing to undo in this sound.")
+            return
+        self.redo_stack.append((self.data, self.sel))
+        self.data, self.sel = self.undo_stack.pop()
+        self.clamp_sel()
+        self.mark_dirty(True)
+        self.refresh("Undo.")
+        self._sync_buttons()
+
+    def redo(self):
+        if not self.redo_stack:
+            self._say("Nothing to redo in this sound.")
+            return
+        self.undo_stack.append((self.data, self.sel))
+        self.data, self.sel = self.redo_stack.pop()
+        self.clamp_sel()
+        self.mark_dirty(True)
+        self.refresh("Redo.")
+        self._sync_buttons()
+
+    def copy(self):
+        if self.data is None:
+            return
+        begin, end = self._target()
+        _AUDIO_CLIP["data"] = self.data[begin:end].copy()
+        _AUDIO_CLIP["rate"] = self.rate
+        length = (end - begin) / self.rate
+        self._say(f"Copied {fmt_clock(length)} of sound." if end > begin else
+                  "Copied the whole sound.")
+
+    def cut(self):
+        if self.data is None or self.sel[1] <= self.sel[0]:
+            self._say("Select part of the sound before you cut.")
+            return
+        self.copy()
+        self.delete_selection()
+
+    def paste(self):
+        clip = _AUDIO_CLIP.get("data")
+        if clip is None or self.data is None:
+            self._say("Copy part of a sound before you paste.")
+            return
+        if _AUDIO_CLIP.get("rate") != self.rate:
+            self._say("That copy has a different sample rate, so it cannot be pasted here.")
+            return
+        begin, end = self._target()
+        self._begin_change()
+        merged = np.concatenate([self.data[:begin], clip, self.data[end:]], axis=0)
+        self.sel = (begin, begin + len(clip))
+        self._commit(merged, f"Pasted {fmt_clock(len(clip) / self.rate)} of sound.")
+
+    def delete_selection(self):
+        if self.data is None:
+            return
+        begin, end = self._target()
+        if end <= begin or end - begin >= self._frames():
+            self._say("Select part of the sound to delete.")
+            return
+        self._begin_change()
+        merged = np.concatenate([self.data[:begin], self.data[end:]], axis=0)
+        self.sel = (begin, begin)
+        self.playhead = min(self.playhead, max(0, len(merged) - 1))
+        self._commit(merged, f"Deleted {fmt_clock((end - begin) / self.rate)} of sound.")
+
+    def trim_to_selection(self):
+        if self.data is None or self.sel[1] <= self.sel[0]:
+            self._say("Select the part you want to keep.")
+            return
+        begin, end = self.sel
+        self._begin_change()
+        self.sel = (0, end - begin)
+        self.playhead = 0
+        self._commit(self.data[begin:end], "Kept only the selected part.")
+
+    def silence(self):
+        begin, end = self._target()
+        self._effect(lambda part: np.zeros_like(part),
+                     f"Silenced {fmt_clock((end - begin) / self.rate)} of sound.")
+
+    def normalize(self):
+        self._effect(audio_normalize, "Normalized the sound.")
+
+    def reverse(self):
+        self._effect(lambda part: part[::-1].copy(), "Reversed the sound.")
+
+    def invert(self):
+        self._effect(lambda part: -part, "Inverted the phase.")
+
+    def insert_silence(self):
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return
+        gap = np.zeros((max(1, int(self.rate)), self.data.shape[1]), dtype=np.float32)
+        at = int(self.playhead)
+        self._begin_change()
+        merged = np.concatenate([self.data[:at], gap, self.data[at:]], axis=0)
+        self.sel = (at, at + len(gap))
+        self.playhead = at + len(gap)
+        self._commit(merged, "Put 1 second of silence at the playhead.")
+
+    def downmix_mono(self):
+        self._effect(lambda part: part.mean(axis=1, keepdims=True).astype(np.float32),
+                     "Downmixed the sound to one channel.")
+
+    def make_stereo(self):
+        def widen(part):
+            if part.shape[1] >= 2:
+                return part
+            return np.repeat(part, 2, axis=1)
+        self._effect(widen, "Copied the sound to two channels.")
+
+    def apply_gain(self):
+        self._effect(lambda part: audio_gain(part, self.spin_gain.value()),
+                     f"Applied {self.spin_gain.value():+.1f} dB of gain.")
+
+    def fade_in(self):
+        seconds = self.spin_fade.value()
+        self._effect(lambda part: audio_fade(part, self.rate, seconds, True),
+                     f"Faded in over {seconds:.2f} s.")
+
+    def fade_out(self):
+        seconds = self.spin_fade.value()
+        self._effect(lambda part: audio_fade(part, self.rate, seconds, False),
+                     f"Faded out over {seconds:.2f} s.")
+
+    def low_pass(self):
+        cutoff = self.spin_low.value()
+        self._effect(lambda part: audio_shape_fft(part, self.rate, _lowpass_curve(cutoff)),
+                     f"Kept the notes under {cutoff:.0f} Hz.")
+
+    def high_pass(self):
+        cutoff = self.spin_high.value()
+        self._effect(lambda part: audio_shape_fft(part, self.rate, _highpass_curve(cutoff)),
+                     f"Kept the notes over {cutoff:.0f} Hz.")
+
+    def bass(self):
+        amount = self.spin_bass.value()
+        self._effect(lambda part: audio_shape_fft(part, self.rate,
+                                                  _shelf_curve(180.0, amount, high=False)),
+                     f"Changed the bass by {amount:+.1f} dB.")
+
+    def treble(self):
+        amount = self.spin_treble.value()
+        self._effect(lambda part: audio_shape_fft(part, self.rate,
+                                                  _shelf_curve(3200.0, amount, high=True)),
+                     f"Changed the treble by {amount:+.1f} dB.")
+
+    def noise_gate(self):
+        level = self.spin_gate.value()
+        self._effect(lambda part: audio_noise_gate(part, self.rate, level),
+                     f"Gated the sound under {level:.0f} dB.")
+
+    def compress(self):
+        level = self.spin_threshold.value()
+        ratio = self.spin_ratio.value()
+        self._effect(lambda part: audio_compress(part, self.rate, level, ratio),
+                     f"Compressed above {level:.0f} dB at {ratio:.1f}:1.")
+
+    def echo(self):
+        delay = self.spin_delay.value() / 1000.0
+        feedback = self.spin_feedback.value() / 100.0
+        self._effect(lambda part: audio_echo(part, self.rate, delay, feedback, 0.6),
+                     f"Added an echo every {self.spin_delay.value():.0f} ms.")
+
+    def reverb(self):
+        mix = self.spin_reverb.value() / 100.0
+        self._effect(lambda part: audio_reverb(part, self.rate, mix),
+                     f"Added reverb at {self.spin_reverb.value():.0f} %.")
+
+    def change_speed(self):
+        factor = self.spin_speed.value()
+        self._effect(lambda part: audio_change_speed(part, factor),
+                     f"Changed the speed to {factor:.2f}x.")
+
+    # --- tab support -----------------------------------------------------
+    def snapshot(self):
+        return {"data": self.data, "rate": self.rate, "path": self.path,
+                "name": self.name, "sel": tuple(self.sel),
+                "playhead": self.playhead, "view_start": self.view_start,
+                "view_span": self.view_span, "undo": list(self.undo_stack),
+                "redo": list(self.redo_stack), "dirty": self.dirty,
+                "loop": self.loop, "view_gain": self.view_gain}
+
+    def restore(self, state):
+        self.stop()
+        if not state:
+            self.clear_all()
+            return
+        self.stop()
+        self.data = state.get("data")
+        self.rate = int(state.get("rate") or 44100)
+        self.path = state.get("path")
+        self.name = state.get("name") or "Audio"
+        self.sel = tuple(state.get("sel") or (0, 0))
+        self.playhead = int(state.get("playhead") or 0)
+        self.view_start = int(state.get("view_start") or 0)
+        self.view_span = int(state.get("view_span") or self.rate * 5)
+        self.undo_stack = list(state.get("undo") or [])
+        self.redo_stack = list(state.get("redo") or [])
+        self.loop = bool(state.get("loop"))
+        self.view_gain = float(state.get("view_gain") or 1.0)
+        self.chk_loop.blockSignals(True)
+        self.chk_loop.setChecked(self.loop)
+        self.chk_loop.blockSignals(False)
+        self.slider_gain.blockSignals(True)
+        self.slider_gain.setValue(int(self.view_gain * 100))
+        self.slider_gain.blockSignals(False)
+        self.dirty = bool(state.get("dirty"))
+        self.refresh()
+
+
 class OmniPixelApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("OmniPixel Studio — Photoshop-Class Image Editor")
         self.resize(1560, 940)
+        self._fit_to_screen()
         self.engine = PhotoshopEngine()
         self.sliders = {}
         self.slider_labels = {}
@@ -10047,7 +14000,7 @@ class OmniPixelApp(QMainWindow):
         btn_remove_bg.clicked.connect(self.remove_background)
         tool_layout.addWidget(btn_remove_bg)
 
-        # The two converters live in the menus, not in this panel.
+        # The converters live in the menus, not in this panel.
         tool_layout.addStretch()
         tool_scroll = QScrollArea()
         tool_scroll.setWidgetResizable(True)
@@ -10137,9 +14090,11 @@ class OmniPixelApp(QMainWindow):
 
         self.canvas = PhotoshopCanvas(self)
         self.view3d = ObjectEditor3D(self)
+        self.audio_editor = AudioEditor(self)
         self.center_stack = QStackedWidget()
         self.center_stack.addWidget(self.canvas)
         self.center_stack.addWidget(self.view3d)
+        self.center_stack.addWidget(self.audio_editor)
         center_layout.addWidget(self.center_stack, stretch=1)
 
         # VIDEO FRAME MODE
@@ -10259,7 +14214,9 @@ class OmniPixelApp(QMainWindow):
         bottom_bar.addWidget(btn_zoom_in)
         bottom_bar.addWidget(self.zoom_label)
         bottom_bar.addWidget(btn_fit)
-        center_layout.addLayout(bottom_bar)
+        self.bottom_bar_widget = QWidget()
+        self.bottom_bar_widget.setLayout(bottom_bar)
+        center_layout.addWidget(self.bottom_bar_widget)
 
         root_layout.addLayout(center_layout, stretch=1)
 
@@ -10628,6 +14585,43 @@ class OmniPixelApp(QMainWindow):
         self._action(m_view, "Show Transparency Checker", self._toggle_checker, checkable=True,
                      checked=True)
         self._action(m_view, "Show / Hide Panels", self._toggle_panels, "Tab")
+        m_sketch = bar.addMenu("&Sketch")
+        self._action(m_sketch, "Create Sketch",
+                     lambda: self.menu_3d("Sketcher", "new_sketch"))
+        self._action(m_sketch, "Line",
+                     lambda: self.menu_3d("Sketcher", "add_loose_line"))
+        self._action(m_sketch, "Pad",
+                     lambda: self.menu_3d("Part Design", "pad_sketch"))
+        self._action(m_sketch, "Pocket",
+                     lambda: self.menu_3d("Part Design", "pocket_sketch"))
+        self._action(m_sketch, "Delete Constraint",
+                     lambda: self.menu_3d("Sketcher", "delete_constraint"))
+
+        m_part_design = bar.addMenu("&Part Design")
+        self._action(m_part_design, "Create Body",
+                     lambda: self.menu_3d("Part Design", "group_shapes"))
+        self._action(m_part_design, "Additive Box",
+                     lambda: self.menu_3d("Part Design",
+                                          lambda: self.view3d.add_shape("box", "Box")))
+        self._action(m_part_design, "Additive Cylinder",
+                     lambda: self.menu_3d("Part Design",
+                                          lambda: self.view3d.add_shape("cylinder",
+                                                                        "Cylinder")))
+        self._action(m_part_design, "Pad",
+                     lambda: self.menu_3d("Part Design", "pad_sketch"))
+        self._action(m_part_design, "Pocket",
+                     lambda: self.menu_3d("Part Design", "pocket_sketch"))
+        self._action(m_part_design, "Boolean",
+                     lambda: self.menu_3d("Part Design", "combine_shapes"))
+        self._action(m_part_design, "Exact Solid (FreeCAD)",
+                     lambda: self.menu_3d("Part Design", "exact_solid"))
+        self._action(m_part_design, "Open in FreeCAD",
+                     lambda: self.menu_3d("Part Design", "open_in_freecad"))
+        self._action(m_part_design, "Check Geometry",
+                     lambda: self.menu_3d("Part Design", "check_geometry"))
+
+        m_view.addSeparator()
+        self._action(m_view, "Speed and Memory...", self.open_performance)
 
         m_tools = bar.addMenu("&Tools")
         tool_menu = [
@@ -10652,6 +14646,8 @@ class OmniPixelApp(QMainWindow):
 
         m_convert = bar.addMenu("&Convert")
         self._action(m_convert, "Image File Type Converter...", self.open_converter)
+        self._action(m_convert, "Audio File Type Converter...",
+                     self.open_audio_converter, "Ctrl+Shift+A")
         self._action(m_convert, "Image to 3D Object...", self.open_object_converter)
         self._action(m_convert, "Video Style Converter...", self.open_video_converter)
 
@@ -10662,6 +14658,31 @@ class OmniPixelApp(QMainWindow):
         self._action(m_mode, "Video Mode...", self.open_video_frames)
         m_mode.addSeparator()
         self._action(m_mode, "3D Object Editor", self.open_object_editor)
+        m_mode.addSeparator()
+        self._action(m_mode, "Audio Editor", self.open_audio_editor, "Ctrl+Alt+E")
+        self._action(m_mode, "Open Audio File...", self.open_audio_file)
+
+        # Menu bar of the audio tab. It shows only while a sound tab is open.
+        self.m_audio = bar.addMenu("&Audio")
+        self._audio_actions = []
+        for label, slot in (
+                ("Open Sound...", self.open_audio_file),
+                ("Save As...", lambda: self.audio_editor.save_as()),
+                ("Export Selection...", lambda: self.audio_editor.export_selection()),
+                ("Play / Pause", lambda: self.audio_editor.toggle_play()),
+                ("Stop", lambda: self.audio_editor.stop()),
+                ("Select All", lambda: self.audio_editor.select_all()),
+                ("Clear Selection", lambda: self.audio_editor.clear_selection()),
+                ("Trim to Selection", lambda: self.audio_editor.trim_to_selection()),
+                ("Silence", lambda: self.audio_editor.silence()),
+                ("Normalize", lambda: self.audio_editor.normalize()),
+                ("Reverse", lambda: self.audio_editor.reverse()),
+                ("Invert Phase", lambda: self.audio_editor.invert()),
+                ("Undo", lambda: self.audio_editor.undo()),
+                ("Redo", lambda: self.audio_editor.redo()),
+                ("Fit the Whole Sound", lambda: self.audio_editor.fit_view())):
+            self._audio_actions.append(self._action(self.m_audio, label, slot))
+        self.m_audio.menuAction().setVisible(False)
 
         m_work = bar.addMenu("&Workstation")
         self._action(m_work, "Arrange Tools...", self.open_tool_layout)
@@ -10681,6 +14702,25 @@ class OmniPixelApp(QMainWindow):
         self._sync_place_actions()
         self._action(m_work, "Reset Tool Layout", self.reset_tool_layout)
 
+        m_file = [a for a in bar.actions() if a.text() == "&File"][0].menu()
+        m_view = [a for a in bar.actions() if a.text() == "&View"][0].menu()
+        self._actions_3d = []
+        if m_file is not None and m_view is not None:
+            def add_3d(menu, label, slot):
+                act = self._action(menu, label, slot)
+                act.setVisible(False)
+                self._actions_3d.append(act)
+            add_3d(m_file, "New 3D Object", lambda: self._open_object_editor())
+            add_3d(m_file, "Open 3D Object...", lambda: self.open_3d_object())
+            add_3d(m_file, "Import STL / OBJ...", lambda: self.menu_3d("Part Design", "import_stl"))
+            add_3d(m_file, "Export STL...", lambda: self.menu_3d("Part Design", "export_stl"))
+            add_3d(m_file, "Export OBJ...", lambda: self.menu_3d("Part Design", "export_obj"))
+            add_3d(m_view, "Fit All", lambda: self.menu_3d("Part Design", "fit_view"))
+            add_3d(m_view, "Isometric", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(-38.0, 24.0)))
+            add_3d(m_view, "Front", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(0.0, 0.0)))
+            add_3d(m_view, "Top", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(0.0, 89.0)))
+            add_3d(m_view, "Right", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(-90.0, 0.0)))
+
         m_help = bar.addMenu("&Help")
         self._action(m_help, "Shortcuts & Tool Guide", self._show_help)
         self._action(m_help, "About OmniPixel", self._show_about)
@@ -10689,6 +14729,90 @@ class OmniPixelApp(QMainWindow):
                      lambda: self.check_for_updates(True))
         self._action(m_help, "Check for Updates at Start", self._set_auto_update,
                      checkable=True, checked=getattr(self, "auto_update", True))
+
+        # FreeCAD's own menus. They show only on a 3D tab.
+        self.m_3d_macro = bar.addMenu("&Macro")
+        self.m_3d_macro.setVisible(False)
+        self._action(self.m_3d_macro, "Open the Model in FreeCAD",
+                     lambda: self.menu_3d("Part Design", "open_in_freecad"))
+        self._action(self.m_3d_macro, "Build the Exact Solid",
+                     lambda: self.menu_3d("Part Design", "exact_solid"))
+        self._action(self.m_3d_macro, "Check Geometry",
+                     lambda: self.menu_3d("Part Design", "check_geometry"))
+        self.m_3d_windows = bar.addMenu("&Windows")
+        self.m_3d_windows.setVisible(False)
+        self._action(self.m_3d_windows, "3D Object Editor",
+                     lambda: self.menu_3d("Part Design", "refresh"))
+        self._action(self.m_3d_windows, "Speed and Memory...", self.open_performance)
+        self._action(m_help, "FreeCAD Website",
+                     lambda: __import__("webbrowser").open("https://www.freecad.org"))
+        self._action(m_help, "About FreeCAD", self.show_about_freecad)
+        self._set_freecad_menus(False)
+
+    def show_about_freecad(self):
+        """Say which FreeCAD the 3D tab uses."""
+        command = find_freecad_cmd()
+        where = str(command) if command else "not installed"
+        QMessageBox.information(
+            self, "About FreeCAD",
+            "The 3D tab uses FreeCAD.\n\nFreeCAD is free software under the "
+            "LGPL licence.\nhttps://www.freecad.org\n\nEngine: " + where)
+
+    def _set_audio_menus(self, on):
+        """The sound menu, and the picture menus that go away on an audio tab."""
+        audio = getattr(self, "m_audio", None)
+        if audio is not None:
+            audio.menuAction().setVisible(bool(on))
+        if not on:
+            return
+        bar = self.menuBar()
+        for name in ("&Image", "&Layer", "&Select", "F&ilter"):
+            action = next((a for a in bar.actions() if a.text() == name), None)
+            if action is not None:
+                action.setVisible(False)
+
+    def _set_freecad_menus(self, on):
+        """The menu bar order and names of FreeCAD, while a 3D tab is open."""
+        bar = self.menuBar()
+        audio = getattr(self, "m_audio", None)
+        if audio is not None:
+            audio.menuAction().setVisible(False)
+        home = getattr(self, "_menu_home_order", None)
+        actions = [a for a in bar.actions() if not a.isSeparator()]
+        by_name = {a.text(): a for a in actions}
+        for name in ("&Image", "&Layer", "&Select", "F&ilter",
+                     "&Convert", "&Mode", "&Workstation"):
+            if name in by_name:
+                by_name[name].setVisible(not on)
+        for name in ("&Macro", "&Windows", "&Sketch", "&Part Design"):
+            if name in by_name:
+                by_name[name].setVisible(on)
+        for action in getattr(self, "_actions_3d", []):
+            action.setVisible(on)
+        if not on:
+            if home:
+                for action in home:
+                    bar.removeAction(action)
+                for action in home:
+                    bar.addAction(action)
+            self._menu_home_order = None
+            return
+        if home is None:
+            self._menu_home_order = list(bar.actions())
+        view, tools = by_name.get("&View"), by_name.get("&Tools")
+        if view is not None and tools is not None:
+            bar.removeAction(view)
+            bar.insertAction(tools, view)
+        windows = by_name.get("&Windows")
+        for name in ("&Sketch", "&Part Design"):
+            action = by_name.get(name)
+            if action is not None and windows is not None:
+                bar.removeAction(action)
+                bar.insertAction(windows, action)
+        help_action = by_name.get("&Help")
+        if help_action is not None:
+            bar.removeAction(help_action)
+            bar.addAction(help_action)
 
     def _action(self, menu, label, slot, shortcut=None, checkable=False, checked=False):
         act = QAction(label, self)
@@ -11510,6 +15634,8 @@ class OmniPixelApp(QMainWindow):
             pass
         wrote = False
         for index, doc in enumerate(self.docs):
+            if getattr(doc, "kind", "image") == "audio":
+                continue
             if doc.engine is None or not doc.engine.layers:
                 continue
             path = self._tab_autosave_path(index)
@@ -11720,6 +15846,8 @@ class OmniPixelApp(QMainWindow):
         hidden = []
         place = "left"
         auto_update = True
+        performance = DEFAULT_PERFORMANCE
+        gpu_colour = True
         try:
             with open(self.tools_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -11727,6 +15855,8 @@ class OmniPixelApp(QMainWindow):
             hidden = data.get("hidden") or []
             place = data.get("place") or "left"
             auto_update = bool(data.get("auto_update", True))
+            performance = str(data.get("performance") or DEFAULT_PERFORMANCE)
+            gpu_colour = bool(data.get("gpu_colour", True))
         except Exception:
             pass
         if not isinstance(order, list):
@@ -11737,6 +15867,9 @@ class OmniPixelApp(QMainWindow):
         self.tool_hidden = {k for k in hidden if k in keys}
         self.tool_place = place if place in ("left", "right", "bottom", "float") else "left"
         self.auto_update = auto_update
+        self.performance = (performance if performance in PERFORMANCE_LABELS
+                            else DEFAULT_PERFORMANCE)
+        GPU_COLOUR_ON["on"] = bool(gpu_colour)
 
     def _save_tool_layout(self):
         try:
@@ -11744,7 +15877,10 @@ class OmniPixelApp(QMainWindow):
                 json.dump({"order": list(self.tool_order),
                            "hidden": sorted(self.tool_hidden),
                            "place": getattr(self, "tool_place", "left"),
-                           "auto_update": bool(getattr(self, "auto_update", True))},
+                           "auto_update": bool(getattr(self, "auto_update", True)),
+                           "performance": getattr(self, "performance",
+                                                 DEFAULT_PERFORMANCE),
+                           "gpu_colour": bool(GPU_COLOUR_ON["on"])},
                           f, indent=1)
         except Exception:
             pass
@@ -11760,6 +15896,18 @@ class OmniPixelApp(QMainWindow):
             self.status_label.setText(
                 "The app no longer checks for an update by itself. "
                 "Use Help > Check for Updates.")
+
+    def _fit_to_screen(self):
+        """Keep the window inside the screen, for small laptops."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        width = min(self.width(), max(760, area.width() - 40))
+        height = min(self.height(), max(520, area.height() - 60))
+        self.resize(width, height)
+        self.move(area.x() + max(0, (area.width() - width) // 2),
+                  area.y() + max(0, (area.height() - height) // 2))
 
     def _tool_available_width(self):
         scroll = getattr(self, "tool_scroll", None)
@@ -13026,6 +17174,9 @@ class OmniPixelApp(QMainWindow):
         if getattr(self, "_doc_kind", "image") == "3d":
             self.view3d.undo()
             return
+        if getattr(self, "_doc_kind", "image") == "audio":
+            self.audio_editor.undo()
+            return
         if not self.history:
             return
         self.redo_stack.append(self._snapshot_state())
@@ -13035,6 +17186,9 @@ class OmniPixelApp(QMainWindow):
     def redo(self):
         if getattr(self, "_doc_kind", "image") == "3d":
             self.view3d.redo()
+            return
+        if getattr(self, "_doc_kind", "image") == "audio":
+            self.audio_editor.redo()
             return
         if not self.redo_stack:
             return
@@ -13375,6 +17529,9 @@ class OmniPixelApp(QMainWindow):
 
     def open_converter(self):
         ConverterDialog(self).exec()
+
+    def open_audio_converter(self):
+        AudioConverterDialog(self).exec()
 
     def open_video_converter(self):
         VideoConverterDialog(self).exec()
@@ -13878,6 +18035,9 @@ class OmniPixelApp(QMainWindow):
         doc.kind = getattr(self, "_doc_kind", "image")
         if doc.kind == "3d" and hasattr(self, "view3d"):
             doc.scene = self.view3d.scene
+        elif doc.kind == "audio" and hasattr(self, "audio_editor"):
+            doc.audio = self.audio_editor.snapshot()
+            doc.dirty = self.audio_editor.dirty
         return doc
 
     def _apply_doc(self, doc):
@@ -13885,17 +18045,23 @@ class OmniPixelApp(QMainWindow):
         self.stop_play()
         kind = getattr(doc, "kind", "image")
         self._doc_kind = kind
+        self._set_freecad_menus(kind == "3d")
+        self._set_audio_menus(kind == "audio")
         stack = getattr(self, "center_stack", None)
-        if stack is not None and hasattr(self, "view3d"):
-            if kind == "3d":
+        if stack is not None:
+            if kind == "3d" and hasattr(self, "view3d"):
                 self.view3d.set_scene(getattr(doc, "scene", None))
                 stack.setCurrentWidget(self.view3d)
+            elif kind == "audio" and hasattr(self, "audio_editor"):
+                self.audio_editor.restore(getattr(doc, "audio", None))
+                stack.setCurrentWidget(self.audio_editor)
             else:
                 stack.setCurrentWidget(self.canvas)
-        for widget, show in ((getattr(self, "tool_dock_widget", None), kind != "3d"),
-                             (getattr(self, "tool_dock", None), kind != "3d"),
-                             (getattr(self, "top_bar_widget", None), kind != "3d"),
-                             (getattr(self, "right_scroll", None), kind != "3d")):
+        for widget, show in ((getattr(self, "tool_dock_widget", None), kind == "image"),
+                             (getattr(self, "tool_dock", None), kind == "image"),
+                             (getattr(self, "top_bar_widget", None), kind == "image"),
+                             (getattr(self, "right_scroll", None), kind == "image"),
+                             (getattr(self, "bottom_bar_widget", None), kind == "image")):
             if widget is not None:
                 widget.setVisible(show)
         self.engine = doc.engine
@@ -13935,7 +18101,7 @@ class OmniPixelApp(QMainWindow):
         self._sync_controls()
         self.refresh_layer_list()
         self.after_selection_change()
-        if self._frame_source() is not None and self.frame_items:
+        if kind == "image" and self._frame_source() is not None and self.frame_items:
             self.video_slider.setRange(0, max(0, self._frame_count() - 1))
             self.video_slider.setValue(min(self.video_index, self._frame_count() - 1))
             self.video_label.setText(
@@ -13966,9 +18132,73 @@ class OmniPixelApp(QMainWindow):
         doc.engine = engine
         return doc
 
+    def menu_3d(self, workbench, command):
+        """Run a 3D command from the menu bar, on the 3D tab."""
+        try:
+            if not hasattr(self, "view3d"):
+                self.status_label.setText("The 3D editor is not ready yet.")
+                return
+            doc = None
+            if getattr(self, "docs", None):
+                doc = self.docs[self.current_doc]
+            if doc is None or getattr(doc, "kind", "image") != "3d":
+                self._open_object_editor()
+            self.center_stack.setCurrentWidget(self.view3d)
+            self.view3d.workbench_combo.setCurrentText(workbench)
+            command() if callable(command) else getattr(self.view3d, command)()
+        except Exception as exc:
+            self.status_label.setText(f"The 3D command did not run: {exc}")
+
     def open_object_editor(self):
         """Open the 3D object editor in a new tab."""
         return self._open_object_editor()
+
+    def open_audio_editor(self):
+        """Open an empty audio editor in a new tab."""
+        return self._open_audio_editor()
+
+    def open_audio_file(self):
+        """Choose a sound file and open it in a new audio tab."""
+        path, _ = QFileDialog.getOpenFileName(self, "Open a Sound", "",
+                                              AUDIO_OPEN_FILTER)
+        if not path:
+            return None
+        return self._open_audio_editor(path)
+
+    def _open_audio_editor(self, path=None):
+        """Open the audio editor with a sound, or an empty one."""
+        if getattr(self, "tab_bar", None) is None or not self.docs:
+            return None
+        data = rate = None
+        if path:
+            try:
+                data, rate = read_audio_file(path)
+            except Exception as exc:
+                QMessageBox.critical(self, "Open Sound",
+                                     f"Could not read this sound file:\n{exc}")
+                return None
+        self.docs[self.current_doc] = self._capture_doc()
+        doc = self._blank_doc(640, 480)
+        doc.kind = "audio"
+        doc.audio = None
+        count = sum(1 for d in self.docs
+                    if getattr(d, "kind", "image") == "audio") + 1
+        doc.doc_name = os.path.basename(path) if path else f"Audio {count}"
+        self.docs.append(doc)
+        index = len(self.docs) - 1
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.addTab(doc.title())
+        self.tab_bar.blockSignals(False)
+        self.tab_bar.setCurrentIndex(index)
+        self.tab_bar.setTabText(index, doc.title())
+        if data is not None:
+            self.audio_editor.load_data(data, rate, path, doc.doc_name)
+        else:
+            self.audio_editor.clear_all()
+        self.status_label.setText(
+            "Audio editor. Open a sound on the left, drag on the wave to select, "
+            "then use the effects on the right.")
+        return self.audio_editor
 
     def _open_object_editor(self, scene=None, name=None):
         """Open the 3D editor with a scene, or an empty one."""
@@ -13988,6 +18218,7 @@ class OmniPixelApp(QMainWindow):
         self.tab_bar.blockSignals(False)
         self.tab_bar.setCurrentIndex(index)
         self.tab_bar.setTabText(index, doc.title())
+        self._set_freecad_menus(True)
         self.status_label.setText(
             "3D object editor. Add a shape on the left, then export an STL or OBJ file.")
         return self.view3d
@@ -14088,6 +18319,8 @@ class OmniPixelApp(QMainWindow):
         if doc.dirty and not self._ask_unsaved([doc.doc_name or "Untitled"],
                                                "Close Project", "this project"):
             return
+        if getattr(doc, "kind", "image") == "audio" and index == self.current_doc:
+            self.audio_editor.stop()
         if doc.video is not None:
             doc.video.close()
         if doc.anim is not None:
@@ -14205,6 +18438,9 @@ class OmniPixelApp(QMainWindow):
                 QMessageBox.critical(self, "Layer Error", f"Could not add layer:\n{e}")
 
     def save_project(self):
+        if getattr(self, "_doc_kind", "image") == "audio":
+            self.audio_editor.save_as()
+            return
         if not self.engine.layers:
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save Project", "omnipixel_project.omp",
@@ -14454,10 +18690,28 @@ class OmniPixelApp(QMainWindow):
                 view_w = max(view_w, cw * c.view_scale)
         scale = max(0.1, min(1.0, view_w / float(cw)))
         pixels = float(cw) * float(ch)
-        cap = 6_000_000.0 if zoomed else 2_500_000.0
+        base_cap, zoom_cap = 2_500_000.0, 6_000_000.0
+        for _label, key, mode_base, mode_zoom in PERFORMANCE_MODES:
+            if key == getattr(self, "performance", DEFAULT_PERFORMANCE):
+                base_cap, zoom_cap = float(mode_base), float(mode_zoom)
+                break
+        cap = zoom_cap if zoomed else base_cap
         if pixels * scale * scale > cap:
             scale = max(0.1, (cap / pixels) ** 0.5)
         return scale
+
+    def open_performance(self):
+        """Let the user pick how much memory the preview may use."""
+        dlg = PerformanceDialog(getattr(self, "performance", DEFAULT_PERFORMANCE), self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.performance = dlg.chosen()
+        GPU_COLOUR_ON["on"] = dlg.gpu_wanted()
+        self._save_tool_layout()
+        self.update_preview(0)
+        self.status_label.setText(
+            f"Speed: {PERFORMANCE_LABELS.get(self.performance, 'Balanced')}. "
+            "The app keeps this choice.")
 
     def layer_style(self):
         layer = self.engine.active_layer()
@@ -14571,7 +18825,97 @@ class OmniPixelApp(QMainWindow):
         )
 
 
+def run_selfcheck(out_path):
+    """Check the built app from the inside: menu bar, plane pick, Exact Solid."""
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    win = OmniPixelApp()
+    win.resize(1400, 900)
+    win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    win.show()
+    app.processEvents()
+    result = {"menus": [], "plane": None, "engine": None, "volume": None,
+              "info": "", "stage": "start"}
+    try:
+        scene = Scene3D()
+        for hole, name in ((False, "Pad"), (True, "Pocket")):
+            size = 30.0 if hole else 60.0
+            obj = Obj3D("prism", name)
+            obj.profile = [(-size / 2.0, -size / 2.0), (size / 2.0, -size / 2.0),
+                           (size / 2.0, size / 2.0), (-size / 2.0, size / 2.0)]
+            obj.size = [size, size, 20.0]
+            obj.pos = [0.0, 0.0, 10.0]
+            obj.pad_source = "Sketch"
+            obj.pad_depth = 20.0
+            obj.hole = hole
+            obj.assembly = "Body"
+            scene.objects.append(obj)
+        scene.assemblies["Body"] = {"visible": True}
+        scene.touch()
+        result["engine"] = str(find_freecad_cmd())
+        editor = win._open_object_editor(scene, "Self Check")
+        editor.refresh()
+        app.processEvents()
+        result["stage"] = "menus"
+        result["menus"] = [a.text() for a in win.menuBar().actions()
+                           if a.isVisible() and not a.isSeparator()]
+        result["stage"] = "plane"
+        plane = None
+        for top_index in range(editor.tree.topLevelItemCount()):
+            top = editor.tree.topLevelItem(top_index)
+            for child_index in range(top.childCount()):
+                node = top.child(child_index)
+                for sub_index in range(node.childCount()):
+                    if node.child(sub_index).text(0) == "XZ_Plane":
+                        plane = node.child(sub_index)
+                        top.setExpanded(True)
+                        node.setExpanded(True)
+        if plane is not None:
+            editor.tree.setCurrentItem(plane)
+            plane.setSelected(True)
+            editor._tree_selection_changed()
+        result["plane"] = editor.sketch_plane.currentData()
+        result["stage"] = "exact solid"
+        made = editor.exact_solid()
+        if made is not None:
+            result["volume"] = round(float(mesh_volume(made.mesh)), 1)
+        result["info"] = editor.info.text()
+        result["stage"] = "image tab"
+        win.tab_bar.setCurrentIndex(0)
+        for _ in range(4):
+            app.processEvents()
+        result["image_menus"] = [a.text() for a in win.menuBar().actions()
+                                 if a.isVisible() and not a.isSeparator()]
+        result["stage"] = "done"
+    except Exception as exc:
+        result["error"] = "%s: %s" % (type(exc).__name__, exc)
+    wanted = ["&File", "&Edit", "&View", "&Tools", "&Macro", "&Sketch",
+              "&Part Design", "&Windows", "&Help"]
+    image_menus = result.get("image_menus") or []
+    result["ok"] = (result.get("error") is None
+                    and result["menus"] == wanted
+                    and "&Image" in image_menus
+                    and "&Sketch" not in image_menus
+                    and "&Part Design" not in image_menus
+                    and result["plane"] == "xz"
+                    and result["volume"] is not None)
+    try:
+        with open(out_path, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, indent=1)
+    except Exception as exc:
+        print("self check could not write the report:", exc)
+        result["ok"] = False
+        result["error"] = str(exc)
+    # A plain exit is not reliable after a 3D tab is torn down, so leave hard.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0 if result["ok"] else 2)
+
+
 def main():
+    if "--selfcheck" in sys.argv:
+        index = sys.argv.index("--selfcheck")
+        target = sys.argv[index + 1] if len(sys.argv) > index + 1 else "selfcheck.json"
+        sys.exit(0 if run_selfcheck(target) else 2)
     app = QApplication(sys.argv)
     window = OmniPixelApp()
     window.show()

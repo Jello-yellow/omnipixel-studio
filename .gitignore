@@ -228,3 +228,5 @@ omnipixel.ico
 # Editor settings
 .vscode/
 .idea/
+reference/
+freecad/

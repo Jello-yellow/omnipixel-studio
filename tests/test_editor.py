@@ -6,7 +6,9 @@ Every test prints PASS or FAIL. The script exits with code 1 if one test fails.
 The window is never shown; Qt runs in the "offscreen" mode.
 """
 
+import ast
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -1137,6 +1139,98 @@ def main():
           and abs(min_thick - 0.2) < 1e-9,
           (same_on, same_flat, note, depth_off, stretch_off, min_thick))
 
+    # --- speed and memory -------------------------------------------------
+    check("all CPU cores are offered",
+          omp.ENGINE_INFO["cores"] == (os.cpu_count() or 1)
+          and omp.ENGINE_INFO["threads"] == omp.CPU_CORES,
+          omp.ENGINE_INFO)
+
+    check("a small computer starts in Fast mode, a roomy one in Balanced",
+          omp.default_performance_mode(2, 4.0) == "fast"
+          and omp.default_performance_mode(8, 4.0) == "fast"
+          and omp.default_performance_mode(16, 32.0) == "balanced"
+          and omp.DEFAULT_PERFORMANCE in omp.PERFORMANCE_LABELS,
+          (omp.DEFAULT_PERFORMANCE, omp.RAM_GB, omp.CPU_CORES))
+
+    saved_gpu = dict(omp.GPU_INFO)
+    saved_gpu_on = omp.GPU_COLOUR_ON["on"]
+    saved_gpu_limit = omp.GPU_MIN_PIXELS
+    if omp.GPU_INFO["torch"] is None:
+        check("no PyTorch means the CPU does the colour work",
+              omp.gpu_tone_colour(np.zeros((8, 8, 4), np.float32),
+                                  dict(omp.DEFAULT_PARAMS)) is None)
+    else:
+        rng = np.random.default_rng(5)
+        shot = np.ones((48, 64, 4), np.float32)
+        shot[..., :3] = rng.random((48, 64, 3), dtype=np.float32)
+        colour_engine = omp.PhotoshopEngine()
+        colour_engine.canvas_size = (64, 48)
+        colour_engine.layers = [omp.Layer("Shot", shot)]
+        colour_engine.params = dict(omp.DEFAULT_PARAMS)
+        colour_engine.params.update(exposure=0.3, contrast=1.25, highlights=-0.2,
+                                    shadows=0.3, blacks=0.15, whites=-0.1,
+                                    gamma=0.9, temperature=0.25, tint=-0.15,
+                                    saturation=1.3, vibrance=0.4, lightness=0.05)
+        omp.GPU_COLOUR_ON["on"] = False
+        cpu_result = colour_engine.render(1.0)
+        omp.GPU_COLOUR_ON["on"] = True
+        omp.GPU_INFO.update(ready=True, device="cpu")
+        omp.GPU_MIN_PIXELS = 0
+        card_result = colour_engine.render(1.0)
+        hue_params = dict(colour_engine.params)
+        hue_params["hue"] = 30.0
+        hue_stays_cpu = omp.gpu_tone_colour(shot, hue_params, min_pixels=0) is None
+        omp.GPU_INFO.clear()
+        omp.GPU_INFO.update(saved_gpu)
+        omp.GPU_MIN_PIXELS = saved_gpu_limit
+        level_gap = int(np.abs(cpu_result.astype(np.int32) -
+                               card_result.astype(np.int32)).max())
+        check("the card does the tone and colour like the CPU",
+              level_gap <= 1, f"largest step {level_gap} of 255")
+        check("a hue turn stays on the CPU", hue_stays_cpu)
+
+    omp.GPU_COLOUR_ON["on"] = False
+    win._save_tool_layout()
+    omp.GPU_COLOUR_ON["on"] = True
+    win._load_tool_layout()
+    kept_gpu = omp.GPU_COLOUR_ON["on"] is False
+    omp.GPU_COLOUR_ON["on"] = saved_gpu_on
+    win._save_tool_layout()
+    check("the graphics card choice is kept", kept_gpu, omp.GPU_INFO["ready"])
+
+    speed_dialog = omp.PerformanceDialog("quality")
+    check("the speed dialog offers three choices",
+          len(speed_dialog.buttons) == 3 and speed_dialog.chosen() == "quality",
+          [radio.text()[:8] for radio in speed_dialog.buttons])
+    speed_dialog.deleteLater()
+
+    win.performance = "fast"
+    win._save_tool_layout()
+    win.performance = "balanced"
+    win._load_tool_layout()
+    kept = win.performance == "fast"
+    win.performance = "balanced"
+    win._save_tool_layout()
+    check("the speed choice is kept", kept, win.performance)
+
+    saved_size = win.engine.canvas_size
+    saved_fit = win.canvas.fit_mode
+    saved_zoom = win.canvas.view_scale
+    win.engine.canvas_size = (4000, 3000)
+    win.canvas.fit_mode = False
+    win.canvas.view_scale = 1.0
+    win.performance = "fast"
+    fast_scale = win._preview_scale()
+    win.performance = "quality"
+    quality_scale = win._preview_scale()
+    win.performance = "balanced"
+    win.engine.canvas_size = saved_size
+    win.canvas.fit_mode = saved_fit
+    win.canvas.view_scale = saved_zoom
+    check("Best quality draws a bigger preview than Fast",
+          quality_scale > fast_scale >= 0.1,
+          (round(fast_scale, 3), round(quality_scale, 3)))
+
     # --- 3D object editor --------------------------------------------------
     win.open_object_editor()
     app.processEvents()
@@ -1185,20 +1279,35 @@ def main():
     editor.add_shape("box", "Box")
     editor.fields["x"].setValue(20.0)
     app.processEvents()
-    editor.list.setCurrentRow(0)
-    editor.list.item(1).setSelected(True)
+    editor.select_row(0)
+    editor.extend_selection(1)
     app.processEvents()
     QInputDialog.getText = staticmethod(lambda *a, **k: ("Test Body", True))
     editor.group_shapes()
     app.processEvents()
-    rows = [editor.list.item(i).text() for i in range(editor.list.count())]
+    rows = [editor.row_text(i) for i in range(editor.row_count())]
     check("3D: group two shapes",
           list(editor.scene.assemblies) == ["Test Body"]
           and len(editor.scene.assembly_members("Test Body")) == 2
           and any("Test Body" in row for row in rows), rows)
 
+    check("3D: the model tree shows the body",
+          any(editor.row_text(i) == "Test Body" for i in range(editor.row_count()))
+          and editor.tree.topLevelItemCount() >= 1,
+          [editor.row_text(i) for i in range(editor.row_count())])
+
+    editor.workbench_combo.setCurrentText("Sketcher")
+    app.processEvents()
+    sketcher_page = editor.toolbar_stack.currentWidget() is editor.toolbar_pages["Sketcher"]
+    editor.workbench_combo.setCurrentText("Part Design")
+    app.processEvents()
+    check("3D: the workbench picker changes the toolbars",
+          sketcher_page
+          and editor.toolbar_stack.currentWidget() is editor.toolbar_pages["Part Design"],
+          editor.workbench_combo.currentText())
+
     group_row = next((i for i, row in enumerate(editor._row_data) if row[0] == "group"), -1)
-    editor.list.setCurrentRow(group_row)
+    editor.select_row(group_row)
     app.processEvents()
     before = [list(obj.pos) for obj in editor.scene.assembly_members("Test Body")]
     editor.fields["x"].setValue(editor.fields["x"].value() + 25.0)
@@ -1328,8 +1437,8 @@ def main():
     app.processEvents()
     rows = {value: row for row, (kind, value) in enumerate(editor._row_data)
             if kind == "object"}
-    editor.list.setCurrentRow(rows[box_index])
-    editor.list.item(rows[hole_index]).setSelected(True)
+    editor.select_row(rows[box_index])
+    editor.extend_selection(rows[hole_index])
     app.processEvents()
     count_before = len(editor.scene.objects)
     QInputDialog.getText = staticmethod(lambda *a, **k: ("Cut Box", True))
@@ -1383,6 +1492,373 @@ def main():
           and second.center_stack.currentWidget() is second.view3d,
           (len(loaded.objects), list(loaded.assemblies)))
     second.close()
+
+    # --- Sketcher, Pad and Pocket -----------------------------------------
+    sk = omp.Sketch2D("xy")
+    sk.add_rectangle(30.0, 20.0)
+    sk.solve()
+    sk.points[1][0] += 5.0
+    sk.solve()
+    width = abs(sk.points[1][0] - sk.points[0][0])
+    check("Sketcher: the solver holds the rectangle at 30 mm",
+          abs(width - 30.0) < 1e-6 and sk.dof == 0,
+          (round(width, 6), sk.dof))
+
+    sk2 = omp.Sketch2D("xy")
+    sk2.add_circle(9.0)
+    sk2.solve()
+    sk2.circles[0]["r"] = 4.0
+    sk2.solve()
+    check("Sketcher: the radius constraint holds",
+          abs(sk2.circles[0]["r"] - 9.0) < 1e-6, sk2.circles[0]["r"])
+
+    sk3 = omp.Sketch2D("xy")
+    a, b = sk3.add_loose_line(0.0, 0.0, 10.0, 0.0)
+    sk3.constraints.append({"kind": "distance", "a": a, "b": b, "value": 10.0})
+    free_dof = sk3.solve()
+    check("Sketcher: a line with one constraint keeps 3 DoF", free_dof == 3, free_dof)
+
+    ed = win.view3d
+    ed.sketch_shape.setCurrentIndex(0)
+    ed.sketch_w.setValue(30.0)
+    ed.sketch_h.setValue(20.0)
+    ed.sketch_d.setValue(12.0)
+    sketch_obj = ed.new_sketch()
+    ed.scene.selected = ed.scene.objects.index(sketch_obj)
+    pad = ed.pad_sketch()
+    pad_volume = omp.feature_volume(pad)
+    ed.scene.selected = ed.scene.objects.index(sketch_obj)
+    pocket = ed.pocket_sketch()
+    check("Sketcher: Pad and Pocket come from the sketch",
+          abs(pad_volume - 7200.0) < 1.0 and pocket.hole
+          and pad.kind == "prism" and pocket.kind == "prism"
+          and pad.pad_source == sketch_obj.name
+          and any(o.kind == "sketch" for o in ed.scene.objects)
+          and sum(1 for o in ed.scene.objects if o.pad_source) == 2,
+          (pad_volume, pocket.hole, pad.kind))
+
+    ed.scene.selected = ed.scene.objects.index(pad)
+    ed.pad_depth_field.setValue(20.0)
+    app.processEvents()
+    deeper = omp.feature_volume(pad)
+    check("Sketcher: a new depth builds the pad again",
+          abs(deeper - 12000.0) < 1.0 and abs(pad.size[2] - 20.0) < 1e-6,
+          (deeper, pad.size[2]))
+
+    scene_data = ed.scene.to_dict()
+    again = omp.Scene3D.from_dict(scene_data)
+    kept_sketch = next(o for o in again.objects if o.kind == "sketch")
+    check("Sketcher: the sketch is kept in the project file",
+          len(kept_sketch.sketch.points) == 4
+          and len(kept_sketch.sketch.constraints) == 7
+          and abs(kept_sketch.sketch.points[1][0] - 30.0) < 1e-6,
+          len(kept_sketch.sketch.constraints))
+
+    check("Sketcher: the navigation cube and its three sides",
+          hasattr(ed, "nav_cube") and len(ed.nav_cube.faces()) == 3,
+          [f[0] for f in ed.nav_cube.faces()])
+
+    menu_titles = [action.text() for action in win.menuBar().actions()]
+    check("Sketcher: the Part Design and Sketch menus are there",
+          "&Part Design" in menu_titles and "&Sketch" in menu_titles,
+          menu_titles)
+
+    saved_scene = ed.scene
+    ed.scene = omp.Scene3D()
+    ed.sketch_shape.setCurrentIndex(0)
+    ed.sketch_w.setValue(30.0)
+    ed.sketch_h.setValue(20.0)
+    ed.sketch_d.setValue(16.0)
+    cut_sketch = ed.new_sketch()
+    ed.scene.selected = ed.scene.objects.index(cut_sketch)
+    ed.pad_sketch()
+    ed.sketch_shape.setCurrentIndex(1)
+    ed.sketch_w.setValue(12.0)
+    ed.sketch_d.setValue(40.0)
+    hole_sketch = ed.new_sketch()
+    for rule in hole_sketch.sketch.constraints:
+        if rule.get("kind") == "fixed":
+            rule["value"] = [15.0, 10.0]
+    hole_sketch.sketch.solve()
+    ed.scene.selected = ed.scene.objects.index(hole_sketch)
+    ed.pocket_sketch()
+    solid = omp.build_solid_mesh(ed.scene)
+    cut_volume = omp.mesh_volume(np.asarray(solid)) if solid is not None else 0.0
+    ideal = 30.0 * 20.0 * 16.0 - np.pi * 6.0 * 6.0 * 16.0
+    check("Sketcher: the pocket cuts the pad in the exported solid",
+          0.85 * ideal < cut_volume < 1.15 * ideal,
+          (round(cut_volume, 1), round(ideal, 1)))
+
+    ed.scene = saved_scene
+    ed.scene.selected = -1
+    ed.after_scene_change()
+    app.processEvents()
+
+    legacy = omp.Scene3D()
+    prism = omp.Obj3D("prism", "Prism 1")
+    prism.profile = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+    prism.size = [10.0, 10.0, 10.0]
+    legacy.objects.append(prism)
+    old_solid = omp.build_solid_mesh(legacy)
+    check("3D: an old prism shape still builds",
+          legacy.total_faces() > 0 and old_solid is not None
+          and abs(omp.mesh_volume(np.asarray(old_solid)) - 1000.0) < 120.0,
+          legacy.total_faces())
+
+    # --- the FreeCAD engine ------------------------------------------------
+    scene_for_script = omp.Scene3D()
+    for depth, cut in ((16.0, False), (10.0, True)):
+        piece = omp.Obj3D("prism", "F %d" % len(scene_for_script.objects))
+        piece.profile = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+        piece.size = [10.0, 10.0, depth]
+        piece.pos = [0.0, 0.0, depth * 0.5]
+        piece.pad_source = "Sketch 1"
+        piece.pad_depth = depth
+        piece.hole = cut
+        scene_for_script.objects.append(piece)
+    script_text = omp.freecad_build_script(scene_for_script, "a.stl", "a.step")
+    check("FreeCAD: the script builds, cuts and exports",
+          script_text is not None and "Part.Face" in script_text
+          and "extrude" in script_text and ".cut(" in script_text
+          and "result.exportStl(stl_path)" in script_text,
+          None if script_text is None else len(script_text.splitlines()))
+
+    empty_script = omp.freecad_build_script(omp.Scene3D(), "a.stl", "a.step")
+    pockets_only = omp.Scene3D()
+    only_hole = omp.Obj3D("prism", "Pocket 9")
+    only_hole.profile = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+    only_hole.size = [10.0, 10.0, 10.0]
+    only_hole.pad_source = "Sketch 1"
+    only_hole.hole = True
+    pockets_only.objects.append(only_hole)
+    hole_script = omp.freecad_build_script(pockets_only, "a.stl", "a.step")
+    check("FreeCAD: no pad means no script",
+          empty_script is None and hole_script is None,
+          (empty_script, hole_script))
+
+    stub_folder = tempfile.mkdtemp(prefix="omp_fakecad_")
+    stub = os.path.join(stub_folder, "fake_freecad.py")
+    with open(stub, "w", encoding="utf-8") as handle:
+        handle.write('import re, sys\n'
+                     'text = open(sys.argv[1], encoding="utf-8").read()\n'
+                     'out = re.search(r"stl_path = \'(.+?)\'", text).group(1)\n'
+                     'step = re.search(r"step_path = \'(.+?)\'", text).group(1)\n'
+                     'v = [(0,0,0),(10,0,0),(10,10,0),(0,10,0),'
+                     '(0,0,10),(10,0,10),(10,10,10),(0,10,10)]\n'
+                     'f = [(0,2,1),(0,3,2),(4,5,6),(4,6,7),(0,1,5),(0,5,4),'
+                     '(1,2,6),(1,6,5),(2,3,7),(2,7,6),(3,0,4),(3,4,7)]\n'
+                     'lines = ["solid cube"]\n'
+                     'for a, b, c in f:\n'
+                     '    lines.append(" facet normal 0 0 1")\n'
+                     '    lines.append("  outer loop")\n'
+                     '    for i in (a, b, c):\n'
+                     '        lines.append("   vertex %g %g %g" % v[i])\n'
+                     '    lines.append("  endloop")\n'
+                     '    lines.append(" endfacet")\n'
+                     'lines.append("endsolid cube")\n'
+                     'open(out, "w").write("\\n".join(lines))\n'
+                     'open(step, "w").write("ISO-10303-21;\\n")\n')
+    saved_visible = [(obj, obj.visible) for obj in ed.scene.objects]
+    for obj in ed.scene.objects:
+        obj.visible = False
+    stub_pad = omp.Obj3D("prism", "Stub Pad")
+    stub_pad.profile = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)]
+    stub_pad.size = [10.0, 10.0, 10.0]
+    stub_pad.pad_source = "Sketch"
+    ed.scene.objects.append(stub_pad)
+    saved_cmd = omp.FREECAD_CMD["path"]
+    omp.FREECAD_CMD["path"] = [omp.sys.executable, stub]
+    made = ed.exact_solid()
+    omp.FREECAD_CMD["path"] = saved_cmd
+    ed.scene.objects.remove(stub_pad)
+    if made is not None and made in ed.scene.objects:
+        ed.scene.objects.remove(made)
+    for obj, was_visible in saved_visible:
+        obj.visible = was_visible
+    ed.after_scene_change(True)
+    check("FreeCAD: the exact solid comes back into the 3D tab",
+          made is not None and made.kind == "mesh" and len(made.mesh) == 12
+          and abs(omp.mesh_volume(made.mesh) - 1000.0) < 1.0,
+          None if made is None else (len(made.mesh),
+                                     round(omp.mesh_volume(made.mesh), 1)))
+
+    saved_finder = omp.find_freecad_cmd
+    omp.find_freecad_cmd = lambda: None
+    missing = ed.exact_solid()
+    omp.find_freecad_cmd = saved_finder
+    check("FreeCAD: a missing FreeCAD is reported",
+          missing is None and "not installed" in ed.info.text(), ed.info.text()[:60])
+
+    real_engine = omp.find_freecad_cmd()
+    if real_engine:
+        box_scene = omp.Scene3D()
+        pad = omp.Obj3D("prism", "Real Pad")
+        pad.profile = [(-30.0, -30.0), (30.0, -30.0), (30.0, 30.0), (-30.0, 30.0)]
+        pad.size = [60.0, 60.0, 20.0]
+        pad.pos = [0.0, 0.0, 10.0]
+        pad.pad_source = "Sketch"
+        box_scene.objects.append(pad)
+        hole = omp.Obj3D("prism", "Real Pocket")
+        hole.profile = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]
+        hole.size = [20.0, 20.0, 20.0]
+        hole.pos = [0.0, 0.0, 10.0]
+        hole.pad_source = "Sketch"
+        hole.hole = True
+        box_scene.objects.append(hole)
+        real_folder = tempfile.mkdtemp(prefix="omp_real_")
+        real_stl = os.path.join(real_folder, "exact.stl")
+        real_step = os.path.join(real_folder, "exact.step")
+        real_script = omp.freecad_build_script(box_scene, real_stl, real_step)
+        script_path = os.path.join(real_folder, "build.py")
+        with open(script_path, "w", encoding="utf-8") as handle:
+            handle.write(real_script or "")
+        run_argv = ([real_engine] if isinstance(real_engine, str)
+                    else list(real_engine)) + [script_path]
+        done = subprocess.run(run_argv, capture_output=True, text=True, timeout=280)
+        real_triangles = (omp.read_stl_triangles(real_stl)
+                          if os.path.isfile(real_stl) else [])
+        real_volume = omp.mesh_volume(real_triangles) if real_triangles else 0.0
+        check("FreeCAD: the real engine cuts the pocket",
+              done.returncode == 0 and len(real_triangles) > 0
+              and abs(real_volume - 64000.0) < 1.0
+              and os.path.getsize(real_step) > 1000,
+              (done.returncode, len(real_triangles), round(real_volume, 1),
+               os.path.basename(str(real_engine))))
+
+        doc_path = os.path.join(real_folder, "exact.FCStd")
+        doc_script = omp.freecad_document_script(box_scene, doc_path)
+        doc_script_path = os.path.join(real_folder, "make_doc.py")
+        with open(doc_script_path, "w", encoding="utf-8") as handle:
+            handle.write(doc_script or "")
+        doc_done = subprocess.run(
+            ([real_engine] if isinstance(real_engine, str)
+             else list(real_engine)) + [doc_script_path],
+            capture_output=True, text=True, timeout=280)
+        reopen_path = os.path.join(real_folder, "read_doc.py")
+        with open(reopen_path, "w", encoding="utf-8") as handle:
+            handle.write("import FreeCAD as App\n"
+                         "doc = App.openDocument(r'%s')\n"
+                         "total = 0.0\n"
+                         "for item in doc.Objects:\n"
+                         "    if hasattr(item, 'Shape'):\n"
+                         "        total += item.Shape.Volume\n"
+                         "print('docvolume', round(total, 1))\n" % doc_path)
+        reopen = subprocess.run(
+            ([real_engine] if isinstance(real_engine, str)
+             else list(real_engine)) + [reopen_path],
+            capture_output=True, text=True, timeout=280)
+        check("FreeCAD: the document opens with the right volume",
+              doc_done.returncode == 0 and os.path.isfile(doc_path)
+              and os.path.getsize(doc_path) > 1000
+              and "docvolume 64000.0" in reopen.stdout,
+              (os.path.getsize(doc_path) if os.path.isfile(doc_path) else 0,
+               [line for line in reopen.stdout.splitlines() if "docvolume" in line]))
+
+        gui = omp.find_freecad_gui()
+        check("FreeCAD: the window program is found",
+              gui is None or os.path.basename(str(gui)) == "FreeCAD.exe", gui)
+    else:
+        check("FreeCAD: the real engine cuts the pocket (skipped, no engine)", True)
+
+    tricky_path = os.path.join(tempfile.mkdtemp(prefix="omp_quote_"), "it's a mödel.FCStd")
+    tricky_script = omp.freecad_document_script(scene_for_script, tricky_path)
+    try:
+        ast.parse(tricky_script or "")
+        tricky_ok = True
+    except SyntaxError:
+        tricky_ok = False
+    check("FreeCAD: a path with a quote still makes a valid script", tricky_ok,
+          tricky_path[-30:])
+
+    # --- FreeCAD frame: menus, plane picking -------------------------------
+    def menu_names():
+        return [a.text() for a in win.menuBar().actions() if not a.isSeparator()]
+
+    def drawn_names():
+        return [a.text() for a in win.menuBar().actions()
+                if a.isVisible() and not a.isSeparator()]
+
+    win.setAttribute(omp.Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    win.show()
+    for _ in range(4):
+        omp.QApplication.processEvents()
+    win._set_freecad_menus(False)
+    full_before = [a.text() for a in win.menuBar().actions()]
+    drawn_before = drawn_names()
+    names_before = menu_names()
+    win._set_freecad_menus(True)
+    names_3d = menu_names()
+    drawn_3d = drawn_names()
+    hidden_names = {"&Image", "&Layer", "&Select", "F&ilter", "&Convert",
+                    "&Mode", "&Workstation", "&Audio"}
+    shown = [name for name in names_3d if name not in hidden_names]
+    order_ok = shown == ["&File", "&Edit", "&View", "&Tools", "&Macro",
+                         "&Sketch", "&Part Design", "&Windows", "&Help"]
+    file_menu = [a for a in win.menuBar().actions() if a.text() == "&File"][0].menu()
+    view_menu = [a for a in win.menuBar().actions() if a.text() == "&View"][0].menu()
+    file_has_3d = any(a.text() == "New 3D Object" for a in file_menu.actions())
+    view_has_3d = any(a.text() == "Fit All" for a in view_menu.actions())
+    win._set_freecad_menus(False)
+    full_after = [a.text() for a in win.menuBar().actions()]
+    drawn_after = drawn_names()
+    check("FreeCAD frame: the image menu order comes back",
+          full_after == full_before and drawn_after == drawn_before
+          and "&Image" in drawn_after and "&Macro" not in drawn_after
+          and "&Sketch" not in drawn_after and "&Part Design" not in drawn_after
+          and file_has_3d and view_has_3d,
+          (len(drawn_before), len(drawn_after), "&Image" in drawn_after))
+    names_after = menu_names()
+    check("FreeCAD frame: the menu bar takes the FreeCAD order on a 3D tab",
+          order_ok and drawn_3d == ["&File", "&Edit", "&View", "&Tools",
+                                    "&Macro", "&Sketch", "&Part Design",
+                                    "&Windows", "&Help"]
+          and "&Sketch" in drawn_3d and "&Part Design" in drawn_3d
+          and "&Image" in names_before and "&Image" in names_after, drawn_3d)
+
+    body = omp.Obj3D("box", "Body Box")
+    body.assembly = "Body"
+    ed.scene.objects.append(body)
+    ed.scene.assemblies["Body"] = {"visible": True}
+    ed.scene.selected = len(ed.scene.objects) - 1
+    ed.refresh()
+    plane_item = None
+    for index in range(ed.tree.topLevelItemCount()):
+        top = ed.tree.topLevelItem(index)
+        for child in range(top.childCount()):
+            node = top.child(child)
+            for sub in range(node.childCount()):
+                if node.child(sub).text(0) == "XZ_Plane":
+                    plane_item = node.child(sub)
+    if plane_item is not None:
+        ed.tree.setCurrentItem(plane_item)
+        plane_item.setSelected(True)
+        ed._tree_selection_changed()
+    picked = (plane_item is not None
+              and ed.sketch_plane.currentData() == "xz"
+              and "XZ_Plane" in ed.info.text())
+    check("FreeCAD frame: an Origin plane is a pickable object",
+          picked, None if plane_item is None else ed.info.text()[:40])
+    ed.scene.objects.remove(body)
+    ed.scene.assemblies.pop("Body", None)
+    ed.scene.selected = -1
+    ed.refresh()
+
+    engine_text = omp.freecad_status_text()
+    check("FreeCAD: the 3D tab shows the engine state",
+          engine_text.startswith("FreeCAD engine: ")
+          and ed.engine_label.text() == engine_text,
+          engine_text[:60])
+
+    win.resize(4000, 3000)
+    win._fit_to_screen()
+    area = (win.screen() or QApplication.primaryScreen()).availableGeometry()
+    hint = win.minimumSizeHint()
+    fits = win.width() <= area.width() and win.height() <= area.height()
+    at_minimum = (win.width() <= max(area.width(), hint.width())
+                  and win.height() <= max(area.height(), hint.height()))
+    check("the window fits the screen, or is as small as the tools allow",
+          fits or at_minimum,
+          (win.width(), win.height(), area.width(), area.height(), hint.width()))
 
     win.close()
     failed = [name for name, ok in RESULTS if not ok]
