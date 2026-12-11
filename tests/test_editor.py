@@ -1183,6 +1183,7 @@ def main():
           abs(turned) < 1e-6, turned)
 
     editor.add_shape("box", "Box")
+    editor.fields["x"].setValue(20.0)
     app.processEvents()
     editor.list.setCurrentRow(0)
     editor.list.item(1).setSelected(True)
@@ -1207,6 +1208,20 @@ def main():
           len(before) == 2
           and all(abs(a[0] - b[0] - 25.0) < 1e-6 for a, b in zip(after, before)),
           (before, after))
+
+    turned_before = [list(obj.pos) for obj in editor.scene.assembly_members("Test Body")]
+    editor.fields["rz"].setValue(30.0)
+    app.processEvents()
+    turned_pos = [list(obj.pos) for obj in editor.scene.assembly_members("Test Body")]
+    turned_rot = [round(obj.rot[2], 3) for obj in editor.scene.assembly_members("Test Body")]
+    check("3D: turn the whole group",
+          all(abs(value - 30.0) < 1e-6 for value in turned_rot)
+          and any(abs(a[0] - b[0]) > 0.5 or abs(a[1] - b[1]) > 0.5
+                  for a, b in zip(turned_pos, turned_before))
+          and abs(editor.scene.assemblies["Test Body"]["rot"][2] - 30.0) < 1e-6,
+          (turned_rot, turned_before, turned_pos))
+    editor.fields["rz"].setValue(0.0)
+    app.processEvents()
 
     # Mouse: drag a shape to move it, drag the green handle to resize it.
     view = editor.view
@@ -1248,6 +1263,25 @@ def main():
     check("3D: undo puts the size back",
           all(abs(obj.size[0] - s[0]) < 1e-6
               for obj, s in zip(editor.scene.assembly_members("Test Body"), sizes)))
+
+    editor.resize_combo.setCurrentIndex(1)  # X only
+    view.refresh_items()
+    handle = view.handle_rect()
+    one_before = [list(obj.size) for obj in editor.scene.assembly_members("Test Body")]
+    hx, hy = int(handle.center().x()), int(handle.center().y())
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(hx, hy))
+    QTest.mouseMove(view, QPoint(hx + 50, hy + 20))
+    app.processEvents()
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(hx + 50, hy + 20))
+    app.processEvents()
+    one_after = [list(obj.size) for obj in editor.scene.assembly_members("Test Body")]
+    check("3D: the handle can change one axis only",
+          all(b[0] > s[0] and abs(b[1] - s[1]) < 1e-9 and abs(b[2] - s[2]) < 1e-9
+              for b, s in zip(one_after, one_before)),
+          (one_before, one_after))
+    editor.resize_combo.setCurrentIndex(0)
 
     scene_path = os.path.join(TMP, "scene3d.omp")
     QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (scene_path, ""))

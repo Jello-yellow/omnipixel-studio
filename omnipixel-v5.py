@@ -7023,8 +7023,10 @@ class Scene3D:
     def to_dict(self):
         return {"version": 2, "snap": float(self.snap),
                 "selected": int(self.selected),
-                "assemblies": {name: {"visible": bool(info.get("visible", True))}
-                               for name, info in self.assemblies.items()},
+                "assemblies": {name: {
+                    "visible": bool(info.get("visible", True)),
+                    "rot": _three_floats(info.get("rot"), [0.0, 0.0, 0.0])}
+                    for name, info in self.assemblies.items()},
                 "objects": [obj.to_dict() for obj in self.objects]}
 
     @classmethod
@@ -7050,7 +7052,7 @@ class Scene3D:
         for index in indices:
             if 0 <= index < len(self.objects):
                 self.objects[index].assembly = name
-        self.assemblies.setdefault(name, {"visible": True})
+        self.assemblies.setdefault(name, {"visible": True, "rot": [0.0, 0.0, 0.0]})
         self.touch()
 
     def ungroup(self, name):
@@ -7076,10 +7078,28 @@ def _read_assemblies(value):
     if isinstance(value, dict):
         for name, info in value.items():
             shown = True
+            turn = [0.0, 0.0, 0.0]
             if isinstance(info, dict):
                 shown = bool(info.get("visible", True))
-            result[str(name)] = {"visible": shown}
+                turn = _three_floats(info.get("rot"), turn)
+            result[str(name)] = {"visible": shown, "rot": turn}
     return result
+
+
+def rotate_point_about(point, pivot, degrees):
+    """Turn a point around a pivot, by X, then Y, then Z degrees."""
+    p = np.asarray(point, dtype=float) - np.asarray(pivot, dtype=float)
+    rx, ry, rz = (np.radians(float(a)) for a in degrees)
+    if abs(rx) > 1e-12:
+        cos, sin = np.cos(rx), np.sin(rx)
+        p = np.array([p[0], p[1] * cos - p[2] * sin, p[1] * sin + p[2] * cos])
+    if abs(ry) > 1e-12:
+        cos, sin = np.cos(ry), np.sin(ry)
+        p = np.array([p[0] * cos + p[2] * sin, p[1], -p[0] * sin + p[2] * cos])
+    if abs(rz) > 1e-12:
+        cos, sin = np.cos(rz), np.sin(rz)
+        p = np.array([p[0] * cos - p[1] * sin, p[0] * sin + p[1] * cos, p[2]])
+    return [float(v) for v in p + np.asarray(pivot, dtype=float)]
 
 
 def scene_object_visible(scene, obj):
@@ -7307,7 +7327,7 @@ class Viewport3D(QWidget):
             painter.setBrush(QBrush(QColor("#22c55e")))
             painter.drawRect(handle)
         painter.setPen(QPen(QColor("#a1a1aa")))
-        painter.drawText(12, 20, "Drag a shape: move   Green handle: resize   "
+        painter.drawText(12, 20, "Drag a shape: move   Green handle: resize (see Resize)   "
                                  "Drag empty space: turn   Right drag: move view")
         if cut_short:
             painter.drawText(12, self.height() - 12,
@@ -7416,7 +7436,7 @@ class Viewport3D(QWidget):
             cx, cy = self._scale_centre
             now = max(10.0, float(np.hypot(event.position().x() - cx,
                                            event.position().y() - cy)))
-            self.editor.drag_scale(now / self._scale_start)
+            self.editor.drag_scale(now / self._scale_start, self.editor.resize_axis())
 
     def mouseReleaseEvent(self, event):
         if self._drag in ("shape", "scale"):
@@ -7514,6 +7534,14 @@ class ObjectEditor3D(QWidget):
         self.btn_del = QPushButton("Delete")
         self.btn_del.clicked.connect(self.delete)
         left.addWidget(self.btn_del)
+        resize_row = QHBoxLayout()
+        resize_row.addWidget(QLabel("Resize"))
+        self.resize_combo = QComboBox()
+        for text, key in (("All axes", -1), ("X only", 0), ("Y only", 1), ("Z only", 2)):
+            self.resize_combo.addItem(text, key)
+        self.resize_combo.setToolTip("The axis that the green handle changes")
+        resize_row.addWidget(self.resize_combo)
+        left.addLayout(resize_row)
         left.addSpacing(8)
         view_title = QLabel("VIEW")
         view_title.setStyleSheet("color: #a1a1aa; font-weight: bold;")
@@ -7856,19 +7884,31 @@ class ObjectEditor3D(QWidget):
         self.view._cache_key = None
         self.view.update()
 
-    def drag_scale(self, factor):
-        """Grow or shrink the picked body around the middle of the body."""
+    def resize_axis(self):
+        """-1 for all axes, or 0, 1, 2 for X, Y, Z."""
+        value = self.resize_combo.currentData()
+        return -1 if value is None else int(value)
+
+    def drag_scale(self, factor, axis=-1):
+        """Grow or shrink the picked body around its middle, on one axis or all."""
         if not self._drag_start:
             return
         self._ensure_drag_step()
         factor = max(0.1, min(10.0, float(factor)))
+        axis = -1 if axis is None else int(axis)
+        if axis >= 0:
+            axis = min(2, axis)
         centre = [sum(pos[k] for _index, pos, _size in self._drag_start)
                   / len(self._drag_start) for k in range(3)]
         for index, pos, size in self._drag_start:
             obj = self.scene.objects[index]
-            obj.size = [max(1.0, round(value * factor, 2)) for value in size]
-            obj.pos = [round(centre[k] + (pos[k] - centre[k]) * factor, 3)
-                       for k in range(3)]
+            if axis < 0:
+                obj.size = [max(1.0, round(value * factor, 2)) for value in size]
+                obj.pos = [round(centre[k] + (pos[k] - centre[k]) * factor, 3)
+                           for k in range(3)]
+            else:
+                obj.size[axis] = max(1.0, round(size[axis] * factor, 2))
+                obj.pos[axis] = round(centre[axis] + (pos[axis] - centre[axis]) * factor, 3)
         self.scene.touch()
         self.view._cache_key = None
         self.view.update()
@@ -7898,7 +7938,7 @@ class ObjectEditor3D(QWidget):
             has_object = obj is not None
             for spin in list(self.fields.values()) + list(self.mod_fields.values()):
                 spin.setEnabled(has_object)
-            for key in ("x", "y", "z"):
+            for key in ("x", "y", "z", "rx", "ry", "rz"):
                 self.fields[key].setEnabled(has_object or group is not None)
             self.btn_hole.setEnabled(has_object)
             self.btn_dup.setEnabled(has_object)
@@ -7911,12 +7951,17 @@ class ObjectEditor3D(QWidget):
                 self.fields["x"].setValue(float(centre[0]))
                 self.fields["y"].setValue(float(centre[1]))
                 self.fields["z"].setValue(float(self._group_bottom(group)))
+                info = self.scene.assemblies.get(group, {})
+                for key, value in zip(("rx", "ry", "rz"),
+                                      info.get("rot", [0.0, 0.0, 0.0])):
+                    self.fields[key].setValue(float(value))
                 shown = self.scene.assemblies.get(group, {}).get("visible", True)
                 self.btn_group_show.setChecked(shown)
                 self.btn_group_show.setText("Show Group" if shown else "Hidden: Show Group")
                 self.info.setText(f"Assembly \u201c{group}\u201d has "
                                   f"{len(self.scene.assembly_members(group))} shape(s). "
-                                  f"The X, Y and Z fields move all of them.")
+                                  f"X, Y and Z move them; RX, RY and RZ turn the body "
+                                  f"around its middle.")
             else:
                 if has_object:
                     self.btn_hole.setChecked(obj.hole)
@@ -7968,9 +8013,10 @@ class ObjectEditor3D(QWidget):
             return 0.0
         return min(object_bottom(obj) for obj in members)
 
-    def _move_group(self):
-        """Shift every shape of the picked assembly by the same step."""
-        members = self.scene.assembly_members(self.selected_group)
+    def _edit_group(self):
+        """Move and turn every shape of the picked body together."""
+        name = self.selected_group
+        members = self.scene.assembly_members(name)
         if not members:
             return
         snap = self.scene.snap
@@ -7981,12 +8027,27 @@ class ObjectEditor3D(QWidget):
             return round(float(value) / snap) * snap
 
         target = [snapped(self.fields[key].value()) for key in ("x", "y", "z")]
-        centre = self._group_centre(self.selected_group)
+        centre = self._group_centre(name)
         step = [target[0] - centre[0], target[1] - centre[1],
-                target[2] - self._group_bottom(self.selected_group)]
+                target[2] - self._group_bottom(name)]
+        info = self.scene.assemblies.setdefault(
+            name, {"visible": True, "rot": [0.0, 0.0, 0.0]})
+        start = [float(v) for v in info.get("rot", [0.0, 0.0, 0.0])]
+        wanted = [self.fields[key].value() for key in ("rx", "ry", "rz")]
+        turn = [wanted[i] - start[i] for i in range(3)]
+        if not any(abs(v) > 1e-9 for v in step + turn):
+            return
         self.scene.begin(merge=True)
-        for obj in members:
-            obj.pos = [round(obj.pos[i] + step[i], 3) for i in range(3)]
+        if any(abs(v) > 1e-9 for v in turn):
+            pivot = [sum(obj.pos[i] for obj in members) / len(members) for i in range(3)]
+            for obj in members:
+                obj.pos = rotate_point_about(obj.pos, pivot, turn)
+                obj.rot = [round(((obj.rot[i] + turn[i]) + 180.0) % 360.0 - 180.0, 3)
+                           for i in range(3)]
+            info["rot"] = [round(((v + 180.0) % 360.0) - 180.0, 3) for v in wanted]
+        if any(abs(v) > 1e-9 for v in step):
+            for obj in members:
+                obj.pos = [round(obj.pos[i] + step[i], 3) for i in range(3)]
         self.scene.touch()
         self.view._cache_key = None
         self.view.update()
@@ -8057,7 +8118,7 @@ class ObjectEditor3D(QWidget):
         if self._syncing:
             return
         if self.selected_group:
-            self._move_group()
+            self._edit_group()
             return
         obj = self.scene.current()
         if obj is None:
@@ -8669,7 +8730,8 @@ HELP_SECTIONS = [
          ("Open a 3D File", "File > Open 3D Object opens an STL or OBJ in the 3D editor. An STL or OBJ picked in Open Image opens there too."),
          ("Export OBJ", "The 3D editor has Export OBJ below Export STL. Holes are cut in both files."),
          ("Sketch Constraints", "Sketch edges stay horizontal and vertical. Square keeps the sides equal. A polygon keeps equal sides and equal angles. Width, Height and Extrude are the dimension numbers."),
-         ("Move and Resize in 3D", "Drag a shape with the left mouse button to move it. Drag the green square at the corner to make it bigger or smaller. A whole group moves and resizes together."),
+         ("Move and Resize in 3D", "Drag a shape with the left mouse button to move it. Drag the green square at the corner to make it bigger or smaller. Pick the axis in Resize to change one size only. A whole group moves, turns and resizes together."),
+         ("Turn a 3D Group", "Pick the group row, then set RX, RY or RZ. The body turns around its middle and every shape keeps its place in the body."),
          ("3D Position Z", "Z is the height of the bottom of the shape above the work plane. Z = 0 stands the shape on the plane. X = 0 and Y = 0 are the middle of the plane."),
      ]),
 ]
