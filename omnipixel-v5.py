@@ -7015,7 +7015,11 @@ class Scene3D:
     def total_faces(self):
         total = 0
         for obj in self.objects:
-            if obj.visible and obj.kind != "mesh":
+            if not scene_object_visible(self, obj):
+                continue
+            if obj.kind == "mesh" and obj.mesh is not None:
+                total += len(obj.mesh)
+            else:
                 total += len(object_local_mesh(obj)[1])
         return total
 
@@ -7113,6 +7117,39 @@ def scene_object_visible(scene, obj):
     return True
 
 
+def scale_mesh_object(obj, old_size, new_size):
+    """Scale the triangles of a mesh shape, so its size numbers stay true."""
+    if obj.kind != "mesh" or obj.mesh is None:
+        return
+    factors = np.array([float(new_size[i]) / max(1e-6, float(old_size[i]))
+                        for i in range(3)])
+    if float(np.abs(factors - 1.0).max()) > 1e-9:
+        obj.mesh = np.asarray(obj.mesh, dtype=float) * factors
+
+
+def object_bounds(obj):
+    """The lowest and highest corners of the size box, in world space."""
+    half = np.asarray(obj.size, dtype=float) * 0.5
+    corners = np.array([[sx * half[0], sy * half[1], sz * half[2]]
+                        for sx in (-1.0, 1.0) for sy in (-1.0, 1.0)
+                        for sz in (-1.0, 1.0)])
+    world = obj.world_points(corners)
+    return world.min(axis=0), world.max(axis=0)
+
+
+def fit_mesh_bounds(array, low, high):
+    """Stretch a cut mesh so its corners match the solid it came from."""
+    points = np.asarray(array, dtype=float).reshape(-1, 3)
+    cur_low = points.min(axis=0)
+    cur_high = points.max(axis=0)
+    span = np.maximum(cur_high - cur_low, 1e-9)
+    factor = (np.asarray(high) - np.asarray(low)) / span
+    if float(np.abs(factor - 1.0).max()) > 0.2:
+        return array
+    moved = (points - cur_low) * factor + np.asarray(low)
+    return moved.reshape(np.asarray(array).shape)
+
+
 def object_bottom(obj):
     """The base of the shape, in millimetres above the work plane."""
     half = np.asarray(obj.size, dtype=float) * 0.5
@@ -7184,8 +7221,14 @@ def build_solid_mesh(scene, resolution=72):
     """One watertight mesh of every solid, with every hole cut out of it."""
     objects = [o for o in scene.objects
                if scene_object_visible(scene, o) and o.kind != "mesh"]
+    # Meshes, from a file or from Combine, are already surfaces: copy them in.
+    extra = []
+    for obj in scene.objects:
+        if (obj.kind == "mesh" and scene_object_visible(scene, obj)
+                and obj.mesh is not None and len(obj.mesh)):
+            extra.extend(np.asarray(obj.mesh, dtype=float).tolist())
     if not objects:
-        return None
+        return extra or None
     corners = []
     for obj in objects:
         local = np.array([[x, y, z] for x in (-0.5, 0.5)
@@ -7209,9 +7252,31 @@ def build_solid_mesh(scene, resolution=72):
             solid |= inside
     solid &= ~holes
     if not solid.any():
-        return None
+        return extra or None
     solid = solid.reshape(tuple(int(c) for c in counts))
-    return voxel_surface_triangles(solid, lo, hi)
+    triangles = list(voxel_surface_triangles(solid, lo, hi))
+    if extra:
+        triangles.extend(extra)
+    return triangles
+
+
+# How many triangles the 3D view draws in one pass.
+DRAW_TRIANGLE_LIMIT = 24000
+
+
+def combine_objects(objects, resolution=48):
+    """One triangle mesh of the solid shapes, with the hole shapes cut away."""
+    scene = Scene3D()
+    for obj in objects:
+        if not obj.visible:
+            continue
+        if obj.kind == "mesh" and obj.hole:
+            continue  # a mesh cannot cut; it has no inside test
+        copy = Obj3D.from_dict(obj.to_dict())
+        copy.visible = True
+        copy.assembly = None
+        scene.objects.append(copy)
+    return build_solid_mesh(scene, resolution=resolution)
 
 
 class Viewport3D(QWidget):
@@ -7289,25 +7354,34 @@ class Viewport3D(QWidget):
         eye, right, up, forward = self.camera()
         self._draw_grid(painter, eye, right, up, forward)
         self.refresh_items()
-        drawn = []
         light_dir = np.array([-0.45, -0.5, 0.74])
-        for tri, colour, hole, index in self._items:
-            pts, depth = self.project(tri, eye, right, up, forward)
-            if float(depth.min()) <= 1.01:
-                continue
-            edge1 = tri[1] - tri[0]
-            edge2 = tri[2] - tri[0]
-            normal = np.cross(edge1, edge2)
-            length = float(np.linalg.norm(normal))
-            shade = 0.62
-            if length > 1e-9:
-                shade = 0.5 + 0.5 * abs(float(np.dot(normal / length, light_dir)))
-            drawn.append((float(depth.mean()), pts, colour, hole, index, shade))
-        drawn.sort(key=lambda item: -item[0])
-        solids = [item for item in drawn if not item[3]]
-        holes = [item for item in drawn if item[3]]
-        cut_short = len(solids) + len(holes) > 9000
-        for _depth, pts, colour, hole, index, shade in (solids + holes)[:9000]:
+        items = self._items
+        solids = []
+        holes = []
+        shades = []
+        screen = None
+        if items:
+            # Project every triangle in one vectorised pass. Big meshes stay quick.
+            triangles = np.array([item[0] for item in items], dtype=float)
+            points, depth = self.project(triangles.reshape(-1, 3), eye, right, up,
+                                         forward)
+            screen = points.reshape(-1, 3, 2)
+            depth = depth.reshape(-1, 3)
+            kept = depth.min(axis=1) > 1.01
+            normals = np.cross(triangles[:, 1] - triangles[:, 0],
+                               triangles[:, 2] - triangles[:, 0])
+            lengths = np.linalg.norm(normals, axis=1)
+            safe = np.where(lengths > 1e-9, lengths, 1.0)
+            dot = np.abs((normals / safe[:, None] * light_dir).sum(axis=1))
+            shades = np.where(lengths > 1e-9, 0.5 + 0.5 * dot, 0.62)
+            order = np.argsort(-depth.mean(axis=1))
+            solids = [int(i) for i in order if kept[i] and not items[i][2]]
+            holes = [int(i) for i in order if kept[i] and items[i][2]]
+        cut_short = len(solids) + len(holes) > DRAW_TRIANGLE_LIMIT
+        for index in (solids + holes)[:DRAW_TRIANGLE_LIMIT]:
+            pts = screen[index]
+            colour, hole = items[index][1], items[index][2]
+            shade = float(shades[index])
             base = QColor("#ef4444" if hole else colour)
             base = base.lighter(int(100 * shade))
             if hole:
@@ -7315,7 +7389,7 @@ class Viewport3D(QWidget):
             painter.setBrush(QBrush(base))
             if hole:
                 painter.setPen(QPen(QColor("#ef4444"), 0.8))
-            elif len(self._items) > 700:
+            elif len(items) > 700:
                 # A dense mesh reads better without a line on every triangle.
                 painter.setPen(Qt.PenStyle.NoPen)
             else:
@@ -7331,7 +7405,7 @@ class Viewport3D(QWidget):
                                  "Drag empty space: turn   Right drag: move view")
         if cut_short:
             painter.drawText(12, self.height() - 12,
-                             "Large mesh: the view shows 9000 triangles.")
+                             f"Large mesh: the view shows {DRAW_TRIANGLE_LIMIT} triangles.")
         painter.end()
 
     def _draw_grid(self, painter, eye, right, up, forward):
@@ -7538,6 +7612,11 @@ class ObjectEditor3D(QWidget):
         self.btn_del = QPushButton("Delete")
         self.btn_del.clicked.connect(self.delete)
         left.addWidget(self.btn_del)
+        self.btn_combine = QPushButton("Combine (Cut Holes)")
+        self.btn_combine.setToolTip("Cut the hole shapes out of the solid shapes, "
+                                    "and make one new shape")
+        self.btn_combine.clicked.connect(self.combine_shapes)
+        left.addWidget(self.btn_combine)
         resize_row = QHBoxLayout()
         resize_row.addWidget(QLabel("Resize"))
         self.resize_combo = QComboBox()
@@ -7909,11 +7988,16 @@ class ObjectEditor3D(QWidget):
         for index, pos, size, bottom in self._drag_start:
             obj = self.scene.objects[index]
             if axis < 0:
-                obj.size = [max(1.0, round(value * factor, 2)) for value in size]
+                bigger = [max(1.0, round(value * factor, 2)) for value in size]
+                scale_mesh_object(obj, obj.size, bigger)
+                obj.size = bigger
                 obj.pos = [round(centre[k] + (pos[k] - centre[k]) * factor, 3)
                            for k in range(3)]
             else:
-                obj.size[axis] = max(1.0, round(size[axis] * factor, 2))
+                bigger = list(obj.size)
+                bigger[axis] = max(1.0, round(size[axis] * factor, 2))
+                scale_mesh_object(obj, obj.size, bigger)
+                obj.size = bigger
                 obj.pos[axis] = round(centre[axis] + (pos[axis] - centre[axis]) * factor, 3)
             if axis < 0 or axis == 2:
                 # A taller or shorter shape keeps its base where it was.
@@ -8158,6 +8242,7 @@ class ObjectEditor3D(QWidget):
         obj.size = [max(1.0, snapped(self.fields["sx"].value())),
                     max(1.0, snapped(self.fields["sy"].value())),
                     max(1.0, snapped(self.fields["sz"].value()))]
+        scale_mesh_object(obj, old_size, obj.size)
         if obj.equal_sides:
             # The square constraint stays on: both sides change together.
             if obj.size[0] != old_size[0]:
@@ -8258,6 +8343,7 @@ class ObjectEditor3D(QWidget):
     def add_shape(self, kind, label):
         self.scene.begin()
         self.scene.add(kind, label)
+        self.selected_group = None
         self.after_scene_change(True)
         self.app_ref.status_label.setText(f"Added a {label.lower()} to the 3D scene.")
 
@@ -8301,10 +8387,81 @@ class ObjectEditor3D(QWidget):
                    "yz": [0.0, 90.0, 0.0]}[plane]
         self.scene.objects.append(obj)
         self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
         self.scene.touch()
         self.after_scene_change(True)
         self.app_ref.status_label.setText(
             f"Added a {label.lower()} sketch, {depth:g} mm deep.")
+
+    def combine_shapes(self):
+        """Cut the hole shapes out of the solids, and make one new shape."""
+        picks = []
+        for item in self.list.selectedItems():
+            kind, value = self._row_data[self.list.row(item)]
+            if kind == "object":
+                picks.append(value)
+        if not picks:
+            picks = list(range(len(self.scene.objects)))
+        picks = sorted(set(picks))
+        if len(picks) < 2:
+            self.app_ref.status_label.setText(
+                "Pick at least two shapes: the solid ones and the hole ones.")
+            return
+        objects = [self.scene.objects[index] for index in picks]
+        solids = [obj for obj in objects if obj.kind != "mesh" and not obj.hole]
+        holes = [obj for obj in objects if obj.hole]
+        if not solids:
+            self.app_ref.status_label.setText(
+                "Mark at least one picked shape as a solid, not as A Hole.")
+            return
+        if not holes:
+            self.app_ref.status_label.setText(
+                "Mark at least one picked shape as A Hole, so the cut has a shape.")
+            return
+        self.app_ref.status_label.setText("Building the combined shape...")
+        QApplication.processEvents()
+        triangles = combine_objects(objects)
+        if not triangles:
+            QMessageBox.information(self, "Combine",
+                                    "Nothing is left after the cut.")
+            self.app_ref.status_label.setText("The cut left no shape.")
+            return
+        name, ok = QInputDialog.getText(self, "Combine Shapes",
+                                        "Name for the new shape:",
+                                        text=self.scene.next_name("Combined"))
+        if not ok or not name.strip():
+            self.app_ref.status_label.setText("Combine cancelled.")
+            return
+        self.scene.begin()
+        for index in reversed(picks):
+            self.scene.remove(index)
+        array = np.asarray(triangles, dtype=float)
+        corners_low = []
+        corners_high = []
+        for item in objects:
+            if item.hole or item.kind == "mesh":
+                continue
+            low_edge, high_edge = object_bounds(item)
+            corners_low.append(low_edge)
+            corners_high.append(high_edge)
+        if corners_low:
+            array = fit_mesh_bounds(array, np.min(np.vstack(corners_low), axis=0),
+                                    np.max(np.vstack(corners_high), axis=0))
+        low = array.reshape(-1, 3).min(axis=0)
+        high = array.reshape(-1, 3).max(axis=0)
+        centre = (low + high) * 0.5
+        obj = Obj3D("mesh", name.strip())
+        obj.mesh = array - centre
+        obj.pos = [float(centre[0]), float(centre[1]), float(centre[2])]
+        obj.size = [max(1.0, float(high[i] - low[i])) for i in range(3)]
+        obj.color = SHAPE_COLORS.get("mesh", "#cbd5e1")
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.app_ref.status_label.setText(
+            f"Made \u201c{obj.name}\u201d from the cut, with {len(obj.mesh)} triangles.")
 
     def duplicate(self):
         obj = self.scene.current()
@@ -8316,6 +8473,7 @@ class ObjectEditor3D(QWidget):
         clone.pos = [obj.pos[0] + 10.0, obj.pos[1] + 10.0, obj.pos[2]]
         self.scene.objects.append(clone)
         self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
         self.scene.touch()
         self.after_scene_change(True)
 
@@ -8362,12 +8520,12 @@ class ObjectEditor3D(QWidget):
         if not self.scene.objects:
             self.app_ref.status_label.setText("Add a shape before you export.")
             return
-        if any(scene_object_visible(self.scene, o) and o.kind == "mesh"
+        if any(scene_object_visible(self.scene, o) and o.hole and o.kind == "mesh"
                for o in self.scene.objects):
             QMessageBox.information(
                 self, "Export STL",
-                "Imported meshes are shown for reference only. Delete them before you "
-                "export, or the export holds only the shapes you added here.")
+                "A mesh cannot cut another shape. Mark a shape as A Hole to cut, "
+                "or use Combine to make a cut mesh first.")
         path, _ = QFileDialog.getSaveFileName(self, "Export STL Mesh",
                                              "3d_object.stl", "STL Mesh (*.stl)")
         if not path:
@@ -8749,6 +8907,7 @@ HELP_SECTIONS = [
          ("Export OBJ", "The 3D editor has Export OBJ below Export STL. Holes are cut in both files."),
          ("Sketch Constraints", "Sketch edges stay horizontal and vertical. Square keeps the sides equal. A polygon keeps equal sides and equal angles. Width, Height and Extrude are the dimension numbers."),
          ("Move and Resize in 3D", "Drag a shape with the left mouse button to move it. Drag the green square at the corner to make it bigger or smaller. Pick the axis in Resize to change one size only. A whole group moves, turns and resizes together."),
+         ("Combine Shapes in 3D", "Pick a solid shape and a shape marked A Hole, then press Combine. The hole cuts the solid, and the new shape replaces both. The new shape is a mesh of small steps. Undo brings the old shapes back."),
          ("Turn a 3D Group", "Pick the group row, then set RX, RY or RZ. The body turns around its middle, every shape keeps its place in the body, and the base stays on its height."),
          ("Keep the Base on the Plane", "Turning a body or resizing a shape on Z keeps the lowest point at the height it had, so nothing sinks under the work plane."),
          ("3D Position Z", "Z is the height of the bottom of the shape above the work plane. Z = 0 stands the shape on the plane. X = 0 and Y = 0 are the middle of the plane."),

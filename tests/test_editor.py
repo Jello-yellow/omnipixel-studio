@@ -1313,6 +1313,56 @@ def main():
     editor.fields["rx"].setValue(0.0)
     app.processEvents()
 
+    # Combine: a hole cuts a solid, and the cut makes one new shape.
+    editor.add_shape("box", "Box")
+    box_index = editor.scene.selected
+    editor.fields["sx"].setValue(40.0)
+    editor.fields["sy"].setValue(40.0)
+    editor.fields["sz"].setValue(40.0)
+    editor.add_shape("cylinder", "Cylinder")
+    hole_index = editor.scene.selected
+    editor.fields["sx"].setValue(16.0)
+    editor.fields["sy"].setValue(16.0)
+    editor.fields["sz"].setValue(40.0)
+    editor.btn_hole.setChecked(True)
+    app.processEvents()
+    rows = {value: row for row, (kind, value) in enumerate(editor._row_data)
+            if kind == "object"}
+    editor.list.setCurrentRow(rows[box_index])
+    editor.list.item(rows[hole_index]).setSelected(True)
+    app.processEvents()
+    count_before = len(editor.scene.objects)
+    QInputDialog.getText = staticmethod(lambda *a, **k: ("Cut Box", True))
+    editor.combine_shapes()
+    app.processEvents()
+    cut = editor.scene.objects[-1]
+    cut_volume = 0.0
+    if cut.kind == "mesh" and cut.mesh is not None and len(cut.mesh):
+        cut_volume = abs(float(np.einsum("ij,ij->i", cut.mesh[:, 0],
+                                         np.cross(cut.mesh[:, 1], cut.mesh[:, 2])).sum() / 6.0))
+    check("3D: a hole cuts a solid into a new shape",
+          cut.kind == "mesh" and cut.name == "Cut Box"
+          and len(editor.scene.objects) == count_before - 1
+          and 45000 < cut_volume < 64000
+          and abs(cut.size[0] - 40.0) < 0.05
+          and abs(omp.object_bottom(cut)) < 1e-6,
+          (cut.kind, cut.name, len(editor.scene.objects), round(cut_volume),
+           [round(v, 1) for v in cut.size]))
+
+    solo = omp.Scene3D()
+    solo.objects = [cut]
+    exported = omp.build_solid_mesh(solo)
+    check("3D: the cut shape goes into an export",
+          exported is not None and len(exported) == len(cut.mesh),
+          (None if exported is None else len(exported), len(cut.mesh)))
+
+    win.undo()
+    app.processEvents()
+    check("3D: undo brings the cut shapes back",
+          len(editor.scene.objects) == count_before
+          and any(obj.hole for obj in editor.scene.objects),
+          len(editor.scene.objects))
+
     scene_path = os.path.join(TMP, "scene3d.omp")
     QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (scene_path, ""))
     win.save_project()
