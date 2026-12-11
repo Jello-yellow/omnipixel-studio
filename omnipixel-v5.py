@@ -1,15 +1,19 @@
 import sys
 import os
 import glob
+import hashlib
 import io
 import json
 import copy
+import re
 import struct
 import time
 import shutil
 import subprocess
 import tempfile
 import traceback
+import urllib.request
+import zipfile
 
 # Global crash catcher so double-clicking on Windows never closes the console silently
 def handle_exception(exc_type, exc_value, exc_traceback):
@@ -37,14 +41,15 @@ try:
         QListWidgetItem, QColorDialog, QInputDialog, QButtonGroup, QTabWidget,
         QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox, QLineEdit,
         QFormLayout, QMenu, QGridLayout, QSplitter, QProgressBar, QDockWidget,
-        QTimeEdit, QTabBar
+        QTimeEdit, QTabBar, QTextBrowser
     )
     from PyQt6.QtCore import (Qt, QPoint, QRect, QRectF, QPointF, QSize, QTimer,
-                              QThread, pyqtSignal, QEvent, QTime, QObject)
+                              QThread, pyqtSignal, QEvent, QTime, QObject, QUrl)
     from PyQt6.QtGui import (
         QImage, QPixmap, QPainter, QPen, QColor, QFont, QBrush,         QAction, QActionGroup,
         QKeySequence, QPolygonF, QPainterPath, QIcon, QLinearGradient,
-        QRadialGradient, QCursor, QTransform, QShortcut, QFontMetrics
+        QRadialGradient, QCursor, QTransform, QShortcut, QFontMetrics, QPalette,
+        QDesktopServices
     )
 except ImportError as e:
     print(f"\nMissing required library: {e}")
@@ -5988,6 +5993,741 @@ class ToolOrderDialog(QDialog):
         return order, hidden
 
 
+# ---------------------------------------------------------------- updater ----
+APP_VERSION = "1.0.1"
+GITHUB_REPO = "Jello-yellow/omnipixel-studio"
+GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
+GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"
+UPDATE_AGENT = "OmniPixelStudio/" + APP_VERSION
+
+
+def parse_version(text):
+    """'v1.2.3' gives (1, 2, 3, 0). Text with no number gives ()."""
+    numbers = re.findall(r"\d+", str(text or ""))
+    if not numbers:
+        return ()
+    parts = [int(n) for n in numbers[:4]]
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts)
+
+
+def running_from_exe():
+    """True when the app runs from the packed Windows build."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def frozen_is_folder():
+    """True when the packed app is a folder that holds an _internal folder."""
+    if not running_from_exe():
+        return False
+    root = os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.isdir(os.path.join(root, "_internal"))
+
+
+def app_source_path():
+    """The .py file of the app, or None when it runs from the packed build."""
+    if running_from_exe():
+        return None
+    try:
+        return os.path.abspath(__file__)
+    except NameError:
+        return None
+
+
+class UpdateChecker(QThread):
+    """Ask GitHub for the newest release. Runs away from the window."""
+
+    done = pyqtSignal(object, str)
+
+    def run(self):
+        info, err = None, ""
+        try:
+            request = urllib.request.Request(
+                GITHUB_LATEST,
+                headers={"User-Agent": UPDATE_AGENT,
+                         "Accept": "application/vnd.github+json"})
+            with urllib.request.urlopen(request, timeout=15) as answer:
+                data = json.loads(answer.read().decode("utf-8", "replace"))
+            tag = str(data.get("tag_name") or "").strip()
+            info = {
+                "tag": tag,
+                "label": tag.lstrip("vV") or "new",
+                "notes": str(data.get("body") or "").strip(),
+                "page": str(data.get("html_url") or GITHUB_RELEASES),
+                "source": "",
+                "source_name": "",
+                "source_digest": "",
+                "zip": "",
+                "zip_name": "",
+                "zip_digest": "",
+                "exe": "",
+                "exe_name": "",
+                "exe_digest": "",
+            }
+            # Only files that GitHub itself lists for this release count. Each one
+            # must carry a sha256 checksum, so a changed file is refused.
+            for asset in data.get("assets") or []:
+                name = str(asset.get("name") or "")
+                url = str(asset.get("browser_download_url") or "")
+                digest = str(asset.get("digest") or "").strip()
+                if not name or not url or not digest.lower().startswith("sha256:"):
+                    continue
+                lower = name.lower()
+                if lower.endswith(".zip") and not info["zip"]:
+                    info["zip"] = url
+                    info["zip_name"] = name
+                    info["zip_digest"] = digest
+                elif lower.endswith(".py") and not info["source"]:
+                    info["source"] = url
+                    info["source_name"] = name
+                    info["source_digest"] = digest
+                elif lower.endswith(".exe") and "setup" not in lower and not info["exe"]:
+                    info["exe"] = url
+                    info["exe_name"] = name
+                    info["exe_digest"] = digest
+        except Exception as exc:
+            err = str(exc) or exc.__class__.__name__
+            if "urlopen" in err:
+                err = "No answer from GitHub. " + err
+            info = None
+        self.done.emit(info, err)
+
+
+class UpdateDownloader(QThread):
+    """Save one file from GitHub and check it against the release checksum."""
+
+    progress = pyqtSignal(int)
+    done = pyqtSignal(str, str)
+
+    def __init__(self, url, target, digest, parent=None):
+        super().__init__(parent)
+        self.url = url
+        self.target = target
+        self.digest = str(digest or "").strip().lower()
+
+    def _refuse(self, why):
+        """Drop the file and say why. Nothing is installed."""
+        try:
+            os.remove(self.target)
+        except OSError:
+            pass
+        self.done.emit("", why)
+
+    def run(self):
+        if not self.digest.startswith("sha256:"):
+            self.done.emit("", "The release lists no checksum for this file, "
+                              "so the update stopped.")
+            return
+        want = self.digest.split(":", 1)[1]
+        try:
+            request = urllib.request.Request(self.url, headers={"User-Agent": UPDATE_AGENT})
+            hasher = hashlib.sha256()
+            with urllib.request.urlopen(request, timeout=60) as answer:
+                total = int(answer.headers.get("Content-Length") or 0)
+                have = 0
+                with open(self.target, "wb") as out:
+                    while True:
+                        chunk = answer.read(65536)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        hasher.update(chunk)
+                        have += len(chunk)
+                        if total:
+                            self.progress.emit(min(100, int(have * 100 / total)))
+            if want != hasher.hexdigest():
+                self._refuse("The file does not match the checksum in the release. "
+                             "It was refused and deleted.")
+                return
+            self.progress.emit(100)
+            self.done.emit(self.target, "")
+        except Exception as exc:
+            self._refuse("The download failed. "
+                         + (str(exc) or exc.__class__.__name__))
+
+
+class UpdateDialog(QDialog):
+    """Show the new version, then download and install it from GitHub."""
+
+    def __init__(self, app_ref, info):
+        super().__init__(app_ref)
+        self.app_ref = app_ref
+        self.info = info
+        self.worker = None
+
+        self.setWindowTitle("OmniPixel Studio Update")
+        self.setModal(True)
+        self.setMinimumSize(620, 460)
+        self.resize(720, 540)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(9)
+
+        title = QLabel("Version " + info.get("label", "new") + " is on GitHub")
+        title.setStyleSheet("font-size: 17px; font-weight: bold;")
+        layout.addWidget(title)
+
+        if running_from_exe():
+            what = "program folder" if frozen_is_folder() else "program file"
+        else:
+            what = "Python file"
+        head = QLabel(f"You have version {APP_VERSION}. The update gets the new {what} "
+                      "from the release, checks it against the release checksum, "
+                      "then puts it in place.")
+        head.setWordWrap(True)
+        head.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(head)
+
+        notes = QTextBrowser()
+        notes.setPlainText(info.get("notes") or "The release page has the notes.")
+        notes.setStyleSheet("QTextBrowser { border: 1px solid #3f3f46; border-radius: 6px; }")
+        palette = notes.palette()
+        palette.setColor(QPalette.ColorRole.Base, QColor("#1f1f23"))
+        palette.setColor(QPalette.ColorRole.Text, QColor("#f4f4f5"))
+        notes.setPalette(palette)
+        layout.addWidget(notes, 1)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setVisible(False)
+        layout.addWidget(self.bar)
+
+        self.state = QLabel("")
+        self.state.setWordWrap(True)
+        self.state.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.state)
+
+        row = QHBoxLayout()
+        self.page_btn = QPushButton("Release Page")
+        self.page_btn.clicked.connect(self._open_page)
+        row.addWidget(self.page_btn)
+        row.addStretch()
+        self.later_btn = QPushButton("Later")
+        self.later_btn.clicked.connect(self.reject)
+        row.addWidget(self.later_btn)
+        self.go_btn = QPushButton("Update Now")
+        self.go_btn.setObjectName("primary")
+        self.go_btn.clicked.connect(self._start)
+        row.addWidget(self.go_btn)
+        layout.addLayout(row)
+
+    def _open_page(self):
+        QDesktopServices.openUrl(QUrl(self.info.get("page") or GITHUB_RELEASES))
+
+    def _start(self):
+        if running_from_exe() and frozen_is_folder():
+            url = self.info.get("zip")
+            digest = self.info.get("zip_digest")
+            name = self.info.get("zip_name")
+        elif running_from_exe():
+            url = self.info.get("exe")
+            digest = self.info.get("exe_digest")
+            name = self.info.get("exe_name")
+        else:
+            url = self.info.get("source")
+            digest = self.info.get("source_digest")
+            name = self.info.get("source_name")
+        if not url or not digest:
+            self.state.setText("This release has no file with a checksum on GitHub, "
+                               "so the update stopped. Use the Release Page button.")
+            return
+        self.go_btn.setEnabled(False)
+        self.later_btn.setEnabled(False)
+        self.page_btn.setEnabled(False)
+        self.bar.setVisible(True)
+        self.bar.setValue(0)
+        self.state.setText("Downloading from GitHub, then checking the checksum...")
+        name = name or "omnipixel_update"
+        target = os.path.join(tempfile.gettempdir(), "omnipixel_update_" + os.path.basename(name))
+        self.worker = UpdateDownloader(url, target, digest, self)
+        self.worker.progress.connect(self.bar.setValue)
+        self.worker.done.connect(self._downloaded)
+        self.worker.start()
+
+    def _unlock(self):
+        self.go_btn.setEnabled(True)
+        self.later_btn.setEnabled(True)
+        self.page_btn.setEnabled(True)
+        self.bar.setVisible(False)
+
+    def _downloaded(self, path, err):
+        if err:
+            self.state.setText(err)
+            self._unlock()
+            return
+        try:
+            if running_from_exe() and frozen_is_folder():
+                self._install_folder(path)
+            elif running_from_exe():
+                self._install_exe(path)
+            else:
+                self._install_file(path)
+        except Exception as exc:
+            self.state.setText("The update did not install. "
+                               + (str(exc) or exc.__class__.__name__))
+            self._unlock()
+
+    def _install_file(self, path):
+        """Put the new .py file in place, and start it again."""
+        target = app_source_path()
+        if not target:
+            raise ValueError("The app file is not found.")
+        text = io.open(path, encoding="utf-8", errors="replace").read()
+        if "class OmniPixelApp" not in text or "def main(" not in text:
+            raise ValueError("The downloaded file is not OmniPixel Studio.")
+        found = re.search(r'^APP_VERSION\s*=\s*["\']([^"\']+)["\']', text, re.M)
+        if not found:
+            raise ValueError("The downloaded file has no version number.")
+        if parse_version(found.group(1)) < parse_version(self.info.get("tag")):
+            raise ValueError("The downloaded file is older than the release.")
+        backup = target + ".bak"
+        try:
+            shutil.copy2(target, backup)
+        except Exception:
+            backup = ""
+        fresh = target + ".new"
+        shutil.copy2(path, fresh)
+        os.replace(fresh, target)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        dirty = any(getattr(doc, "dirty", False)
+                    for doc in getattr(self.app_ref, "docs", []) if doc.engine is not None)
+        self.accept()
+        note = ""
+        if backup:
+            note = "\n\nYour old file is kept as " + os.path.basename(backup) + "."
+        self.state.setText("Version " + self.info.get("label", "") + " is in place.")
+        if dirty:
+            QMessageBox.information(
+                self.app_ref, "Update Ready",
+                "The new version is in place. Save your work, close the editor, "
+                "then open it again to use the new version." + note)
+            return
+        QMessageBox.information(
+            self.app_ref, "Update Ready",
+            "The new version is in place. The editor starts it again now." + note)
+        subprocess.Popen([sys.executable, target], cwd=os.path.dirname(target),
+                         close_fds=True)
+        self.app_ref.close()
+
+    def _install_exe(self, path):
+        """Swap in the new one-file program, then start it again."""
+        exe = os.path.abspath(sys.executable)
+        script = os.path.join(tempfile.gettempdir(), "omnipixel_update.bat")
+        pid = os.getpid()
+        lines = [
+            "@echo off",
+            "set /a tries=0",
+            ":wait",
+            'tasklist /FI "PID eq %d" 2>nul | find "%d" >nul' % (pid, pid),
+            "if errorlevel 1 goto swap",
+            "timeout /t 1 /nobreak >nul",
+            "set /a tries+=1",
+            "if %tries% lss 600 goto wait",
+            "exit /b",
+            ":swap",
+            'copy /y "%s" "%s" >nul' % (path, exe),
+            'del "%s" >nul 2>nul' % path,
+            'start "" "%s"' % exe,
+            'del "%%~f0"',
+        ]
+        io.open(script, "w", encoding="utf-8", newline="\r\n").write("\r\n".join(lines) + "\r\n")
+        subprocess.Popen(["cmd", "/c", script], close_fds=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        self.accept()
+        QMessageBox.information(
+            self.app_ref, "Update Ready",
+            "Version " + self.info.get("label", "") + " is ready.\n\n"
+            "The editor closes now and starts again by itself in a few seconds.")
+        self.app_ref.close()
+
+    def _install_folder(self, path):
+        """Unpack the new program folder, swap it in after the app closes, and start it."""
+        exe = os.path.abspath(sys.executable)
+        root = os.path.dirname(exe)
+        exe_name = os.path.basename(exe)
+        work = os.path.join(tempfile.gettempdir(), "omnipixel_update_unpack")
+        shutil.rmtree(work, ignore_errors=True)
+        os.makedirs(work, exist_ok=True)
+        with zipfile.ZipFile(path) as archive:
+            archive.extractall(work)
+        source = ""
+        for folder, _dirs, files in os.walk(work):
+            if exe_name in files:
+                source = folder
+                break
+        if not source:
+            raise ValueError("The zip holds no " + exe_name + ".")
+        script = os.path.join(tempfile.gettempdir(), "omnipixel_update.bat")
+        pid = os.getpid()
+        lines = [
+            "@echo off",
+            "set /a tries=0",
+            ":wait",
+            'tasklist /FI "PID eq %d" 2>nul | find "%d" >nul' % (pid, pid),
+            "if errorlevel 1 goto swap",
+            "timeout /t 1 /nobreak >nul",
+            "set /a tries+=1",
+            "if %tries% lss 600 goto wait",
+            "exit /b",
+            ":swap",
+            'robocopy "%s" "%s" /E /R:3 /W:1 /NFL /NDL /NJH /NJS >nul' % (source, root),
+            'start "" "%s"' % os.path.join(root, exe_name),
+            'rmdir /s /q "%s" >nul 2>nul' % work,
+            'del "%%~f0"',
+        ]
+        io.open(script, "w", encoding="utf-8", newline="\r\n").write("\r\n".join(lines) + "\r\n")
+        subprocess.Popen(["cmd", "/c", script], close_fds=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        self.accept()
+        QMessageBox.information(
+            self.app_ref, "Update Ready",
+            "Version " + self.info.get("label", "") + " is ready.\n\n"
+            "The editor closes now and starts again by itself in a few seconds.")
+        self.app_ref.close()
+
+
+HELP_SECTIONS = [
+    ("Start here",
+     "Open a picture, then find your way around the window.",
+     [
+         ("Ctrl+O", "Open an image. Camera RAW files work too."),
+         ("Ctrl+N", "New blank canvas. Pick a size or a preset."),
+         ("Ctrl+Shift+O", "Import an image as a new layer on top of the stack."),
+         ("File &gt; Open Recent", "The last 8 files you opened."),
+         ("Tab", "Hide or show both side panels, for more room to paint."),
+         ("Ctrl+0", "Fit the whole picture on the screen."),
+         ("Status bar", "Shows the last action, and a hint for the active tool."),
+     ]),
+
+    ("Tools (28)",
+     "A letter key picks the tool. Smudge, Blur, Sharpen and Sponge have no "
+     "letter key; pick them in the Tools menu.",
+     [
+         ("V", "<b>Move</b> &mdash; Drag to shift the active layer, or the selected part of it."),
+         ("M", "<b>Marquee</b> &mdash; Drag a rectangular selection. Click once to clear it."),
+         ("Shift+M", "<b>Ellipse</b> &mdash; Drag an elliptical selection."),
+         ("L", "<b>Lasso</b> &mdash; Drag freehand to select a shape."),
+         ("W", "<b>Magic Wand</b> &mdash; Click to select an area of a similar color."),
+         ("P", "<b>Pen</b> &mdash; Click for a corner, drag for a curve. Click the first point to close."),
+         ("Shift+P", "<b>Freeform Pen</b> &mdash; Drag a freehand path. Its points stay editable."),
+         ("A", "<b>Path Select</b> &mdash; Move the points and handles of a path."),
+         ("C", "<b>Crop</b> &mdash; Drag a box, then press Enter or click Apply Crop."),
+         ("B", "<b>Brush</b> &mdash; Paint on the active layer, or on its mask."),
+         ("E", "<b>Eraser</b> &mdash; Erase pixels to clear."),
+         ("Shift+E", "<b>Magic Eraser</b> &mdash; Click to erase an area of a similar color."),
+         ("S", "<b>Clone</b> &mdash; Alt+Click to sample, then drag to copy that area."),
+         ("J", "<b>Heal</b> &mdash; Alt+Click a clean area, then paint over the flaw."),
+         ("Tools menu", "<b>Smudge</b> &mdash; Drag to pull pixels along."),
+         ("Tools menu", "<b>Blur</b> &mdash; Drag to soften pixels."),
+         ("Tools menu", "<b>Sharpen</b> &mdash; Drag to sharpen pixels."),
+         ("O", "<b>Dodge</b> &mdash; Lighten the area you paint."),
+         ("Shift+O", "<b>Burn</b> &mdash; Darken the area you paint."),
+         ("Tools menu", "<b>Sponge</b> &mdash; Drag to boost or lower the color saturation."),
+         ("T", "<b>Text</b> &mdash; Click the picture to add a text layer."),
+         ("I", "<b>Eyedropper</b> &mdash; Click to pick a color as the foreground."),
+         ("G", "<b>Bucket</b> &mdash; Click to flood fill an area of a similar color."),
+         ("Shift+G", "<b>Gradient</b> &mdash; Drag to fill from the foreground to the background color."),
+         ("N", "<b>Line</b> &mdash; Drag to draw a straight line."),
+         ("U", "<b>Rect</b> &mdash; Drag to draw a filled rectangle."),
+         ("Z", "<b>Zoom</b> &mdash; Click to zoom in. Alt+Click zooms out."),
+         ("H", "<b>Hand</b> &mdash; Drag to move the view. Space+drag does the same."),
+     ]),
+
+    ("Brush and paint",
+     "The brush panel sets how the paint looks and mixes.",
+     [
+         ("Presets", "Pencil, Hard Round, Airbrush, Marker, Calligraphy, Spray, "
+                     "Chalk, Watercolor, Soft Light and Eraser."),
+         ("Mode", "How the paint mixes with the layer: Normal, Multiply, Screen, "
+                  "Soft Light, Erase and more."),
+         ("Size", "The width of the tip, in pixels."),
+         ("Hardness", "A hard tip has a crisp edge. A soft tip fades out."),
+         ("Opacity", "The strength of one stroke."),
+         ("Spacing", "The gap between dabs. A small gap makes a smooth line."),
+         ("Scatter", "Spreads the dabs away from the stroke line."),
+         ("Roundness", "Makes an oval tip instead of a round one."),
+         ("Angle", "Turns that oval tip."),
+         ("Taper", "Fades the tip in at the start of a stroke."),
+         ("Use pen pressure", "Lets a drawing tablet change the size. A mouse has no pressure."),
+         ("Dual tip", "Adds a second, smaller tip beside the main tip."),
+         ("Save Preset", "Keeps all of these settings under your own name."),
+         ("[ and ]", "Brush size down and up by 5 pixels."),
+         ("Alt+Click", "Picks a color as the foreground. Works with most tools."),
+         ("Right-click", "A menu that follows the active tool."),
+     ]),
+
+    ("Pen and paths",
+     "A pen path stays editable. You can fill it, stroke it, or turn it into a selection.",
+     [
+         ("Click", "Adds a corner point."),
+         ("Drag", "Makes a smooth curve. The handles set the shape."),
+         ("Click the first point", "Closes the path."),
+         ("Click a path line", "Adds a point there."),
+         ("Double-click a point", "Switches it between a corner and a smooth curve."),
+         ("A", "Path Select moves points and handles. Delete removes the selected point."),
+         ("Pen Mode: Path", "Keeps the path open for more edits."),
+         ("Pen Mode: Shape", "Fills the path with the foreground color."),
+         ("Pen Mode: Selection", "Turns the path into a selection."),
+         ("Fill Path / Stroke Path", "Use the tool buttons at any time."),
+         ("Make Selection", "Turns the finished path into a selection."),
+         ("Enter", "Finishes the path you are drawing."),
+         ("Esc", "Cancels the path you are drawing. Finished paths stay."),
+         ("Ctrl+Z", "Undoes a path edit, step by step."),
+     ]),
+
+    ("Selections",
+     "A selection limits what an edit can change. Filters and fills apply only inside it.",
+     [
+         ("Ctrl+A", "Select the whole layer."),
+         ("Ctrl+D", "Deselect."),
+         ("Ctrl+Shift+I", "Invert the selection."),
+         ("Feather", "Softens the edge of the selection."),
+         ("Grow", "Makes the selection 4 pixels bigger."),
+         ("Select Subject", "Finds the subject and selects it. An AI-style cutout."),
+         ("Magic Cutout", "Removes the background behind the subject."),
+         ("Ctrl+C", "Copies the selection, or the whole layer when nothing is selected."),
+         ("Ctrl+V", "Pastes the copy as a new layer, in the same place."),
+         ("Ctrl+X", "Cuts the selection to a new layer above the active layer."),
+         ("Marquee click", "A click with the marquee or ellipse clears the selection."),
+         ("Alt+Backspace", "Fills the selection with the foreground color."),
+         ("Stroke Selection", "Draws a line around the selection."),
+         ("Content-Aware Fill", "Fills the selection with the colors around it."),
+     ]),
+
+    ("Layers, masks and styles",
+     "A picture is a stack of layers. The top layer covers the ones below it.",
+     [
+         ("Ctrl+Shift+N", "New empty layer."),
+         ("Ctrl+J", "Duplicate the active layer."),
+         ("Ctrl+E", "Merge the active layer down into the one below."),
+         ("Ctrl+] / Ctrl+[", "Move the layer up or down one place."),
+         ("Blend mode", "26 modes, such as Multiply, Screen, Overlay and Soft Light."),
+         ("Opacity", "How much of the layer below shows through."),
+         ("Add Mask", "Adds a mask from the selection, so the layer shows only inside it."),
+         ("Apply Mask", "Keeps the mask result, and drops the mask."),
+         ("Remove Mask", "Drops the mask and shows the whole layer again."),
+         ("Layer Style", "Adds a drop shadow, an outer glow or a stroke. The layer list shows fx."),
+         ("+ Group", "Makes a group. Group blend and opacity act on every layer in the group."),
+         ("Clip to layer below", "Keeps the layer inside the shape of the layer below."),
+         ("Toggle Layer Lock", "Stops edits on that layer."),
+         ("Flatten Image", "Merges all layers into one."),
+     ]),
+
+    ("Tone, color and detail",
+     "The tabs on the right panel change the active layer. The sliders do not "
+     "destroy pixels; you can set them back to zero.",
+     [
+         ("Tone tab", "Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Gamma, Clarity."),
+         ("Color tab", "Temperature, Tint, Hue Shift, Saturation, Vibrance, Lightness, Dehaze."),
+         ("Effects tab", "Sharpness, Noise Reduction, Micro De-Blur, Vignette, Film Grain, Posterize."),
+         ("Labs tab", "3D Relight with a light X and Y, and Style DNA from a reference picture."),
+         ("Check boxes", "Monochrome / B&amp;W, Invert Negative and Sepia Tone."),
+         ("Ctrl+Shift+L", "Auto Tone. Auto Contrast and Auto Color are in the same menu."),
+         ("Ctrl+U", "Hue / Saturation."),
+         ("Ctrl+B", "Color Balance."),
+         ("Ctrl+L", "Levels."),
+         ("Ctrl+Shift+U", "Desaturate."),
+         ("Ctrl+I", "Invert the colors."),
+         ("Image menu", "Brightness / Contrast, Posterize, Threshold and Sepia."),
+     ]),
+
+    ("Filters",
+     "A filter changes the pixels of the active layer. Inside a selection, it changes only that part.",
+     [
+         ("Blur", "Gaussian Blur, Box Blur, Motion Blur and Radial / Zoom Blur."),
+         ("Sharpen", "Unsharp Mask, Sharpen, High Pass and Edge Enhance."),
+         ("Noise", "Add Noise, Median, Reduce Noise and Film Grain."),
+         ("Distort", "Ripple, Twirl and Pixelate / Mosaic."),
+         ("Stylize", "Oil Paint, Cartoon, Pencil Sketch, Emboss, Find Edges and Soft Glow."),
+         ("Vignette", "Darkens or lightens the edges of the picture."),
+         ("Preview", "Each filter window shows the result as you move the slider."),
+     ]),
+
+    ("Text",
+     "Text stays as text. You can change the words at any time.",
+     [
+         ("T", "Click the picture and type. The text goes on its own layer."),
+         ("Layer &gt; Edit Text", "Changes the words, size, color and place of a text layer."),
+     ]),
+
+    ("Files, save and export",
+     "A project keeps every layer. An export makes one flat picture.",
+     [
+         ("Ctrl+S", "Saves an .omp project with all layers, masks and styles."),
+         ("Ctrl+Alt+O", "Opens an .omp project."),
+         ("Ctrl+Shift+E", "Exports a flat picture as PNG, JPEG, WebP and more."),
+         ("Ctrl+Shift+S", "Exports all layers as a layered PSD that other editors can open."),
+         ("Ctrl+O", "Opens a PSD and keeps its layers, names and blend modes."),
+         ("Ctrl+Shift+C", "Image Converter: changes the file type of one or many files."),
+         ("Ctrl+Alt+B", "Batch Process: runs one edit on a whole folder."),
+         ("Export Maps", "Normal map and height map PNG files for 3D work."),
+         ("Autosave", "The editor writes a recovery copy every 2 minutes."),
+         ("Ctrl+Q", "Quit. Open tabs ask before they close."),
+     ]),
+
+    ("View, zoom and guides",
+     "Move the picture without moving the pixels.",
+     [
+         ("Space+drag", "Moves the view."),
+         ("Mouse wheel", "Zooms at the mouse point."),
+         ("Ctrl+wheel", "Turns the view."),
+         ("Ctrl+0 / Ctrl+1", "Fit on screen, or show at 100 percent."),
+         ("Ctrl++ / Ctrl+-", "Zoom in and out."),
+         ("Ctrl+, / Ctrl+.", "Turn the view left and right by 15 degrees."),
+         ("Ctrl+\\", "Before and after split view."),
+         ("Rulers", "The top and left rulers show pixels. Drag from a ruler to add a guide."),
+         ("View menu", "Shows or hides the rulers, the guides and the checker for clear pixels, "
+                       "and clears all guides."),
+         ("Tab", "Hides both side panels."),
+     ]),
+
+    ("Convert, video and animation",
+     "The Convert menu holds the tools that work on whole files.",
+     [
+         ("Image Converter", "PNG, JPEG, WebP, TIFF, BMP, GIF, ICO, TGA, PPM or PDF."),
+         ("Image to 3D Object", "Builds a simple 3D object from the light and dark of the picture."),
+         ("Video Style Converter", "Applies a look to a video and writes a new file."),
+         ("Video Mode", "Opens a video as frames you can edit."),
+         ("Animation", "Opens an animation, or makes a new one."),
+         ("Ctrl+Shift+B", "Remove Background: cuts out the subject, a background color, "
+                          "or the selection. The background goes clear."),
+     ]),
+
+    ("Automation and the workspace",
+     "Repeat an edit, or make the window fit the way you work.",
+     [
+         ("Ctrl+Alt+A", "Actions: records your edits, then plays them again."),
+         ("Check for Updates", "Asks GitHub for a newer version, then downloads and installs it."),
+         ("Ctrl+Z / Ctrl+Shift+Z", "Undo and redo. Ctrl+Y also redoes."),
+         ("Ctrl+T", "Free Transform on the active layer."),
+         ("Arrange Tools", "Sets the tool order, or hides the tools you do not use."),
+         ("Put the Tool Panel", "Left, right, bottom, or in a floating window."),
+         ("Reset Tool Layout", "Goes back to the default tools."),
+         ("New Project Tab", "A second picture in the same window. Copy and paste works between tabs."),
+         ("Ctrl+Alt+I / Ctrl+Alt+C", "Image Size and Canvas Size."),
+     ]),
+]
+
+
+class HelpGuideDialog(QDialog):
+    """A wide, scrollable guide with a filter box.
+
+    The height follows the free space on the screen, so the window never runs
+    past the bottom edge.
+    """
+
+    def __init__(self, app_ref):
+        super().__init__(app_ref)
+        self.setWindowTitle("Shortcuts & Tool Guide")
+        self.setModal(True)
+        self.setMinimumSize(720, 430)
+        self._fit_to_screen()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(9)
+
+        title = QLabel("Shortcuts & Tool Guide")
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        layout.addWidget(title)
+
+        sub = QLabel("Every tool, key and feature, grouped by the job you want to do. "
+                     "Type in the box to find one.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(sub)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Find a tool, a key or a feature...")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._render)
+        layout.addWidget(self.search)
+
+        self.view = QTextBrowser()
+        self.view.setOpenLinks(False)
+        self.view.setStyleSheet("QTextBrowser { border: 1px solid #3f3f46; "
+                                "border-radius: 6px; padding: 6px; }")
+        palette = self.view.palette()
+        palette.setColor(QPalette.ColorRole.Base, QColor("#1f1f23"))
+        palette.setColor(QPalette.ColorRole.Text, QColor("#f4f4f5"))
+        self.view.setPalette(palette)
+        self.view.document().setDefaultFont(QFont("Segoe UI", 10))
+        layout.addWidget(self.view, 1)
+
+        row = QHBoxLayout()
+        self.count = QLabel("")
+        self.count.setStyleSheet("color: #a1a1aa;")
+        row.addWidget(self.count)
+        row.addStretch()
+        close_btn = QPushButton("Close")
+        close_btn.setObjectName("primary")
+        close_btn.clicked.connect(self.accept)
+        row.addWidget(close_btn)
+        layout.addLayout(row)
+
+        self._render()
+        self.search.setFocus()
+
+    def _fit_to_screen(self):
+        """Pick a size that fits the screen, with room to spare."""
+        width, height = 1140, 840
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            width = max(720, min(width, area.width() - 70))
+            height = max(430, min(height, area.height() - 80))
+        self.resize(width, height)
+
+    def _render(self, *_args):
+        query = self.search.text().strip().lower()
+        parts = [
+            "<html><body>",
+            "<p style='color:#a1a1aa; margin:0;'>OmniPixel Studio &mdash; 28 tools, "
+            "26 blend modes, masks, layer styles, adjustments, filters, pen paths "
+            "and PSD export.</p>",
+        ]
+        shown = 0
+        for title, intro, rows in HELP_SECTIONS:
+            hits = rows
+            if query:
+                hits = [r for r in rows
+                        if query in r[0].lower() or query in r[1].lower()]
+                if not hits and (query in title.lower() or query in intro.lower()):
+                    hits = rows
+                if not hits:
+                    continue
+            shown += len(hits)
+            parts.append("<h2 style='color:#60a5fa; font-size:13pt; "
+                         f"margin:15px 0 2px 0;'>{title}</h2>")
+            if intro:
+                parts.append(f"<p style='color:#d4d4d8; margin:0 0 6px 0;'>{intro}</p>")
+            parts.append("<table width='100%' cellspacing='0' cellpadding='4' border='0'>")
+            for keys, text in hits:
+                parts.append("<tr><td width='160' valign='top' "
+                             "style='color:#fbbf24; font-weight:bold;'>"
+                             f"{keys}</td><td valign='top'>{text}</td></tr>")
+            parts.append("</table>")
+        if shown == 0:
+            parts.append("<p style='color:#fca5a5; margin-top:16px;'>No match. "
+                         "Try a shorter word, such as brush, mask or zoom.</p>")
+            self.count.setText("No match")
+        elif query:
+            self.count.setText(f"{shown} entries match")
+        else:
+            self.count.setText(f"{shown} entries")
+        parts.append("</body></html>")
+        self.view.setHtml("".join(parts))
+
+
 OBJECT_HEIGHT_SOURCES = [
     ("Brightness", "bright"), ("Darkness", "dark"),
     ("Red channel", "red"), ("Green channel", "green"), ("Blue channel", "blue"),
@@ -7632,6 +8372,9 @@ class OmniPixelApp(QMainWindow):
         m_help = bar.addMenu("&Help")
         self._action(m_help, "Shortcuts & Tool Guide", self._show_help)
         self._action(m_help, "About OmniPixel", self._show_about)
+        m_help.addSeparator()
+        self._action(m_help, "Check for Updates...",
+                     lambda: self.check_for_updates(True))
 
     def _action(self, menu, label, slot, shortcut=None, checkable=False, checked=False):
         act = QAction(label, self)
@@ -11321,89 +12064,45 @@ class OmniPixelApp(QMainWindow):
 
     # ---------- help ----------
     def _show_help(self):
-        text = (
-            "TOOLS\n"
-            "V Move · M Marquee · Shift+M Ellipse · L Lasso · W Wand · C Crop\n"
-            "P Pen · Shift+P Freeform Pen · B Brush · E Eraser · Shift+E Magic Eraser\n"
-            "S Clone · J Heal · O Dodge · Shift+O Burn · T Text · I Eyedropper\n"
-            "G Bucket · Shift+G Gradient · N Line · U Rect · Z Zoom · H Hand\n"
-            "Smudge, Blur, Sharpen and Sponge have no letter key; use the Tools menu.\n"
-            "Space+drag pans the view. The mouse wheel zooms.\n\n"
-            "Brushes and modes\n"
-            "  Pick a preset: Pencil, Airbrush, Marker, Spray, Chalk, Watercolor and more.\n"
-            "  Mode sets how paint mixes: Normal, Multiply, Screen, Soft Light, Erase...\n"
-            "  Spacing sets the gap between dabs. Scatter spreads the dabs.\n"
-            "  Roundness makes an oval tip. Angle turns that oval.\n"
-            "  Taper fades the tip in at the start of a stroke.\n"
-            "  Use pen pressure lets a drawing tablet change the size.\n"
-            "  Dual tip adds a second small tip beside the main one.\n"
-            "  Save Preset stores all of these under your own name.\n\n"
-            "Pen and paths\n"
-            "  Click adds a point. Drag makes a curve. Click the first point to close.\n"
-            "  Click a path line to add a point there.\n"
-            "  Double-click a point to switch it between a corner and a smooth curve.\n"
-            "  Path Select (A) moves points and handles. Delete removes a point.\n"
-            "  Path edits can be undone with Ctrl+Z.\n"
-            "  Pen Mode: Path keeps the path, Shape fills it, Selection makes a selection.\n"
-            "  Use Make Selection, Fill Path, Stroke Path or Delete Path at any time.\n\n"
-            "Layer styles\n"
-            "  Layer > Layer Style adds a drop shadow, an outer glow or a stroke.\n"
-            "  A layer with a style shows 'fx' in the layer list.\n\n"
-            "Groups and clipping\n"
-            "  Pick a group in the layers panel, or press + Group to make one.\n"
-            "  Group opacity and blend act on all layers in the group.\n"
-            "  Clip to layer below keeps a layer inside the shape of the layer below.\n\n"
-            "Text\n"
-            "  Text layers stay editable. Layer > Edit Text changes the words,\n"
-            "  size, color and place at any time.\n\n"
-            "Painting\n"
-            "  [ and ] change brush size. Alt+Click samples a color.\n"
-            "  Alt+Click with Clone or Heal sets the source point.\n"
-            "  Right-click the picture for a menu that follows the active tool.\n\n"
-            "Convert and cut out\n"
-            "  File > Image Converter changes any image to PNG, JPEG, WebP, TIFF,\n"
-            "  BMP, GIF, ICO, TGA, PPM or PDF. Add many files at once.\n"
-            "  Layer > Remove Background cuts out the subject automatically,\n"
-            "  by background color, or to the selection. The background goes clear.\n\n"
-            "Selections\n"
-            "  Edits, filters and fills apply only inside a selection.\n"
-            "  Ctrl+A all · Ctrl+D deselect · Ctrl+Shift+I invert.\n"
-            "  A click with the marquee or ellipse clears the selection.\n"
-            "  Ctrl+C copies the selection, or the whole layer with no selection.\n"
-            "  Ctrl+X cuts the selection to a new layer above the active layer.\n"
-            "  Ctrl+V pastes the copied selection as a new layer in the same place.\n"
-            "  Select > Select Subject gives an AI style cutout.\n\n"
-            "Layers\n"
-            "  Ctrl+J duplicate · Ctrl+E merge down · Ctrl+Shift+N new layer.\n"
-            "  Add a mask from a selection, then apply or drop it.\n\n"
-            "Edit\n"
-            "  Ctrl+Z undo · Ctrl+Shift+Z redo · Ctrl+T free transform.\n"
-            "  Ctrl+S saves an .omp project with all layers.\n"
-            "  File > Export Layers as PSD writes a PSD other editors can open.\n"
-            "  Open a PSD to keep its layers, blend modes and names.\n"
-            "  File > Batch Process runs one edit on many files.\n"
-            "  Ctrl+Alt+A opens Actions: record edits, then play them again.\n"
-            "  The editor auto-saves a recovery copy every 2 minutes.\n"
-            "  File > Open Recent keeps the last 8 files.\n"
-            "  Press Tab to hide or show both side panels.\n\n"
-            "View\n"
-            "  Top and left rulers show image pixels. Drag from a ruler to add a guide.\n"
-            "  Ctrl+wheel turns the view. The wheel zooms at the mouse point.\n"
-            "  View > Clear Guides removes all guides.\n\n"
-            "Color\n"
-            "  The swatch row under the colors sets the foreground color.\n"
-            "  The dashed row under it keeps the colors you used last.\n\n"
-            "Size\n"
-            "  New Canvas asks for width and height, or pick a preset.\n"
-            "  Image > Image Size (Ctrl+Alt+I) and Canvas Size do the same.\n"
-            "  Use 'Keep aspect ratio' to link width and height.\n"
-        )
-        QMessageBox.information(self, "Shortcuts & Tool Guide", text)
+        HelpGuideDialog(self).exec()
+
+    def check_for_updates(self, manual=True):
+        """Ask GitHub for the newest release. The window never waits for it."""
+        worker = getattr(self, "_update_worker", None)
+        if worker is not None and worker.isRunning():
+            if manual:
+                self.status_label.setText("Already looking for an update...")
+            return
+        if manual:
+            self.status_label.setText("Looking for an update on GitHub...")
+        worker = UpdateChecker(self)
+        worker.done.connect(
+            lambda info, err: self._update_checked(info, err, manual))
+        self._update_worker = worker
+        worker.start()
+
+    def _update_checked(self, info, err, manual):
+        """Decide what to say after the GitHub answer arrives."""
+        if err or not info:
+            if manual:
+                QMessageBox.warning(self, "Check for Updates",
+                                    "Could not reach GitHub.\n\n"
+                                    + (err or "GitHub gave no answer."))
+                self.status_label.setText("The update check failed.")
+            return
+        newest = parse_version(info.get("tag"))
+        if newest and newest > parse_version(APP_VERSION):
+            self.status_label.setText("Version " + info.get("label", "") + " is ready to install.")
+            UpdateDialog(self, info).exec()
+        elif manual:
+            QMessageBox.information(self, "Check for Updates",
+                                    f"You have the newest version ({APP_VERSION}).")
+            self.status_label.setText("You have the newest version.")
 
     def _show_about(self):
         QMessageBox.information(
             self, "About OmniPixel",
-            "OmniPixel Studio\n\n"
+            f"OmniPixel Studio {APP_VERSION}\n\n"
             "A Photoshop-class layer editor built with PyQt6, NumPy, OpenCV and Pillow.\n\n"
             "Layer stack with 26 blend modes, masks and layer styles, non-destructive\n"
             "tone, color and detail adjustments, selection tools, 25 filters, editable\n"
@@ -11418,6 +12117,8 @@ def main():
     app = QApplication(sys.argv)
     window = OmniPixelApp()
     window.show()
+    if not os.environ.get("OMNIPIXEL_NO_UPDATE"):
+        QTimer.singleShot(6000, lambda: window.check_for_updates(False))
     if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         path = sys.argv[1]
         QTimer.singleShot(400, lambda: window.open_path(path))
