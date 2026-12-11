@@ -1281,7 +1281,37 @@ def main():
           all(b[0] > s[0] and abs(b[1] - s[1]) < 1e-9 and abs(b[2] - s[2]) < 1e-9
               for b, s in zip(one_after, one_before)),
           (one_before, one_after))
+
+    # Z only: the base stays at the height it had, so nothing sinks through.
+    editor.fields["z"].setValue(10.0)
+    app.processEvents()
+    base_before = editor._group_bottom("Test Body")
+    editor.resize_combo.setCurrentIndex(editor.resize_combo.findData(2))  # Z only
+    view.refresh_items()
+    handle = view.handle_rect()
+    hx, hy = int(handle.center().x()), int(handle.center().y())
+    QTest.mousePress(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     QPoint(hx, hy))
+    QTest.mouseMove(view, QPoint(hx + 40, hy + 40))
+    app.processEvents()
+    QTest.mouseRelease(view, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(hx + 40, hy + 40))
+    app.processEvents()
+    base_after = editor._group_bottom("Test Body")
+    z_sizes = [round(obj.size[2], 2) for obj in editor.scene.assembly_members("Test Body")]
+    check("3D: a Z resize keeps the base on its height",
+          abs(base_after - base_before) < 1e-6
+          and all(abs(value - 20.0) > 0.5 for value in z_sizes),
+          (base_before, base_after, z_sizes))
+
     editor.resize_combo.setCurrentIndex(0)
+    editor.fields["rx"].setValue(35.0)
+    app.processEvents()
+    turned_base = editor._group_bottom("Test Body")
+    check("3D: turning a group keeps its base on the plane",
+          abs(turned_base - base_before) < 1e-3, (base_before, turned_base))
+    editor.fields["rx"].setValue(0.0)
+    app.processEvents()
 
     scene_path = os.path.join(TMP, "scene3d.omp")
     QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (scene_path, ""))

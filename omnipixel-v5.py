@@ -7404,7 +7404,11 @@ class Viewport3D(QWidget):
                 return
             index = self.object_at(event.position())
             if index is not None:
-                self.editor.select_index(index)
+                obj = self.scene.objects[index]
+                # Dragging a part of the picked body keeps the body picked.
+                if not (self.editor.selected_group
+                        and obj.assembly == self.editor.selected_group):
+                    self.editor.select_index(index)
                 self.editor.begin_mouse_edit()
                 self._drag = "shape"
                 return
@@ -7862,9 +7866,11 @@ class ObjectEditor3D(QWidget):
 
     def begin_mouse_edit(self):
         """Remember the start of a mouse drag. A plain click makes no undo step."""
-        self._drag_start = [(index, list(self.scene.objects[index].pos),
-                             list(self.scene.objects[index].size))
-                            for index in self.selection_indices()]
+        self._drag_start = []
+        for index in self.selection_indices():
+            obj = self.scene.objects[index]
+            self._drag_start.append((index, list(obj.pos), list(obj.size),
+                                     object_bottom(obj)))
         self._drag_pushed = False
 
     def _ensure_drag_step(self):
@@ -7898,9 +7904,9 @@ class ObjectEditor3D(QWidget):
         axis = -1 if axis is None else int(axis)
         if axis >= 0:
             axis = min(2, axis)
-        centre = [sum(pos[k] for _index, pos, _size in self._drag_start)
+        centre = [sum(pos[k] for _index, pos, _size, _bottom in self._drag_start)
                   / len(self._drag_start) for k in range(3)]
-        for index, pos, size in self._drag_start:
+        for index, pos, size, bottom in self._drag_start:
             obj = self.scene.objects[index]
             if axis < 0:
                 obj.size = [max(1.0, round(value * factor, 2)) for value in size]
@@ -7909,6 +7915,9 @@ class ObjectEditor3D(QWidget):
             else:
                 obj.size[axis] = max(1.0, round(size[axis] * factor, 2))
                 obj.pos[axis] = round(centre[axis] + (pos[axis] - centre[axis]) * factor, 3)
+            if axis < 0 or axis == 2:
+                # A taller or shorter shape keeps its base where it was.
+                set_object_bottom(obj, bottom)
         self.scene.touch()
         self.view._cache_key = None
         self.view.update()
@@ -7921,9 +7930,12 @@ class ObjectEditor3D(QWidget):
             return
         snap = self.scene.snap
         if snap > 0:
-            for index, _pos, _size in self._drag_start:
+            for index, _pos, _size, _bottom in self._drag_start:
                 obj = self.scene.objects[index]
-                obj.pos = [round(value / snap) * snap for value in obj.pos]
+                obj.pos[0] = round(obj.pos[0] / snap) * snap
+                obj.pos[1] = round(obj.pos[1] / snap) * snap
+                # Snap the base, not the middle, so the shape stays on its height.
+                set_object_bottom(obj, round(object_bottom(obj) / snap) * snap)
         self._drag_start = None
         self.scene._last_push = 0.0
         self.scene.touch()
@@ -8039,12 +8051,18 @@ class ObjectEditor3D(QWidget):
             return
         self.scene.begin(merge=True)
         if any(abs(v) > 1e-9 for v in turn):
+            base = self._group_bottom(name)
             pivot = [sum(obj.pos[i] for obj in members) / len(members) for i in range(3)]
             for obj in members:
                 obj.pos = rotate_point_about(obj.pos, pivot, turn)
                 obj.rot = [round(((obj.rot[i] + turn[i]) + 180.0) % 360.0 - 180.0, 3)
                            for i in range(3)]
             info["rot"] = [round(((v + 180.0) % 360.0) - 180.0, 3) for v in wanted]
+            # A turned body keeps the base it had, so nothing sinks under the plane.
+            lift = base - self._group_bottom(name)
+            if abs(lift) > 1e-9:
+                for obj in members:
+                    obj.pos[2] = round(obj.pos[2] + lift, 3)
         if any(abs(v) > 1e-9 for v in step):
             for obj in members:
                 obj.pos = [round(obj.pos[i] + step[i], 3) for i in range(3)]
@@ -8731,7 +8749,8 @@ HELP_SECTIONS = [
          ("Export OBJ", "The 3D editor has Export OBJ below Export STL. Holes are cut in both files."),
          ("Sketch Constraints", "Sketch edges stay horizontal and vertical. Square keeps the sides equal. A polygon keeps equal sides and equal angles. Width, Height and Extrude are the dimension numbers."),
          ("Move and Resize in 3D", "Drag a shape with the left mouse button to move it. Drag the green square at the corner to make it bigger or smaller. Pick the axis in Resize to change one size only. A whole group moves, turns and resizes together."),
-         ("Turn a 3D Group", "Pick the group row, then set RX, RY or RZ. The body turns around its middle and every shape keeps its place in the body."),
+         ("Turn a 3D Group", "Pick the group row, then set RX, RY or RZ. The body turns around its middle, every shape keeps its place in the body, and the base stays on its height."),
+         ("Keep the Base on the Plane", "Turning a body or resizing a shape on Z keeps the lowest point at the height it had, so nothing sinks under the work plane."),
          ("3D Position Z", "Z is the height of the bottom of the shape above the work plane. Z = 0 stands the shape on the plane. X = 0 and Y = 0 are the middle of the plane."),
      ]),
 ]
