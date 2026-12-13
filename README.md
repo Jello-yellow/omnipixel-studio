@@ -2,7 +2,7 @@
 
 ![OmniPixel Studio](docs/screenshot.png)
 
-A PyQt6 image editor in one Python file, with a 3D object editor and an audio
+A  image editor, with a 3D object editor and an audio
 editor, each in its own tab.
 
 ## What is new in 1.2.0
