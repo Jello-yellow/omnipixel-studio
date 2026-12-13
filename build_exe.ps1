@@ -56,6 +56,7 @@ if (Test-Path $engineFolder) {
 Write-Host "Building the folder version..."
 python -m PyInstaller --noconfirm --onedir --windowed `
     --name OmniPixelStudio --icon omnipixel.ico `
+    --add-data "assets/freecad-icons;assets/freecad-icons" `
     --collect-all imageio_ffmpeg --collect-all torch omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the folder build." }
 
@@ -71,6 +72,11 @@ if (Test-Path "docs") {
     New-Item -ItemType Directory -Force (Join-Path $sourceFolder "docs") | Out-Null
     Copy-Item -Force "docs\*" (Join-Path $sourceFolder "docs")
 }
+if (Test-Path "assets\freecad-icons") {
+    $iconFolder = Join-Path $sourceFolder "assets\freecad-icons"
+    New-Item -ItemType Directory -Force $iconFolder | Out-Null
+    Copy-Item -Force "assets\freecad-icons\*" $iconFolder
+}
 if (Test-Path $engineFolder) {
     Write-Host "Copying the engine next to the app..."
     if (Test-Path "dist\OmniPixelStudio\freecad") {
@@ -82,6 +88,7 @@ if (Test-Path $engineFolder) {
 Write-Host "Building the one-file version..."
 python -m PyInstaller --noconfirm --onefile --windowed `
     --name OmniPixelStudioOneFile --icon omnipixel.ico `
+    --add-data "assets/freecad-icons;assets/freecad-icons" `
     --collect-all imageio_ffmpeg --collect-all torch omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the one-file build." }
 
@@ -100,7 +107,7 @@ if ($cmd) {
 }
 
 $versionLine = Select-String -Path "omnipixel-v5.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
-$appVersion = "1.1.0"
+$appVersion = "1.2.0"
 if ($versionLine) { $appVersion = $versionLine.Matches[0].Groups[1].Value }
 
 if ($isccPath -ne "") {

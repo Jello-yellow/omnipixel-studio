@@ -1298,13 +1298,17 @@ def main():
 
     editor.workbench_combo.setCurrentText("Sketcher")
     app.processEvents()
-    sketcher_page = editor.toolbar_stack.currentWidget() is editor.toolbar_pages["Sketcher"]
+    sketcher_page = all(not bar.isHidden()
+                        for bar in editor.workbench_toolbars["Sketcher"])
+    part_design_hidden = all(bar.isHidden()
+                             for bar in editor.workbench_toolbars["Part Design"])
     editor.workbench_combo.setCurrentText("Part Design")
     app.processEvents()
     check("3D: the workbench picker changes the toolbars",
-          sketcher_page
-          and editor.toolbar_stack.currentWidget() is editor.toolbar_pages["Part Design"],
-          editor.workbench_combo.currentText())
+          sketcher_page and part_design_hidden
+          and all(not bar.isHidden()
+                  for bar in editor.workbench_toolbars["Part Design"]),
+          (sketcher_page, part_design_hidden, editor.workbench_combo.currentText()))
 
     group_row = next((i for i, row in enumerate(editor._row_data) if row[0] == "group"), -1)
     editor.select_row(group_row)
@@ -1859,6 +1863,183 @@ def main():
     check("the window fits the screen, or is as small as the tools allow",
           fits or at_minimum,
           (win.width(), win.height(), area.width(), area.height(), hint.width()))
+
+    # --- the FreeCAD start page -------------------------------------------
+    editor = win.view3d
+    win._open_object_editor(omp.Scene3D(), "Start page")
+    page = editor.start_page
+    blank = win._open_object_editor(omp.Scene3D(), "Status bar")
+    blank.dimension_combo.setCurrentIndex(2)
+    blank.cad_units_combo.setCurrentIndex(2)
+    check("Status bar: the CAD and Dimension boxes change the length format",
+          (blank._fmt_mm(25.4) == "1.0000 in"
+           and "inches" in blank.info.text()),
+          (blank.cad_units_combo.currentText(),
+           blank.dimension_combo.currentText(), blank._fmt_mm(25.4)))
+    blank.dimension_combo.setCurrentIndex(0)
+    blank.cad_units_combo.setCurrentIndex(0)
+    movable = [bar for bar in blank.toolbar_rows
+               if bar.isMovable() and bar.isFloatable()]
+    areas = all(bar.allowedAreas() == omp.Qt.ToolBarArea.AllToolBarAreas
+                for bar in blank.toolbar_rows)
+    check("Toolbar dock: every toolbar can move, float and dock",
+          len(blank.toolbar_rows) >= 9 and len(movable) == len(blank.toolbar_rows)
+          and areas, (len(blank.toolbar_rows), len(movable)))
+    first_bar = blank.toolbar_rows[0]
+    blank.addToolBar(omp.Qt.ToolBarArea.LeftToolBarArea, first_bar)
+    moved = blank.toolBarArea(first_bar) == omp.Qt.ToolBarArea.LeftToolBarArea
+    blank.addToolBar(omp.Qt.ToolBarArea.TopToolBarArea, first_bar)
+    back = blank.toolBarArea(first_bar) == omp.Qt.ToolBarArea.TopToolBarArea
+    check("Toolbar dock: a toolbar really moves to another side and back",
+          moved and back, (moved, back))
+    check("Model tree: the rows use the FreeCAD tree drawing",
+          editor.tree.itemDelegate().__class__.__name__ == "FreeCadTreeDelegate"
+          and editor.tree.isHeaderHidden(),
+          (editor.tree.itemDelegate(), editor.tree.isHeaderHidden()))
+    blank._show_start_page()
+    check("Status bar: the Start button shows the Start page",
+          blank.start_page.isVisible() and not blank.view.isVisible(),
+          (blank.start_page.isVisible(), blank.view.isVisible()))
+
+    bar_y = win.tab_bar.mapTo(win, win.tab_bar.rect().topLeft()).y()
+    stack_y = win.center_stack.mapTo(
+        win, win.center_stack.rect().topLeft()).y()
+    check("FreeCAD frame: the document tabs sit under the view",
+          bar_y > stack_y, (stack_y, bar_y))
+    check("FreeCAD frame: a Start tab comes first",
+          (win.start_tab_bar.count() == 1
+           and win.start_tab_bar.tabText(0) == "Start"),
+          win.start_tab_bar.tabText(0))
+    check("FreeCAD frame: the Tasks tab stays hidden until a tool asks",
+          not editor.combo_tabs.isTabVisible(1)
+          and editor.combo_panel.width() == 280,
+          (editor.combo_tabs.isTabVisible(1), editor.combo_panel.width()))
+    editor._open_tasks()
+    check("FreeCAD frame: a tool shows the Tasks tab",
+          editor.combo_tabs.isTabVisible(1)
+          and editor.combo_tabs.currentIndex() == 1)
+
+    check("Start page: an empty 3D tab shows the start page",
+          not page.isHidden() and editor.view.isHidden(),
+          (page.isHidden(), editor.view.isHidden()))
+
+    editor._start_action("body")
+    check("Start page: Parametric Body makes an empty body with Origin planes",
+          editor.row_count() == 1 and editor.row_text(0) == "Body"
+          and page.isHidden(), (editor.row_count(), page.isHidden()))
+
+    editor._start_action("example", "block_hole")
+    names = [editor.row_text(row) for row in range(editor.row_count())]
+    check("Start page: an example opens as a body with its shapes",
+          names[:1] == ["Body"] and "Block 1" in names and "Hole 1" in names
+          and page.isHidden(), names)
+
+    editor.select_row(0)
+    editor._fill_props()
+    app.processEvents()
+    check("Property view: the rows are grouped as in FreeCAD",
+          (editor.prop_data.item(0, 0) is not None
+           and editor.prop_data.item(0, 0).text() == "Base"
+           and editor.prop_data.item(0, 0).data(
+               omp.Qt.ItemDataRole.UserRole) == "section"
+           and editor.prop_data.itemDelegate().__class__.__name__
+           == "FreeCadPropertyDelegate"),
+          (editor.prop_data.rowCount(),
+           editor.prop_data.itemDelegate()))
+
+    editor.clear()
+    check("Start page: Clear All brings the start page back",
+          not page.isHidden() and editor.row_count() == 0,
+          (page.isHidden(), editor.row_count()))
+
+    editor._start_action("empty")
+    check("Start page: Empty File gives a blank view",
+          page.isHidden() and not editor.view.isHidden(),
+          (page.isHidden(), editor.view.isHidden()))
+
+    editor._start_action("draft")
+    check("Start page: 2D Draft makes a sketch",
+          editor.row_count() == 1 and editor.row_text(0).startswith("Sketch"),
+          [editor.row_text(row) for row in range(editor.row_count())])
+
+    picture = page._example_picture("flange")
+    check("Start page: an example card has a picture",
+          not picture.isNull() and picture.width() > 40,
+          (picture.isNull(), picture.width()))
+
+    # --- the toolbar icons ------------------------------------------------
+    # Only the toolbar rows count: the Tasks panel has plain buttons too.
+    bars = list(editor.toolbar_rows)
+    buttons = [b for area in bars
+               for b in area.findChildren(omp.QToolButton) if b.text()]
+    no_icon = [b.text() for b in buttons if b.icon().isNull()]
+    beside = [b.text() for b in buttons
+              if b.toolButtonStyle() !=
+              omp.Qt.ToolButtonStyle.ToolButtonIconOnly]
+    names = {b.text() for b in buttons}
+    wanted = {"New", "Open", "Save", "Import", "Export STL", "Export OBJ",
+              "Clear All", "Undo", "Redo", "Refresh", "Fit all",
+              "Fit selection", "Standard views", "Align to selection",
+              "Draw style", "Measure", "Mass properties", "Part", "Group",
+              "Link", "Var set", "Create Body", "Ungroup", "What's this?",
+              "Create Sketch", "Validate Sketch", "Check Geometry",
+              "Create SubShapeBinder", "Clone", "Pad", "Revolution",
+              "Additive Loft", "Additive Pipe", "Additive Helix",
+              "Additive primitives", "Pocket", "Hole", "Groove",
+              "Subtractive Loft", "Subtractive Pipe", "Subtractive Helix",
+              "Subtractive primitives", "Boolean", "Fillet", "Chamfer",
+              "Draft", "Thickness", "Defeaturing", "Mirrored",
+              "Linear Pattern", "Polar Pattern", "Circular Pattern",
+              "Path Pattern", "Point Pattern", "MultiTransform",
+              "Create Rectangle", "Create Circle", "Equal Sides",
+              "Close Sketch"}
+    show_body = editor.btn_group_show
+    check("Toolbar icons: every tool button is an icon with its name as tip",
+          len(buttons) > 30 and not no_icon and not beside
+          and not (wanted - names) and not show_body.icon().isNull()
+          and bool(show_body.text()),
+          (len(buttons), no_icon[:4], beside[:4], sorted(wanted - names),
+           show_body.text(), show_body.icon().isNull()))
+
+    def icon_has_ink(key):
+        icon = omp.cad_icon(key)
+        img = omp.QImage(24, 24, omp.QImage.Format.Format_ARGB32)
+        img.fill(0)
+        painter = omp.QPainter(img)
+        icon.paint(painter, 0, 0, 24, 24)
+        painter.end()
+        return any(img.pixelColor(x, y).alpha()
+                   for x in range(24) for y in range(24))
+
+    keys = tuple(omp.FREECAD_ICON_FILES)
+    blank = [key for key in keys if not icon_has_ink(key)]
+    check("Toolbar icons: each icon puts lines on the canvas",
+          not blank and omp.cad_icon("add_box") is omp.cad_icon("add_box"),
+          blank)
+
+    prim = [b for b in buttons if b.menu() is not None
+            and b.text() == "Additive primitives"]
+    items = [] if not prim else [a.text() for a in prim[0].menu().actions()]
+    check("Toolbar icons: a group button opens its menu of tools",
+          items == ["Box", "Cylinder", "Sphere", "Cone", "Torus"], items)
+
+    folder = omp.freecad_icon_folder()
+    missing = sorted({omp.FREECAD_ICON_FILES[key] for key in omp.FREECAD_ICON_FILES
+                      if not os.path.isfile(os.path.join(folder or "",
+                                                         omp.FREECAD_ICON_FILES[key]))})
+    check("Toolbar icons: the FreeCAD icon files are in the project",
+          folder is not None and not missing, (folder, missing[:4]))
+    check("Toolbar icons: the buttons use the FreeCAD files",
+          omp.FREECAD_ICON_FILES.get("add_box") == "PartDesign_AdditiveBox.svg"
+          and omp.FREECAD_ICON_FILES.get("fillet") == "PartDesign_Fillet.svg"
+          and omp.FREECAD_ICON_FILES.get("fit") == "zoom-all.svg"
+          and len(omp.FREECAD_ICON_FILES) > 35,
+          len(omp.FREECAD_ICON_FILES))
+
+    clipped = [b.text() for b in buttons
+               if b.isVisible() and b.sizeHint().width() - b.width() > 2]
+    check("Toolbar icons: the labelled buttons keep their full width",
+          not clipped, clipped[:4])
 
     win.close()
     failed = [name for name, ok in RESULTS if not ok]

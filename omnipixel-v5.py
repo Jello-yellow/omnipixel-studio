@@ -49,7 +49,9 @@ try:
         QDialog, QDialogButtonBox, QRadioButton, QSpinBox, QDoubleSpinBox, QLineEdit,
         QFormLayout, QMenu, QGridLayout, QSplitter, QProgressBar, QDockWidget,
         QTimeEdit, QTabBar, QTextBrowser, QStackedWidget, QAbstractItemView,
-    QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem, QToolButton
+    QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem, QToolButton,
+    QFrame, QToolBar, QStatusBar, QStyledItemDelegate, QStyle,
+    QStyleOptionViewItem
     )
     from PyQt6.QtCore import (Qt, QPoint, QRect, QRectF, QPointF, QSize, QTimer,
                               QThread, pyqtSignal, QEvent, QTime, QObject, QUrl)
@@ -59,6 +61,7 @@ try:
         QRadialGradient, QCursor, QTransform, QShortcut, QFontMetrics, QPalette,
         QDesktopServices
     )
+    from PyQt6.QtSvg import QSvgRenderer
 except ImportError as e:
     print(f"\nMissing required library: {e}")
     print("Please install dependencies by running:")
@@ -7004,7 +7007,7 @@ class ToolOrderDialog(QDialog):
 
 
 # ---------------------------------------------------------------- updater ----
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 GITHUB_REPO = "Jello-yellow/omnipixel-studio"
 GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
 GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"
@@ -8512,7 +8515,8 @@ class Scene3D:
                 "selected": int(self.selected),
                 "assemblies": {name: {
                     "visible": bool(info.get("visible", True)),
-                    "rot": _three_floats(info.get("rot"), [0.0, 0.0, 0.0])}
+                    "rot": _three_floats(info.get("rot"), [0.0, 0.0, 0.0]),
+                    "empty": bool(info.get("empty", False))}
                     for name, info in self.assemblies.items()},
                 "objects": [obj.to_dict() for obj in self.objects]}
 
@@ -8539,7 +8543,9 @@ class Scene3D:
         for index in indices:
             if 0 <= index < len(self.objects):
                 self.objects[index].assembly = name
-        self.assemblies.setdefault(name, {"visible": True, "rot": [0.0, 0.0, 0.0]})
+        info = self.assemblies.setdefault(
+            name, {"visible": True, "rot": [0.0, 0.0, 0.0]})
+        info.pop("empty", None)
         self.touch()
 
     def ungroup(self, name):
@@ -8569,7 +8575,8 @@ def _read_assemblies(value):
             if isinstance(info, dict):
                 shown = bool(info.get("visible", True))
                 turn = _three_floats(info.get("rot"), turn)
-            result[str(name)] = {"visible": shown, "rot": turn}
+            info_empty = bool(info.get("empty", False)) if isinstance(info, dict) else False
+            result[str(name)] = {"visible": shown, "rot": turn, "empty": info_empty}
     return result
 
 
@@ -8943,9 +8950,8 @@ class Viewport3D(QWidget):
             painter.setPen(QPen(QColor("#ffffff"), 1))
             painter.setBrush(QBrush(QColor("#22c55e")))
             painter.drawRect(handle)
-        painter.setPen(QPen(QColor("#a1a1aa")))
-        painter.drawText(12, 20, "Drag a shape: move   Green handle: resize (see Resize)   "
-                                 "Drag empty space: turn   Right drag: move view")
+        # FreeCAD keeps the view clear. The help text sits on the view's
+        # tooltip and in the Help menu instead.
         if cut_short:
             painter.drawText(12, self.height() - 12,
                              f"Large mesh: the view shows {DRAW_TRIANGLE_LIMIT} triangles.")
@@ -9104,12 +9110,1054 @@ class Viewport3D(QWidget):
         return best
 
 
-class ObjectEditor3D(QWidget):
+# --- the FreeCAD start page ----------------------------------------------
+CAD_SUFFIXES = (".stl", ".obj", ".step", ".stp", ".fcstd", ".iges", ".igs")
+
+START_NEW_FILES = (
+    ("body", "Parametric Body", "Creates a body with the Part Design workbench",
+     "body"),
+    ("assembly", "Assembly", "Creates an assembly project", "assembly"),
+    ("draft", "2D Draft", "Creates a 2D draft document", "draft"),
+    ("bim", "BIM/Architecture", "Creates an architectural project", "bim"),
+    ("empty", "Empty File", "Creates a new empty FreeCAD file", "page"),
+    ("open", "Open File", "Opens an existing CAD file or 3D model", "open"),
+)
+
+START_EXAMPLES = (
+    ("Block with Hole", "60 x 40 x 20 block, 12 mm hole", "block_hole"),
+    ("Plate with Boss", "A plate with a raised pad", "plate_boss"),
+    ("Two Bodies", "A box and a cylinder", "two_bodies"),
+    ("Round Flange", "A flange with a shaft", "flange"),
+    ("Cone and Ring", "A cone on a torus", "cone_ring"),
+    ("Draft Pad", "A rectangle pad on the floor", "draft_pad"),
+)
+
+
+# ---------------------------------------------------------------------------
+# CAD toolbar icons: the FreeCAD icon files, with a drawn fallback
+# ---------------------------------------------------------------------------
+# Each toolbar button asks for a name. The name maps to the icon file that
+# FreeCAD itself uses for that command, copied into assets/freecad-icons.
+# A name with no file is drawn in this app instead.
+FREECAD_ICON_FILES = {
+    # Part Design
+    "sketch": "Sketcher_NewSketch.svg",
+    "check": "Part_CheckGeometry.svg",
+    "add_box": "PartDesign_AdditiveBox.svg",
+    "add_cylinder": "PartDesign_AdditiveCylinder.svg",
+    "add_sphere": "PartDesign_AdditiveSphere.svg",
+    "add_cone": "PartDesign_AdditiveCone.svg",
+    "add_torus": "PartDesign_AdditiveTorus.svg",
+    "pad": "PartDesign_Pad.svg",
+    "pocket": "PartDesign_Pocket.svg",
+    "exact": "Part_Feature.svg",
+    "freecad": "freecad.svg",
+    "hole": "PartDesign_Hole.svg",
+    "boolean": "PartDesign_Boolean.svg",
+    "fillet": "PartDesign_Fillet.svg",
+    "chamfer": "PartDesign_Chamfer.svg",
+    "thickness": "PartDesign_Thickness.svg",
+    # Sketcher
+    "rectangle": "Sketcher_CreateRectangle.svg",
+    "circle": "Sketcher_CreateCircle.svg",
+    "polygon": "Sketcher_CreateRegularPolygon.svg",
+    "equal": "Constraint_EqualLength.svg",
+    "constraint_off": "Sketcher_DeleteConstraints.svg",
+    "close": "Sketcher_LeaveSketch.svg",
+    # Part
+    "part_box": "Part_Box_Parametric.svg",
+    "part_cylinder": "Part_Cylinder_Parametric.svg",
+    "part_sphere": "Part_Sphere_Parametric.svg",
+    "part_cone": "Part_Cone_Parametric.svg",
+    "part_torus": "Part_Torus_Parametric.svg",
+    "cut": "Part_Cut.svg",
+    # Edit, Body, View and File
+    "undo": "edit-undo.svg",
+    "redo": "edit-redo.svg",
+    "duplicate": "Std_DuplicateSelection.svg",
+    "delete": "delete.svg",
+    "body": "PartDesign_Body.svg",
+    "ungroup": "Unlink.svg",
+    "show_body": "Std_ToggleVisibility.svg",
+    "import": "Std_Import.svg",
+    "export": "Std_Export.svg",
+    "export_obj": "Std_Export.svg",
+    "clear": "clear-selection.svg",
+    "fit": "zoom-all.svg",
+    "front": "view-front.svg",
+    "top": "view-top.svg",
+    "right": "view-right.svg",
+    "iso": "view-isometric.svg",
+    # The standard FreeCAD toolbars
+    "new": "document-new.svg",
+    "open": "document-open.svg",
+    "save": "document-save.svg",
+    "refresh": "view-refresh.svg",
+    "fit_selection": "zoom-selection.svg",
+    "view_group": "view-isometric.svg",
+    "align": "align-to-selection.svg",
+    "draw_style": "DrawStyleAsIs.svg",
+    "measure": "umf-measurement.svg",
+    "mass": "MassPropertiesIcon.svg",
+    "part_container": "Geofeaturegroup.svg",
+    "group": "folder.svg",
+    "link": "Link.svg",
+    "varset": "VarSet.svg",
+    "whats_this": "WhatsThis.svg",
+    # Part Design, the rest of FreeCAD's groups
+    "validate": "Sketcher_ValidateSketch.svg",
+    "binder": "PartDesign_SubShapeBinder.svg",
+    "clone": "PartDesign_Clone.svg",
+    "revolution": "PartDesign_Revolution.svg",
+    "add_loft": "PartDesign_AdditiveLoft.svg",
+    "add_pipe": "PartDesign_AdditivePipe.svg",
+    "add_helix": "PartDesign_AdditiveHelix.svg",
+    "groove": "PartDesign_Groove.svg",
+    "sub_loft": "PartDesign_SubtractiveLoft.svg",
+    "sub_pipe": "PartDesign_SubtractivePipe.svg",
+    "sub_helix": "PartDesign_SubtractiveHelix.svg",
+    "draft": "PartDesign_Draft.svg",
+    "defeaturing": "PartDesign_Defeaturing.svg",
+    "mirrored": "PartDesign_Mirrored.svg",
+    "linear_pattern": "PartDesign_LinearPattern.svg",
+    "polar_pattern": "PartDesign_PolarPattern.svg",
+    "circular_pattern": "PartDesign_CircularPattern.svg",
+    "path_pattern": "PartDesign_PathPattern.svg",
+    "point_pattern": "PartDesign_PointPattern.svg",
+    "multi_transform": "PartDesign_MultiTransform.svg",
+    "sub_box": "PartDesign_SubtractiveBox.svg",
+    "sub_cylinder": "PartDesign_SubtractiveCylinder.svg",
+    "sub_sphere": "PartDesign_SubtractiveSphere.svg",
+    "sub_cone": "PartDesign_SubtractiveCone.svg",
+    "sub_torus": "PartDesign_SubtractiveTorus.svg",
+}
+
+CAD_ICON_CACHE = {}
+FREECAD_ICON_DIR = {"path": None, "found": False}
+
+
+def freecad_icon_folder():
+    """The folder with the FreeCAD icon files, or None."""
+    if FREECAD_ICON_DIR["found"]:
+        return FREECAD_ICON_DIR["path"]
+    bases = []
+    packed = getattr(sys, "_MEIPASS", "")
+    if packed:
+        bases.append(packed)
+    bases.append(app_folder())
+    bases.append(os.path.join(app_folder(), "_internal"))
+    for base in bases:
+        folder = os.path.join(base, "assets", "freecad-icons")
+        if os.path.isdir(folder):
+            FREECAD_ICON_DIR["path"] = folder
+            FREECAD_ICON_DIR["found"] = True
+            return folder
+    return None
+
+
+def freecad_icon_pixmap(file_name, side):
+    """Draw one FreeCAD svg file at the wanted size, or None."""
+    folder = freecad_icon_folder()
+    if not folder:
+        return None
+    path = os.path.join(folder, file_name)
+    if not os.path.isfile(path):
+        return None
+    renderer = QSvgRenderer(path)
+    if not renderer.isValid():
+        return None
+    pix = QPixmap(side, side)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer.render(painter)
+    painter.end()
+    return pix
+
+
+def cad_icon(name, side=24, color="#d4d4d8"):
+    """The icon for a 3D toolbar button.
+
+    Uses the FreeCAD icon file when there is one, at 1x and 2x for sharp
+    screens. Else it draws a simple line icon inside a 20 x 20 box.
+    """
+    cache_key = (name, side, color)
+    hit = CAD_ICON_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    file_name = FREECAD_ICON_FILES.get(name)
+    if file_name:
+        small = freecad_icon_pixmap(file_name, side)
+        if small is not None:
+            icon = QIcon(small)
+            big = freecad_icon_pixmap(file_name, side * 2)
+            if big is not None:
+                icon.addPixmap(big)
+            CAD_ICON_CACHE[cache_key] = icon
+            return icon
+    pix = QPixmap(side, side)
+    pix.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pix)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.scale(side / 20.0, side / 20.0)
+    col = QColor(color)
+    pen = QPen(col, 1.4)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    # A name with a FreeCAD file still has a drawing, for the case when the
+    # icon folder is missing.
+    name = {"add_box": "box", "add_cylinder": "cylinder",
+            "add_sphere": "sphere", "add_cone": "cone",
+            "add_torus": "torus", "part_box": "box",
+            "part_cylinder": "cylinder", "part_sphere": "sphere",
+            "part_cone": "cone", "part_torus": "torus",
+            "cut": "boolean"}.get(name, name)
+    soft = (212, 212, 216, 120)
+    softer = (212, 212, 216, 70)
+
+    def line(x1, y1, x2, y2):
+        p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+
+    def poly(points, fill=None):
+        if fill is None:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            p.setBrush(QColor(*fill))
+        p.drawPolygon(QPolygonF([QPointF(x, y) for x, y in points]))
+
+    def head(tip, dx, dy, length=4.6, half=2.8):
+        """A solid arrow head at tip, pointing along (dx, dy)."""
+        norm = (dx * dx + dy * dy) ** 0.5 or 1.0
+        ux, uy = dx / norm, dy / norm
+        bx, by = tip[0] - ux * length, tip[1] - uy * length
+        p.save()
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawPolygon(QPolygonF([
+            QPointF(tip[0], tip[1]),
+            QPointF(bx - uy * half, by + ux * half),
+            QPointF(bx + uy * half, by - ux * half),
+        ]))
+        p.restore()
+
+    def cube(front_fill=None, top_fill=None, side_fill=None):
+        """A small cube: front square, top face and right face."""
+        front = [(2.5, 7), (12.5, 7), (12.5, 16.5), (2.5, 16.5)]
+        top = [(2.5, 7), (6, 3.5), (16, 3.5), (12.5, 7)]
+        flank = [(12.5, 7), (16, 3.5), (16, 13), (12.5, 16.5)]
+        for shape, fill in ((top, top_fill), (flank, side_fill),
+                            (front, front_fill)):
+            poly(shape, fill)
+            if fill is not None:
+                poly(shape)
+
+    if name == "undo":
+        line(17, 10, 5.5, 10)
+        head((4.5, 10), -1, 0)
+    elif name == "redo":
+        line(3, 10, 14.5, 10)
+        head((15.5, 10), 1, 0)
+    elif name == "duplicate":
+        p.drawRect(QRectF(2.5, 2.5, 10, 10))
+        p.drawRect(QRectF(7.5, 7.5, 10, 10))
+    elif name == "delete":
+        line(3, 5, 17, 5)
+        line(8, 5, 8, 2.5)
+        line(12, 5, 12, 2.5)
+        line(8, 2.5, 12, 2.5)
+        poly([(5.5, 5), (14.5, 5), (13.5, 17.5), (6.5, 17.5)])
+        line(8.5, 9, 8.5, 14)
+        line(11.5, 9, 11.5, 14)
+    elif name == "body":
+        p.drawRect(QRectF(1, 6.5, 10.5, 10.5))
+        line(1, 6.5, 4, 3.5)
+        line(11.5, 6.5, 14.5, 3.5)
+        line(4, 3.5, 14.5, 3.5)
+        line(14.5, 3.5, 14.5, 8)
+        line(16.5, 12, 16.5, 18)
+        line(13.5, 15, 19.5, 15)
+    elif name == "ungroup":
+        p.drawRect(QRectF(1.5, 6, 7, 7))
+        p.drawRect(QRectF(11.5, 6, 7, 7))
+        p.setPen(QPen(col, 1.1, Qt.PenStyle.DashLine))
+        line(10, 3.5, 10, 16)
+        p.setPen(pen)
+    elif name == "show_body":
+        path = QPainterPath()
+        path.moveTo(2, 10)
+        path.quadTo(10, 1.5, 18, 10)
+        path.quadTo(10, 18.5, 2, 10)
+        p.drawPath(path)
+        p.drawEllipse(QRectF(7, 7, 6, 6))
+    elif name == "import":
+        line(2.5, 11.5, 2.5, 17)
+        line(2.5, 17, 17.5, 17)
+        line(17.5, 17, 17.5, 11.5)
+        line(10, 2.5, 10, 10)
+        head((10, 14), 0, 1)
+    elif name == "export":
+        line(2.5, 11.5, 2.5, 17)
+        line(2.5, 17, 17.5, 17)
+        line(17.5, 17, 17.5, 11.5)
+        line(10, 12.5, 10, 7)
+        head((10, 3), 0, -1)
+    elif name == "export_obj":
+        line(2.5, 12, 2.5, 17)
+        line(2.5, 17, 17.5, 17)
+        line(17.5, 17, 17.5, 12)
+        line(7.5, 12, 12, 7.5)
+        head((14.5, 5), 1, -1)
+    elif name == "clear":
+        p.drawEllipse(QRectF(2, 2, 16, 16))
+        line(5.5, 5.5, 14.5, 14.5)
+    elif name == "fit":
+        for pts in (((2.5, 7), (2.5, 2.5), (7, 2.5)),
+                    ((13, 2.5), (17.5, 2.5), (17.5, 7)),
+                    ((2.5, 13), (2.5, 17.5), (7, 17.5)),
+                    ((13, 17.5), (17.5, 17.5), (17.5, 13))):
+            line(pts[0][0], pts[0][1], pts[1][0], pts[1][1])
+            line(pts[1][0], pts[1][1], pts[2][0], pts[2][1])
+        p.drawRect(QRectF(7.5, 7.5, 5, 5))
+    elif name == "front":
+        cube(front_fill=soft)
+    elif name == "top":
+        cube(top_fill=soft)
+    elif name == "right":
+        cube(side_fill=soft)
+    elif name == "iso":
+        cube(top_fill=soft, side_fill=softer)
+    elif name == "sketch":
+        poly([(1.5, 12.5), (10, 5), (18.5, 8.5), (10, 16)], soft)
+        poly([(1.5, 12.5), (10, 5), (18.5, 8.5), (10, 16)])
+        line(5.5, 12.5, 14, 9.2)
+        line(8.5, 14.6, 16.5, 11.4)
+    elif name == "check":
+        p.drawRect(QRectF(1.5, 3, 10, 10))
+        line(9.5, 15.5, 12.5, 18.5)
+        line(12.5, 18.5, 18.5, 7)
+    elif name == "box":
+        cube(front_fill=soft)
+    elif name == "cylinder":
+        p.drawEllipse(QRectF(4, 2.2, 12, 4.6))
+        line(4, 4.5, 4, 15.2)
+        line(16, 4.5, 16, 15.2)
+        p.drawArc(QRectF(4, 13, 12, 4.6), 180 * 16, 180 * 16)
+    elif name == "sphere":
+        p.drawEllipse(QRectF(2.5, 2.5, 15, 15))
+        p.drawEllipse(QRectF(2.5, 6.5, 15, 7))
+    elif name == "cone":
+        line(10, 2.5, 3.2, 15)
+        line(10, 2.5, 16.8, 15)
+        p.drawArc(QRectF(3.2, 12.4, 13.6, 5.6), 180 * 16, 180 * 16)
+        p.setPen(QPen(col, 1.1, Qt.PenStyle.DashLine))
+        p.drawArc(QRectF(3.2, 12.4, 13.6, 5.6), 0, 180 * 16)
+        p.setPen(pen)
+    elif name == "torus":
+        p.drawEllipse(QRectF(2, 4.5, 16, 12))
+        p.drawEllipse(QRectF(7, 8, 6, 5))
+    elif name == "pad":
+        p.drawRect(QRectF(2.5, 3, 15, 15))
+        line(10, 15.5, 10, 8)
+        poly([(10, 5), (6.3, 9.5), (13.7, 9.5)])
+    elif name == "pocket":
+        p.drawRect(QRectF(2.5, 3, 15, 15))
+        line(10, 5, 10, 12.5)
+        poly([(10, 16), (6.3, 11.5), (13.7, 11.5)])
+    elif name == "exact":
+        p.drawRect(QRectF(1.5, 4, 10, 10))
+        line(1.5, 4, 4, 1.5)
+        line(11.5, 4, 14, 1.5)
+        line(4, 1.5, 14, 1.5)
+        line(9.5, 15.5, 12.5, 18.5)
+        line(12.5, 18.5, 18.5, 7.5)
+    elif name == "freecad":
+        p.drawRect(QRectF(1.5, 8.5, 8.5, 8.5))
+        line(1.5, 8.5, 3.8, 6.2)
+        line(10, 8.5, 12.3, 6.2)
+        line(3.8, 6.2, 12.3, 6.2)
+        line(8, 13, 13, 8)
+        head((16, 5), 1, -1)
+    elif name == "hole":
+        p.drawRect(QRectF(2.5, 2.5, 15, 15))
+        p.drawEllipse(QRectF(6.5, 6.5, 7, 7))
+    elif name == "boolean":
+        p.drawEllipse(QRectF(1.5, 5, 11, 11))
+        p.drawEllipse(QRectF(7.5, 5, 11, 11))
+    elif name == "fillet":
+        path = QPainterPath()
+        path.moveTo(3, 17.5)
+        path.lineTo(3, 10)
+        path.quadTo(3, 3, 10, 3)
+        path.lineTo(17.5, 3)
+        path.lineTo(17.5, 17.5)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.setPen(QPen(col, 1.0, Qt.PenStyle.DashLine))
+        line(3, 10, 3, 3)
+        line(3, 3, 10, 3)
+        p.setPen(pen)
+    elif name == "chamfer":
+        path = QPainterPath()
+        path.moveTo(3, 17.5)
+        path.lineTo(3, 9)
+        path.lineTo(9, 3)
+        path.lineTo(17.5, 3)
+        path.lineTo(17.5, 17.5)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.setPen(QPen(col, 1.0, Qt.PenStyle.DashLine))
+        line(3, 9, 3, 3)
+        line(3, 3, 9, 3)
+        p.setPen(pen)
+    elif name == "thickness":
+        p.drawRect(QRectF(2.5, 2.5, 15, 15))
+        p.drawRect(QRectF(6, 6, 8, 8))
+    elif name == "rectangle":
+        p.drawRect(QRectF(2.5, 5, 15, 10))
+    elif name == "circle":
+        p.drawEllipse(QRectF(2.5, 2.5, 15, 15))
+        p.setBrush(col)
+        p.drawEllipse(QRectF(9, 9, 2, 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+    elif name == "polygon":
+        poly([(10, 2.5), (16.5, 6.25), (16.5, 13.75),
+              (10, 17.5), (3.5, 13.75), (3.5, 6.25)])
+    elif name == "equal":
+        line(4.5, 7.5, 15.5, 7.5)
+        line(4.5, 12.5, 15.5, 12.5)
+    elif name == "constraint_off":
+        line(4.5, 7.5, 15.5, 7.5)
+        line(4.5, 12.5, 15.5, 12.5)
+        line(3.5, 17.5, 16.5, 2.5)
+    elif name == "close":
+        p.drawEllipse(QRectF(2, 2, 16, 16))
+        line(6, 10.5, 9, 13.5)
+        line(9, 13.5, 14.5, 6.5)
+    else:
+        p.drawRect(QRectF(4, 4, 12, 12))
+    p.end()
+    icon = QIcon(pix)
+    CAD_ICON_CACHE[cache_key] = icon
+    return icon
+
+
+def start_icon(kind, side=44):
+    """A small flat drawing for a start tile, in the FreeCAD mood."""
+    pix = QPixmap(side, side)
+    pix.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.scale(side / 44.0, side / 44.0)
+
+    def cube(x, y, size, top, front, flank):
+        half = size * 0.5
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(top))
+        painter.drawPolygon(QPolygonF([
+            QPointF(x, y + half * 0.5), QPointF(x + half, y),
+            QPointF(x + size, y + half * 0.5),
+            QPointF(x + half, y + size * 0.5)]))
+        painter.setBrush(QColor(front))
+        painter.drawPolygon(QPolygonF([
+            QPointF(x, y + half * 0.5), QPointF(x + half, y + size * 0.5),
+            QPointF(x + half, y + size * 1.4), QPointF(x, y + size * 0.9)]))
+        painter.setBrush(QColor(flank))
+        painter.drawPolygon(QPolygonF([
+            QPointF(x + size, y + half * 0.5), QPointF(x + half, y + size * 0.5),
+            QPointF(x + half, y + size * 1.4),
+            QPointF(x + size, y + size * 0.9)]))
+
+    def page(x, y, w, h, fill="#e6e6e6"):
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(fill))
+        painter.drawRect(QRectF(x, y, w, h))
+        painter.setBrush(QColor("#d98b45"))
+        painter.drawPolygon(QPolygonF([
+            QPointF(x + w - 10, y), QPointF(x + w, y + 10),
+            QPointF(x + w - 10, y + 10)]))
+
+    if kind == "body":
+        cube(5, 9, 30, "#8ab6e0", "#4c86bd", "#2f6493")
+    elif kind == "assembly":
+        cube(3, 5, 22, "#8ec9a6", "#57a577", "#3a7d57")
+        cube(17, 19, 22, "#f0d27c", "#cfaa3f", "#9c7c24")
+    elif kind == "draft":
+        page(7, 5, 30, 34)
+        painter.setPen(QPen(QColor("#c9871c"), 2.4))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPolyline(QPolygonF([QPointF(12, 32), QPointF(12, 15),
+                                        QPointF(31, 15)]))
+    elif kind == "bim":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#8d8d8d"))
+        painter.drawRect(QRectF(8, 13, 28, 26))
+        painter.setBrush(QColor("#d9d9d9"))
+        for row in range(3):
+            for col in range(4):
+                painter.drawRect(QRectF(11 + col * 6, 16 + row * 7, 4, 4))
+    elif kind == "open":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#dfb14c"))
+        painter.drawRect(QRectF(6, 14, 32, 20))
+        painter.setBrush(QColor("#f0cf77"))
+        painter.drawPolygon(QPolygonF([QPointF(6, 14), QPointF(17, 14),
+                                       QPointF(20, 9), QPointF(6, 9)]))
+    else:
+        page(9, 5, 26, 34)
+        painter.setPen(QPen(QColor("#a9a9a9"), 1.5))
+        for row in range(5):
+            painter.drawLine(QPointF(13, 18 + row * 4), QPointF(31, 18 + row * 4))
+    painter.end()
+    return pix
+
+
+def _thumb_turn(mesh):
+    """Turn the triangles for a small isometric picture."""
+    yaw, pitch = np.radians(-36.0), np.radians(22.0)
+    points = mesh.reshape(-1, 3)
+    centre = (points.min(axis=0) + points.max(axis=0)) * 0.5
+    local = mesh - centre
+    x = local[:, :, 0] * np.cos(yaw) - local[:, :, 1] * np.sin(yaw)
+    y = local[:, :, 0] * np.sin(yaw) + local[:, :, 1] * np.cos(yaw)
+    screen_x = x
+    screen_y = -(local[:, :, 2] * np.cos(pitch) - y * np.sin(pitch))
+    depth = y * np.cos(pitch) + local[:, :, 2] * np.sin(pitch)
+    return screen_x, screen_y, depth
+
+
+def start_thumb(triangles, width=112, height=78):
+    """A small grey picture of a shape, as the FreeCAD cards show."""
+    if triangles is None or len(triangles) == 0:
+        return _blank_thumb(width, height)
+    mesh = np.asarray(triangles, dtype=float).reshape(-1, 3, 3)
+    if mesh.size == 0:
+        return _blank_thumb(width, height)
+    keep = np.isfinite(mesh).all(axis=(1, 2))
+    if not keep.all():
+        mesh = mesh[keep]
+        if mesh.size == 0:
+            return _blank_thumb(width, height)
+    try:
+        sx, sy, depth = _thumb_turn(mesh)
+    except Exception:
+        return _blank_thumb(width, height)
+    # Draw twice the size and shrink, so the edges do not look jagged.
+    big_w, big_h = width * 2, height * 2
+    span_x = max(1e-6, float(sx.max() - sx.min()))
+    span_y = max(1e-6, float(sy.max() - sy.min()))
+    scale = min((big_w - 20.0) / span_x, (big_h - 20.0) / span_y)
+    ox = big_w * 0.5 - (float(sx.min()) + float(sx.max())) * 0.5 * scale
+    oy = big_h * 0.5 - (float(sy.min()) + float(sy.max())) * 0.5 * scale
+    screen_x = ox + sx * scale
+    screen_y = oy + sy * scale
+    light = np.array([0.35, -0.45, 0.82])
+    light = light / float(np.linalg.norm(light))
+    normals = np.cross(mesh[:, 1] - mesh[:, 0], mesh[:, 2] - mesh[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    shade = np.full(len(mesh), 0.75)
+    good = lengths > 1e-12
+    shade[good] = 0.45 + 0.5 * np.abs((normals[good] / lengths[good, None])
+                                      @ light)
+    canvas = np.full((big_h, big_w, 3), 244, dtype=np.uint8)
+    order = np.argsort(depth.mean(axis=1))
+    for index in order:
+        value = int(max(40.0, min(238.0, 208.0 * shade[index] + 22.0)))
+        points = np.round(np.array([
+            [screen_x[index, 0], screen_y[index, 0]],
+            [screen_x[index, 1], screen_y[index, 1]],
+            [screen_x[index, 2], screen_y[index, 2]]])).astype(np.int32)
+        cv2.fillPoly(canvas, [points], (value, value, value), cv2.LINE_AA)
+    canvas = cv2.resize(canvas, (width, height), interpolation=cv2.INTER_AREA)
+    data = np.ascontiguousarray(canvas).tobytes()
+    return QPixmap.fromImage(
+        QImage(data, width, height, width * 3,
+               QImage.Format.Format_RGB888).copy())
+
+
+def _blank_thumb(width=112, height=78):
+    pix = QPixmap(width, height)
+    pix.fill(QColor("#f4f4f4"))
+    return pix
+
+
+def human_file_size(size):
+    """Say the size of a file in the way the FreeCAD cards do."""
+    try:
+        size = float(size)
+    except (TypeError, ValueError):
+        return ""
+    if size >= 1024 * 1024:
+        return "%.1f MB" % (size / (1024.0 * 1024.0))
+    if size >= 1024:
+        return "%.1f kB" % (size / 1024.0)
+    return "%d B" % int(size)
+
+
+def build_example(key):
+    """A small sample scene for the Examples row on the start page."""
+    scene = Scene3D()
+
+    def shape(kind, label, pos, size, colour=None, hole=False):
+        obj = scene.add(kind, label)
+        obj.pos = [float(value) for value in pos]
+        obj.size = [float(value) for value in size]
+        obj.hole = bool(hole)
+        if colour:
+            obj.color = colour
+        return obj
+
+    if key == "block_hole":
+        shape("box", "Block", [0.0, 0.0, 10.0], [60.0, 40.0, 20.0], "#9aa6b2")
+        shape("cylinder", "Hole", [0.0, 0.0, 10.0], [12.0, 12.0, 20.0],
+              hole=True)
+        scene.group([0, 1], "Body")
+    elif key == "plate_boss":
+        shape("box", "Plate", [0.0, 0.0, 5.0], [80.0, 50.0, 10.0], "#9aa6b2")
+        shape("cylinder", "Boss", [0.0, 0.0, 18.0], [20.0, 20.0, 16.0])
+        scene.group([0, 1], "Body")
+    elif key == "two_bodies":
+        shape("box", "Box", [-30.0, 0.0, 10.0], [40.0, 40.0, 20.0])
+        shape("cylinder", "Cylinder", [35.0, 0.0, 15.0], [20.0, 20.0, 30.0])
+        scene.group([0, 1], "Body")
+    elif key == "flange":
+        shape("cylinder", "Flange", [0.0, 0.0, 4.0], [60.0, 60.0, 8.0])
+        shape("cylinder", "Shaft", [0.0, 0.0, 30.0], [18.0, 18.0, 50.0])
+        scene.group([0, 1], "Body")
+    elif key == "cone_ring":
+        shape("torus", "Ring", [0.0, 0.0, 6.0], [50.0, 50.0, 12.0])
+        shape("cone", "Cone", [0.0, 0.0, 30.0], [40.0, 40.0, 40.0])
+        scene.group([0, 1], "Body")
+    elif key == "draft_pad":
+        shape("box", "Pad", [0.0, 0.0, 10.0], [50.0, 30.0, 20.0], "#f0cf77")
+        scene.group([0], "Body")
+    else:
+        shape("box", "Box", [0.0, 0.0, 10.0], [30.0, 30.0, 20.0])
+        scene.group([0], "Body")
+    scene.touch()
+    scene.selected = -1
+    return scene
+
+
+class StartTile(QFrame):
+    """One clickable tile in the New File row."""
+
+    clicked = pyqtSignal(str, object)
+
+    def __init__(self, key, title, subtitle, icon, payload=None, parent=None):
+        super().__init__(parent)
+        self.key = key
+        self.payload = payload
+        self.setObjectName("startTile")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QFrame#startTile { background: #3a3a3a; border: 1px solid #4d4d4d;"
+            " border-radius: 3px; }"
+            "QFrame#startTile:hover { background: #464646;"
+            " border-color: #7a7a7a; }")
+        self.setMinimumWidth(150)
+        self.setMaximumWidth(400)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 8, 10, 8)
+        row.setSpacing(9)
+        badge = QLabel()
+        badge.setPixmap(start_icon(icon))
+        badge.setFixedSize(44, 44)
+        badge.setStyleSheet("border: none; background: transparent;")
+        row.addWidget(badge)
+        words = QVBoxLayout()
+        words.setSpacing(1)
+        name = QLabel(title)
+        name.setStyleSheet("color: #f0f0f0; font-weight: 600; border: none;"
+                           " background: transparent;")
+        note = QLabel(subtitle)
+        note.setStyleSheet("color: #b4b4b4; font-size: 11px; border: none;"
+                           " background: transparent;")
+        note.setWordWrap(True)
+        words.addWidget(name)
+        words.addWidget(note)
+        row.addLayout(words)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.key, self.payload)
+        super().mouseReleaseEvent(event)
+
+
+class StartCard(QFrame):
+    """A picture card for a recent file or an example."""
+
+    clicked = pyqtSignal(str, object)
+
+    def __init__(self, key, title, subtitle, pixmap, payload=None, parent=None):
+        super().__init__(parent)
+        self.key = key
+        self.payload = payload
+        self.setObjectName("startCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QFrame#startCard { background: #3a3a3a; border: 1px solid #4d4d4d;"
+            " border-radius: 3px; }"
+            "QFrame#startCard:hover { background: #464646;"
+            " border-color: #7a7a7a; }")
+        self.setFixedWidth(134)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(8, 8, 8, 6)
+        column.setSpacing(3)
+        picture = QLabel()
+        picture.setPixmap(pixmap)
+        picture.setFixedSize(pixmap.width(), pixmap.height())
+        picture.setStyleSheet("border: 1px solid #6f6f6f; background: #f4f4f4;")
+        column.addWidget(picture, alignment=Qt.AlignmentFlag.AlignHCenter)
+        name = QLabel(title)
+        name.setStyleSheet("color: #e8e8e8; font-size: 11px; border: none;"
+                           " background: transparent;")
+        name.setWordWrap(False)
+        name.setToolTip(title)
+        size = QLabel(subtitle)
+        size.setStyleSheet("color: #a8a8a8; font-size: 10px; border: none;"
+                           " background: transparent;")
+        column.addWidget(name)
+        column.addWidget(size)
+        column.addStretch()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit(self.key, self.payload)
+        super().mouseReleaseEvent(event)
+
+
+class StartPage3D(QWidget):
+    """The page FreeCAD shows when no document is open."""
+
+    picked = pyqtSignal(str, object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("startPage")
+        self.setStyleSheet("QWidget#startPage { background: #2b2b2b; }"
+                           "QLabel { border: none; background: transparent; }")
+        self._thumb_cache = {}
+        self._example_pictures = {}
+        self._last_recent = None
+        self._built = False
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(16, 8, 16, 6)
+        outer.setSpacing(6)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet(
+            "QScrollArea { border: none; background: #2b2b2b; }"
+            "QScrollBar:vertical { background: #2b2b2b; width: 12px; }")
+        self.scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.inner = QWidget()
+        self.column = QVBoxLayout(self.inner)
+        self.column.setContentsMargins(2, 2, 8, 8)
+        self.column.setSpacing(9)
+        self.scroll.setWidget(self.inner)
+        outer.addWidget(self.scroll, stretch=1)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        self.hide_box = QCheckBox(
+            "Do not show this Start page again (start with blank screen)")
+        self.hide_box.setStyleSheet("color: #c9c9c9;")
+        footer.addWidget(self.hide_box)
+        outer.addLayout(footer)
+        self.refresh_lists([])
+
+    def minimumSizeHint(self):
+        """The page must not make the window wider than the tools need."""
+        return QSize(280, 200)
+
+    # --- the parts --------------------------------------------------------
+    def _title(self, text):
+        label = QLabel(text)
+        font = label.font()
+        font.setPointSizeF(14.0)
+        font.setBold(True)
+        label.setFont(font)
+        label.setStyleSheet("color: #ededed;")
+        return label
+
+    def _band(self):
+        frame = QFrame()
+        frame.setObjectName("startBand")
+        frame.setStyleSheet("QFrame#startBand { background: #2f2f2f;"
+                            " border: 1px solid #3f3f3f; }")
+        return frame
+
+    def _example_picture(self, key):
+        if key in self._example_pictures:
+            return self._example_pictures[key]
+        picture = start_thumb(None)
+        try:
+            scene = build_example(key)
+            triangles = build_solid_mesh(scene)
+            if triangles:
+                picture = start_thumb(triangles)
+        except Exception:
+            pass
+        self._example_pictures[key] = picture
+        return picture
+
+    def _file_picture(self, path):
+        """A saved picture for one file, so a big mesh is read only once."""
+        try:
+            key = (path, os.path.getmtime(path), os.path.getsize(path))
+        except OSError:
+            key = (path, 0, 0)
+        picture = self._thumb_cache.get(key)
+        if picture is not None:
+            return picture
+        picture = start_thumb(None)
+        try:
+            triangles = read_3d_triangles(path)
+            if triangles:
+                picture = start_thumb(triangles)
+        except Exception:
+            pass
+        if len(self._thumb_cache) > 32:
+            self._thumb_cache.clear()
+        self._thumb_cache[key] = picture
+        return picture
+
+    # --- the page ---------------------------------------------------------
+    def refresh_lists(self, recent):
+        """Draw the page again, with the recent files that still exist."""
+        recent = [path for path in (recent or [])
+                  if isinstance(path, str) and os.path.isfile(path)
+                  and path.lower().endswith(CAD_SUFFIXES)]
+        if self._built and recent == self._last_recent:
+            return
+        self._last_recent = recent
+        self._built = True
+        while self.column.count():
+            item = self.column.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+            elif item.layout() is not None:
+                self._clear_layout(item.layout())
+        self.column.addWidget(self._title("New File"))
+        new_band = self._band()
+        new_row = QHBoxLayout(new_band)
+        new_row.setContentsMargins(10, 10, 10, 10)
+        new_row.setSpacing(8)
+        for key, title, note, icon in START_NEW_FILES:
+            tile = StartTile(key, title, note, icon)
+            tile.clicked.connect(self.picked.emit)
+            new_row.addWidget(tile, 1)
+        new_row.addStretch()
+        self.column.addWidget(new_band)
+
+        self.column.addWidget(self._title("Recent Files"))
+        recent_band = self._band()
+        recent_row = QHBoxLayout(recent_band)
+        recent_row.setContentsMargins(10, 10, 10, 10)
+        recent_row.setSpacing(8)
+        shown = recent
+        for path in shown[:5]:
+            card = StartCard("recent", os.path.basename(path),
+                             self._size_text(path),
+                             self._file_picture(path), payload=path)
+            card.clicked.connect(self.picked.emit)
+            recent_row.addWidget(card)
+        if not shown:
+            empty = QLabel("No recent files yet. Open a file and it shows here.")
+            empty.setStyleSheet("color: #9a9a9a;")
+            empty.setMinimumWidth(360)
+            recent_row.addWidget(empty)
+        recent_row.addStretch()
+        self.column.addWidget(recent_band)
+
+        self.column.addWidget(self._title("Examples"))
+        example_band = self._band()
+        example_row = QHBoxLayout(example_band)
+        example_row.setContentsMargins(10, 10, 10, 10)
+        example_row.setSpacing(8)
+        for title, note, key in START_EXAMPLES:
+            card = StartCard("example", title, note,
+                             self._example_picture(key), payload=key)
+            card.clicked.connect(self.picked.emit)
+            example_row.addWidget(card)
+        example_row.addStretch()
+        self.column.addWidget(example_band)
+        self.column.addStretch()
+
+    @staticmethod
+    def _size_text(path):
+        try:
+            return human_file_size(os.path.getsize(path))
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _clear_layout(layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+            elif item.layout() is not None:
+                StartPage3D._clear_layout(item.layout())
+
+
+# --- FreeCAD's own look for the tree and the property table ---------------
+# The numbers follow FreeCAD 1.1 and its "FreeCAD Dark" theme. FreeCAD draws
+# the picked tree row in a faint purple (its "TreeActiveColor"), and its
+# property view puts a thin line at the right and at the bottom of each cell.
+FREECAD_PANEL_BG = "#232629"
+FREECAD_PANEL_TEXT = "#dcdcdc"
+FREECAD_PANEL_DIM = "#7a7f84"
+FREECAD_PANEL_SELECT = "#a047ff"
+FREECAD_PANEL_SELECT_ALPHA = 53
+FREECAD_SECTION_BG = "#1b1e20"
+FREECAD_PROP_NAME = "#b9bdc1"
+FREECAD_PROP_VALUE = "#e9eaeb"
+FREECAD_GRID_LINE = "#2f3436"
+
+FREECAD_TREE_STYLE = (
+    "QTreeWidget { background: %(bg)s; color: %(text)s; border: none;"
+    " outline: 0px; }"
+    "QTreeWidget::branch { background: transparent; }"
+    "QTreeWidget::item { height: 20px; }"
+    % {"bg": FREECAD_PANEL_BG, "text": FREECAD_PANEL_TEXT})
+
+FREECAD_TABLE_STYLE = (
+    "QTableWidget { background: %(bg)s; color: %(text)s; border: none;"
+    " gridline-color: %(line)s; }"
+    "QHeaderView::section { background: #2b2e31; color: %(text)s;"
+    " border: none; border-right: 1px solid %(line)s;"
+    " border-bottom: 1px solid %(line)s; padding: 2px 4px; }"
+    % {"bg": FREECAD_PANEL_BG, "text": FREECAD_PANEL_TEXT,
+       "line": FREECAD_GRID_LINE})
+
+TREE_KIND_ICONS = {"box": "part_box", "cylinder": "part_cylinder",
+                   "sphere": "part_sphere", "cone": "part_cone",
+                   "torus": "part_torus", "sketch": "sketch",
+                   "prism": "pad", "loose": "sketch"}
+
+
+class FreeCadTreeDelegate(QStyledItemDelegate):
+    """Draw a tree row the way FreeCAD's Model tree draws it."""
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        painter.save()
+        painter.setClipRect(opt.rect)
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        left = opt.rect.left() + 2
+        icon = index.data(Qt.ItemDataRole.DecorationRole)
+        has_icon = isinstance(icon, QIcon) and not icon.isNull()
+        if has_icon:
+            left += 19
+        font = QFont(opt.font)
+        painter.setFont(font)
+        metrics = QFontMetrics(font)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        width = max(0, opt.rect.right() - left - 4)
+        text = metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, width)
+        if selected or hovered:
+            # FreeCAD marks the name with a soft block, not the whole row.
+            shade = QColor(FREECAD_PANEL_SELECT)
+            shade.setAlpha(FREECAD_PANEL_SELECT_ALPHA if selected else 26)
+            block = QRect(left - 3, opt.rect.top() + 1,
+                          min(opt.rect.width(),
+                              metrics.horizontalAdvance(text) + 10),
+                          opt.rect.height() - 2)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(shade)
+            painter.drawRoundedRect(block, 3, 3)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        if has_icon:
+            icon.paint(painter, QRect(opt.rect.left() + 2, opt.rect.top() + 2,
+                                      16, 16))
+        colour = QColor(FREECAD_PANEL_TEXT)
+        brush = index.data(Qt.ItemDataRole.ForegroundRole)
+        if isinstance(brush, QBrush) and brush.color().isValid():
+            colour = brush.color()
+        if not (opt.state & QStyle.StateFlag.State_Enabled):
+            colour = QColor(FREECAD_PANEL_DIM)
+        painter.setPen(colour)
+        if width > 8:
+            painter.drawText(QRect(left, opt.rect.top(), width,
+                                   opt.rect.height()),
+                             Qt.AlignmentFlag.AlignVCenter |
+                             Qt.AlignmentFlag.AlignLeft, text)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        return QSize(size.width(), max(20, size.height()))
+
+
+class FreeCadPropertyDelegate(QStyledItemDelegate):
+    """Draw the property table the way FreeCAD's property view draws it."""
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        opt.state &= ~QStyle.StateFlag.State_HasFocus
+        section = index.data(Qt.ItemDataRole.UserRole) == "section"
+        selected = bool(opt.state & QStyle.StateFlag.State_Selected) and not section
+        painter.save()
+        painter.setClipRect(opt.rect)
+        if section:
+            painter.fillRect(opt.rect, QColor(FREECAD_SECTION_BG))
+        elif selected:
+            painter.fillRect(opt.rect, QColor(FREECAD_PANEL_SELECT))
+        else:
+            painter.fillRect(opt.rect, QColor(FREECAD_PANEL_BG))
+        font = QFont(opt.font)
+        font.setBold(section)
+        painter.setFont(font)
+        if section:
+            colour = QColor("#e8e8e8")
+        elif selected and index.column() == 0:
+            colour = QColor("#ffffff")
+        elif index.column() == 0:
+            colour = QColor(FREECAD_PROP_NAME)
+        else:
+            colour = QColor(FREECAD_PROP_VALUE)
+        if not (opt.state & QStyle.StateFlag.State_Enabled) and not section:
+            colour = QColor(FREECAD_PANEL_DIM)
+        painter.setPen(colour)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        inner = opt.rect.adjusted(4, 0, -4, 0)
+        if inner.width() > 8:
+            metrics = QFontMetrics(font)
+            text = metrics.elidedText(text, Qt.TextElideMode.ElideRight,
+                                      inner.width())
+            painter.drawText(inner,
+                             Qt.AlignmentFlag.AlignVCenter |
+                             Qt.AlignmentFlag.AlignLeft, text)
+        # FreeCAD draws a line at the right and under every cell.
+        painter.setPen(QPen(QColor(FREECAD_GRID_LINE)))
+        if index.column() == 1 or not section:
+            painter.drawLine(opt.rect.right(), opt.rect.top(),
+                             opt.rect.right(), opt.rect.bottom())
+        painter.drawLine(opt.rect.left(), opt.rect.bottom(),
+                         opt.rect.right(), opt.rect.bottom())
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        size = super().sizeHint(option, index)
+        return QSize(size.width(), max(20, size.height() + 5))
+
+
+class ObjectEditor3D(QMainWindow):
     """The 3D tab: shapes, sketches and numbers on the right, the view in the middle."""
 
     def __init__(self, app_ref):
         super().__init__()
         self.app_ref = app_ref
+        self.setObjectName("objectEditor3D")
         self.scene = Scene3D()
         self._syncing = False
         self.selected_group = None
@@ -9117,63 +10165,121 @@ class ObjectEditor3D(QWidget):
         self._row_items = []
         self._drag_start = None
         self._drag_pushed = False
+        self._start_hidden = False
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
-        outer.setSpacing(6)
+        # The tab is a main window, as in FreeCAD: the toolbars sit in the
+        # toolbar area, the tree and the view in the middle, the status bar
+        # along the bottom.
+        central = QWidget()
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(6, 2, 6, 2)
+        outer.setSpacing(4)
 
         # The combo view holds the model tree and the task panel, as in FreeCAD.
         self.combo_panel = self._build_combo_view()
 
-        # One toolbar page for each workbench.
-        self.toolbar_stack = QStackedWidget()
-        self.toolbar_pages = {}
-        for name in WORKBENCHES_3D:
-            page = self._build_workbench_toolbars(name)
-            self.toolbar_pages[name] = page
-            self.toolbar_stack.addWidget(page)
-        self.workbench_pages = dict(self.toolbar_pages)
+        self.toolbar_rows = []
+        self.workbench_toolbars = {}
 
-        wb_row = QHBoxLayout()
-        wb_row.setSpacing(6)
-        wb_row.addWidget(QLabel("Workbench:"))
+        # The workbench box sits in the first toolbar row, as in FreeCAD.
         self.workbench_combo = QComboBox()
         for name in WORKBENCHES_3D:
             self.workbench_combo.addItem(name)
-        self.workbench_combo.setMinimumWidth(160)
-        self.workbench_combo.currentTextChanged.connect(self._set_workbench)
-        wb_row.addWidget(self.workbench_combo)
-        self.workbench_hint = QLabel("")
-        self.workbench_hint.setStyleSheet("color: #a1a1aa;")
-        wb_row.addWidget(self.workbench_hint)
-        wb_row.addStretch()
+        self.workbench_combo.setMinimumWidth(150)
+        self.workbench_combo.setMaximumHeight(26)
 
-        outer.addLayout(wb_row)
-        outer.addWidget(self.toolbar_stack)
-        outer.addWidget(self._build_common_toolbars())
+        # FreeCAD keeps the standard toolbars above the workbench toolbars.
+        self._build_common_toolbars()
+        for name in WORKBENCHES_3D:
+            self.workbench_toolbars[name] = self._build_workbench_toolbars(name)
+        self.workbench_combo.currentTextChanged.connect(self._set_workbench)
 
         body = QHBoxLayout()
         body.setSpacing(8)
         body.addWidget(self.combo_panel)
         self.view = Viewport3D(self)
+        self.view.setToolTip(
+            "Drag a shape: move. Green handle: resize. Drag empty space: "
+            "turn. Right drag: move the view.")
         self.view.picked.connect(self._picked_shape)
         self.nav_cube = NavCube(self, self.view)
         self.nav_cube.show()
         self.view.installEventFilter(self)
         body.addWidget(self.view, stretch=1)
+        self.start_page = StartPage3D(self)
+        self.start_page.picked.connect(self._start_action)
+        self.start_page.hide_box.toggled.connect(self._set_start_hidden)
+        body.addWidget(self.start_page, stretch=1)
         outer.addLayout(body, stretch=1)
 
+        # The status bar, as in FreeCAD: a message on the left, the unit and
+        # decimal boxes on the right.
         self.info = QLabel("Ready")
         self.info.setStyleSheet("color: #a1a1aa;")
-        self.info.setWordWrap(True)
-        outer.addWidget(self.info)
+        self.info.setWordWrap(False)
+        self.info.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                QSizePolicy.Policy.Preferred)
+
+        self.btn_start_tab = QToolButton()
+        self.btn_start_tab.setText("Start")
+        self.btn_start_tab.setToolTip("Show the Start page")
+        self.btn_start_tab.setFixedHeight(22)
+        self.btn_start_tab.setFixedWidth(56)
+        self.btn_start_tab.clicked.connect(self._show_start_page)
 
         self.engine_label = QLabel(freecad_status_text())
         self.engine_label.setStyleSheet("color: #71717a; font-size: 11px;")
         self.engine_label.setToolTip(
             "Exact Solid runs FreeCADCmd.exe. The app looks beside itself, "
             "on the PATH, and in Program Files.")
-        outer.addWidget(self.engine_label)
+        self.engine_label.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                        QSizePolicy.Policy.Preferred)
+
+        self.cad_units_combo = QComboBox()
+        for name, unit, factor in (("mm", "mm", 1.0),
+                                   ("cm", "cm", 0.1),
+                                   ("in", "in", 1.0 / 25.4)):
+            self.cad_units_combo.addItem(name, (unit, factor))
+        self.cad_units_combo.setToolTip(
+            "The CAD unit shown for lengths: mm, cm or in.")
+        self.cad_units_combo.setMaximumHeight(22)
+        self.cad_units_combo.setMinimumWidth(56)
+        self.cad_units_combo.setMaximumWidth(70)
+        self.cad_units_combo.currentIndexChanged.connect(self._units_changed)
+
+        self.dimension_combo = QComboBox()
+        for count in (2, 3, 4):
+            self.dimension_combo.addItem(str(count), count)
+        self.dimension_combo.setToolTip(
+            "How many decimals a length shows.")
+        self.dimension_combo.setMaximumHeight(22)
+        self.dimension_combo.setMinimumWidth(44)
+        self.dimension_combo.setMaximumWidth(56)
+        self.dimension_combo.currentIndexChanged.connect(self._units_changed)
+
+        # The status bar of a 3D tab, as in FreeCAD: the Start button, the
+        # message, the engine, and the CAD and Dimension boxes.
+        cad_status = QStatusBar()
+        cad_status.setObjectName("cadStatusBar")
+        cad_status.setSizeGripEnabled(True)
+        cad_status.setStyleSheet(
+            "QStatusBar { border-top: 1px solid #3f3f46;"
+            " background: #202024; }"
+            "QStatusBar::item { border: none; }")
+        cad_status.addWidget(self.btn_start_tab)
+        cad_status.addWidget(self.info, 2)
+        cad_status.addPermanentWidget(self.engine_label, 1)
+        cad_status.addPermanentWidget(QLabel("CAD"))
+        cad_status.addPermanentWidget(self.cad_units_combo)
+        cad_status.addPermanentWidget(QLabel("Dimension"))
+        cad_status.addPermanentWidget(self.dimension_combo)
+        self.cad_status_bar = cad_status
+        self.setStatusBar(cad_status)
+        self.setCentralWidget(central)
+
+        self.cad_unit = "mm"
+        self.cad_factor = 1.0
+        self.cad_decimals = 2
 
         self._sketch_shape_changed(0)
         self._place_nav_cube()
@@ -9181,41 +10287,125 @@ class ObjectEditor3D(QWidget):
         self.refresh()
 
     # --- the FreeCAD frame -------------------------------------------------
-    def _tool_button(self, label, slot, tip=""):
+    def _tool_button(self, label, slot, tip="", icon=None):
         button = QToolButton()
         button.setText(label)
-        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         button.setAutoRaise(True)
+        if icon:
+            self._set_tool_icon(button, icon)
+        else:
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         if tip:
             button.setToolTip(tip)
         button.clicked.connect(lambda _checked=False, fn=slot: fn())
         return button
 
-    def _scroll_row(self, widget):
-        """Keep a toolbar row inside the window, however narrow it is."""
-        area = QScrollArea()
-        area.setWidgetResizable(True)
-        area.setStyleSheet("QScrollArea { border: none; background: transparent; }")
-        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        area.setWidget(widget)
-        area.setMaximumHeight(widget.sizeHint().height() + 18)
-        return area
+    @staticmethod
+    def _set_tool_icon(button, icon):
+        """Show the FreeCAD icon alone, as FreeCAD toolbars do.
+
+        The tool name stays on the button as its tooltip.
+        """
+        button.setIcon(cad_icon(icon))
+        button.setIconSize(QSize(24, 24))
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        button.setFixedSize(32, 30)
+        if not button.toolTip():
+            button.setToolTip(button.text())
+        return button
+
+    def _not_yet(self, label):
+        """Say that a FreeCAD tool is not in this tab yet."""
+        self.info.setText(
+            label + " is not in this tab yet. Use Exact Solid for the true "
+            "geometry, or Open in FreeCAD to run the full program.")
+
+    def _missing_button(self, label, icon):
+        """A FreeCAD button with no tool behind it here."""
+        return self._tool_button(label, lambda name=label: self._not_yet(name),
+                                 label + " (not in this tab yet)", icon=icon)
+
+    def _toolbar_separator(self):
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.VLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        line.setStyleSheet("color: #3f3f46;")
+        return line
+
+    def _menu_button(self, label, icon, items):
+        """A FreeCAD group button: one icon, and a menu of its tools."""
+        button = QToolButton()
+        button.setText(label)
+        button.setAutoRaise(True)
+        self._set_tool_icon(button, icon)
+        button.setToolTip(label)
+        menu = QMenu(button)
+        for text, slot in items:
+            action = menu.addAction(text)
+            action.triggered.connect(lambda _checked=False, fn=slot: fn())
+        button.setMenu(menu)
+        button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        if items:
+            # A plain click runs the first tool, as FreeCAD does.
+            button.clicked.connect(
+                lambda _checked=False, fn=items[0][1]: fn())
+        return button
+
+    def _view_items(self):
+        """The standard views, in FreeCAD's menu order."""
+        return [("Isometric", lambda: self.look(-38.0, 24.0)),
+                ("Front", lambda: self.look(0.0, 0.0)),
+                ("Top", lambda: self.look(0.0, 89.0)),
+                ("Right", lambda: self.look(-90.0, 0.0)),
+                ("Rear", lambda: self.look(180.0, 0.0)),
+                ("Bottom", lambda: self.look(0.0, -89.0)),
+                ("Left", lambda: self.look(90.0, 0.0))]
 
     def _toolbar_group(self, title, widgets):
-        box = QGroupBox(title)
-        row = QHBoxLayout(box)
-        row.setContentsMargins(6, 4, 6, 4)
-        row.setSpacing(3)
-        for widget in widgets:
-            row.addWidget(widget)
-        row.addStretch()
-        return box
+        """One FreeCAD toolbar: a strip of buttons that you can move.
 
-    def _shape_button(self, label, kind, name):
+        FreeCAD makes a QToolBar for each group. The strip drags to another
+        place, floats in its own window, and docks on any side of the window.
+        The name of the toolbar shows as a tooltip, not as a title.
+        """
+        bar = QToolBar(title, self)
+        bar.setObjectName("cadToolbar_" + re.sub(r"\W+", "_", title))
+        bar.setWindowTitle(title)
+        bar.setMovable(True)
+        bar.setFloatable(True)
+        bar.setAllowedAreas(Qt.ToolBarArea.AllToolBarAreas)
+        bar.setIconSize(QSize(24, 24))
+        bar.setToolTip("[" + title + "]")
+        bar.setStyleSheet(
+            "QToolBar { border: none; background: transparent;"
+            " spacing: 1px; padding: 0px; }"
+            "QToolBar QToolButton { padding: 0px; margin: 0px;"
+            " border: none; }"
+            "QToolBar QToolButton::menu-indicator {"
+            " subcontrol-position: bottom right; width: 7px; height: 7px; }"
+            "QToolBar::handle:horizontal { width: 9px; }")
+        # Keep the strip as wide as its buttons. FreeCAD's strips do not
+        # stretch across the whole row.
+        bar.setSizePolicy(QSizePolicy.Policy.Maximum,
+                          QSizePolicy.Policy.Fixed)
+        for widget in widgets:
+            bar.addWidget(widget)
+        # A FreeCAD toolbar is as wide as its buttons. A main window would
+        # stretch it and spread the buttons over the whole row.
+        bar.setMaximumWidth(bar.sizeHint().width())
+        self.toolbar_rows.append(bar)
+        return bar
+
+    def toolbar_sides(self):
+        """The side of each toolbar, for a check or a message."""
+        return [(bar.windowTitle(), self.toolBarArea(bar).name)
+                for bar in self.toolbar_rows]
+
+    def _shape_button(self, label, kind, name, icon=None):
         return self._tool_button(
             label, lambda: self.add_shape(kind, name),
-            "Add a " + name.lower() + " on the working plane")
+            "Add a " + name.lower() + " on the working plane",
+            icon=icon or kind)
 
     def _sketch_button(self, label, shape):
         def run():
@@ -9223,58 +10413,100 @@ class ObjectEditor3D(QWidget):
             if index >= 0:
                 self.sketch_shape.setCurrentIndex(index)
             self.new_sketch()
-        return self._tool_button(label, run, "A sketch with this outline")
+        return self._tool_button(label, run, "A sketch with this outline",
+                                 icon=shape)
+
+    def _add_shape_tool(self, kind, name, subtractive=False):
+        def run():
+            if subtractive and not self.btn_hole.isChecked():
+                self.btn_hole.setChecked(True)
+            self.add_shape(kind, name)
+        return run
+
+    def _primitive_menu(self, label, icon, subtractive=False):
+        """A FreeCAD primitive group button: one icon and its menu."""
+        items = [(text, self._add_shape_tool(kind, text, subtractive))
+                 for text, kind in (("Box", "box"), ("Cylinder", "cylinder"),
+                                    ("Sphere", "sphere"), ("Cone", "cone"),
+                                    ("Torus", "torus"))]
+        return self._menu_button(label, icon, items)
 
     def _build_workbench_toolbars(self, workbench):
         """The tools of one workbench, named as in FreeCAD."""
-        page = QWidget()
-        column = QVBoxLayout(page)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(4)
+        bars = []
 
         if workbench == "Part Design":
             self.btn_hole = QToolButton()
             self.btn_hole.setText("Hole")
             self.btn_hole.setCheckable(True)
+            self._set_tool_icon(self.btn_hole, "hole")
             self.btn_hole.setToolTip("The shape cuts away the solids it touches")
             self.btn_hole.toggled.connect(self._set_hole)
             self.btn_combine = self._tool_button(
                 "Boolean", self.combine_shapes,
                 "Cut the picked shapes out of the first solid and make one new "
-                "shape")
+                "shape", icon="boolean")
             helper = self._toolbar_group(
                 "Part Design Helper Features",
-                [self._tool_button("Create Sketch", self.add_sketch,
-                                   "A new sketch on the picked plane"),
+                [self._tool_button("Create Body", self.group_shapes,
+                                   "Put the picked shapes into one named body",
+                                   icon="body"),
+                 self._menu_button("Create Sketch", "sketch",
+                                   [("Sketch on the picked plane", self.add_sketch),
+                                    ("Edit the sketch numbers", self._open_tasks)]),
+                 self._missing_button("Validate Sketch", "validate"),
                  self._tool_button("Check Geometry", self.check_geometry,
-                                   "Report the size and the triangle count")])
+                                   "Report the size and the triangle count",
+                                   icon="check"),
+                 self._missing_button("Create SubShapeBinder", "binder"),
+                 self._tool_button("Clone", self.duplicate,
+                                   "Copy the picked shapes", icon="clone")])
             modeling = self._toolbar_group(
                 "Part Design Modeling Features",
-                [self._shape_button("Additive Box", "box", "Box"),
-                 self._shape_button("Additive Cylinder", "cylinder", "Cylinder"),
-                 self._shape_button("Additive Sphere", "sphere", "Sphere"),
-                 self._shape_button("Additive Cone", "cone", "Cone"),
-                 self._shape_button("Additive Torus", "torus", "Torus"),
-                 self._tool_button("Pad", self.pad_sketch,
-                                   "Add material from the picked sketch"),
+                [self._tool_button("Pad", self.pad_sketch,
+                                   "Add material from the picked sketch",
+                                   icon="pad"),
+                 self._missing_button("Revolution", "revolution"),
+                 self._missing_button("Additive Loft", "add_loft"),
+                 self._missing_button("Additive Pipe", "add_pipe"),
+                 self._missing_button("Additive Helix", "add_helix"),
+                 self._primitive_menu("Additive primitives", "add_box"),
+                 self._toolbar_separator(),
                  self._tool_button("Pocket", self.pocket_sketch,
-                                   "Cut material with the picked sketch"),
-                 self._tool_button("Exact Solid", self.exact_solid,
-                                   "Build the exact solid with FreeCAD"),
-                 self._tool_button("Open in FreeCAD", self.open_in_freecad,
-                                   "Edit the model in FreeCAD itself"),
-                 self.btn_hole, self.btn_combine])
+                                   "Cut material with the picked sketch",
+                                   icon="pocket"),
+                 self.btn_hole,
+                 self._missing_button("Groove", "groove"),
+                 self._missing_button("Subtractive Loft", "sub_loft"),
+                 self._missing_button("Subtractive Pipe", "sub_pipe"),
+                 self._missing_button("Subtractive Helix", "sub_helix"),
+                 self._primitive_menu("Subtractive primitives", "sub_box",
+                                      subtractive=True),
+                 self._toolbar_separator(),
+                 self.btn_combine])
             dress = self._toolbar_group(
                 "Part Design Dress-Up Features",
                 [self._tool_button("Fillet", self._open_dress_up,
-                                   "Round the edges: set the size in the Tasks tab"),
+                                   "Round the edges: set the size in the Tasks tab",
+                                   icon="fillet"),
                  self._tool_button("Chamfer", self._open_dress_up,
-                                   "Cut the edges: set the size in the Tasks tab"),
+                                   "Cut the edges: set the size in the Tasks tab",
+                                   icon="chamfer"),
+                 self._missing_button("Draft", "draft"),
                  self._tool_button("Thickness", self._open_dress_up,
-                                   "Hollow the shape: set the wall in the Tasks tab")])
-            column.addWidget(helper)
-            column.addWidget(modeling)
-            column.addWidget(dress)
+                                   "Hollow the shape: set the wall in the Tasks tab",
+                                   icon="thickness"),
+                 self._missing_button("Defeaturing", "defeaturing")])
+            transform = self._toolbar_group(
+                "Part Design Transformation Features",
+                [self._missing_button("Mirrored", "mirrored"),
+                 self._missing_button("Linear Pattern", "linear_pattern"),
+                 self._missing_button("Polar Pattern", "polar_pattern"),
+                 self._missing_button("Circular Pattern", "circular_pattern"),
+                 self._missing_button("Path Pattern", "path_pattern"),
+                 self._missing_button("Point Pattern", "point_pattern"),
+                 self._missing_button("MultiTransform", "multi_transform")])
+            bars = [helper, modeling, dress, transform]
         elif workbench == "Sketcher":
             geometry = self._toolbar_group(
                 "Sketcher Geometries",
@@ -9284,6 +10516,7 @@ class ObjectEditor3D(QWidget):
             equal = QToolButton()
             equal.setText("Equal Sides")
             equal.setCheckable(True)
+            self._set_tool_icon(equal, "equal")
             equal.setToolTip("Keep the width and the height equal")
             equal.toggled.connect(self.sketch_equal.setChecked)
             self.sketch_equal.toggled.connect(equal.setChecked)
@@ -9291,72 +10524,123 @@ class ObjectEditor3D(QWidget):
                 "Sketcher Constraints",
                 [equal, self._tool_button("Delete Constraint",
                                           self.delete_constraint,
-                                          "Remove the picked constraint")])
-            column.addWidget(geometry)
-            column.addWidget(constraints)
-            column.addWidget(self._toolbar_group(
-                "Sketcher Tools",
-                [self._tool_button("Close Sketch", self._open_tasks,
-                                   "Open the sketch numbers")]))
+                                          "Remove the picked constraint",
+                                          icon="constraint_off")])
+            bars = [geometry, constraints,
+                    self._toolbar_group(
+                        "Sketcher Tools",
+                        [self._tool_button("Close Sketch", self._open_tasks,
+                                           "Open the sketch numbers",
+                                           icon="close")])]
         else:
             cut = self._tool_button(
                 "Cut", self.combine_shapes,
-                "Cut the picked shapes out of the first solid")
+                "Cut the picked shapes out of the first solid", icon="cut")
             primitives = self._toolbar_group(
                 "Part Primitives",
-                [self._shape_button("Box", "box", "Box"),
-                 self._shape_button("Cylinder", "cylinder", "Cylinder"),
-                 self._shape_button("Sphere", "sphere", "Sphere"),
-                 self._shape_button("Cone", "cone", "Cone"),
-                 self._shape_button("Torus", "torus", "Torus")])
-            column.addWidget(primitives)
-            column.addWidget(self._toolbar_group("Part Booleans", [cut]))
-        column.addStretch()
-        return self._scroll_row(page)
+                [self._shape_button("Box", "box", "Box", "part_box"),
+                 self._shape_button("Cylinder", "cylinder", "Cylinder",
+                                    "part_cylinder"),
+                 self._shape_button("Sphere", "sphere", "Sphere",
+                                    "part_sphere"),
+                 self._shape_button("Cone", "cone", "Cone", "part_cone"),
+                 self._shape_button("Torus", "torus", "Torus",
+                                    "part_torus")])
+            bars = [primitives,
+                    self._toolbar_group("Part Booleans", [cut])]
+        for bar in bars:
+            self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
+        return bars
 
     def _build_common_toolbars(self):
-        """The rows that stay on every workbench: Edit, Body, View and File."""
-        self.btn_undo = self._tool_button("Undo", self.undo, "Step back")
-        self.btn_redo = self._tool_button("Redo", self.redo, "Step forward")
-        self.btn_dup = self._tool_button("Duplicate", self.duplicate)
-        self.btn_del = self._tool_button("Delete", self.delete)
+        """The toolbars that stay on every workbench, as in FreeCAD.
+
+        FreeCAD lists File, Edit, Workbench, View, Structure and Help for
+        every workbench. This app holds two rows of them, then the tools of
+        the workbench below.
+        """
+        app = self.app_ref
+        self.btn_undo = self._tool_button("Undo", self.undo, "Step back",
+                                         icon="undo")
+        self.btn_redo = self._tool_button("Redo", self.redo, "Step forward",
+                                         icon="redo")
+        self.btn_dup = self._tool_button("Duplicate", self.duplicate,
+                                         icon="duplicate")
+        self.btn_del = self._tool_button("Delete", self.delete, icon="delete")
         self.btn_group = self._tool_button(
             "Create Body", self.group_shapes,
-            "Put the picked shapes into one named body")
-        self.btn_ungroup = self._tool_button("Ungroup", self.ungroup_shapes)
+            "Put the picked shapes into one named body", icon="body")
+        self.btn_ungroup = self._tool_button("Ungroup", self.ungroup_shapes,
+                                            icon="ungroup")
         self.btn_group_show = QToolButton()
         self.btn_group_show.setText("Show Body")
         self.btn_group_show.setCheckable(True)
+        self._set_tool_icon(self.btn_group_show, "show_body")
         self.btn_group_show.setToolTip("Show or hide the picked body")
         self.btn_group_show.toggled.connect(self._toggle_group_shown)
         self.btn_import = self._tool_button(
-            "Import", self.import_stl, "Open an STL or OBJ file")
+            "Import", self.import_stl, "Open an STL or OBJ file",
+            icon="import")
         self.btn_export = self._tool_button(
-            "Export STL", self.export_stl, "Save the shapes as an STL file")
+            "Export STL", self.export_stl, "Save the shapes as an STL file",
+            icon="export")
         self.btn_export_obj = self._tool_button(
-            "Export OBJ", self.export_obj, "Save the shapes as an OBJ file")
-        self.btn_clear = self._tool_button("Clear All", self.clear)
+            "Export OBJ", self.export_obj, "Save the shapes as an OBJ file",
+            icon="export_obj")
+        self.btn_clear = self._tool_button("Clear All", self.clear,
+                                          icon="clear")
 
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        layout.addWidget(self._toolbar_group(
-            "Edit", [self.btn_undo, self.btn_redo, self.btn_dup, self.btn_del]))
-        layout.addWidget(self._toolbar_group(
-            "Body", [self.btn_group, self.btn_ungroup, self.btn_group_show]))
-        layout.addWidget(self._toolbar_group(
-            "View", [self._tool_button("Fit", self.fit_view),
-                     self._tool_button("Front", lambda: self.look(0.0, 0.0)),
-                     self._tool_button("Top", lambda: self.look(0.0, 89.0)),
-                     self._tool_button("Right", lambda: self.look(-90.0, 0.0)),
-                     self._tool_button("Isometric",
-                                       lambda: self.look(-38.0, 24.0))]))
-        layout.addWidget(self._toolbar_group(
-            "File", [self.btn_import, self.btn_export, self.btn_export_obj,
-                     self.btn_clear]))
-        layout.addStretch()
-        return self._scroll_row(row)
+        file_bar = self._toolbar_group(
+            "File",
+            [self._tool_button("New", lambda: app._open_object_editor(),
+                               "A new empty 3D document", icon="new"),
+             self._tool_button("Open", lambda: app.open_3d_object(),
+                               "Open an STL or OBJ file in a new tab",
+                               icon="open"),
+             self._tool_button("Save", lambda: app.save_project(),
+                               "Save the project", icon="save"),
+             self.btn_import, self.btn_export, self.btn_export_obj,
+             self.btn_clear])
+        edit_bar = self._toolbar_group(
+            "Edit", [self.btn_undo, self.btn_redo, self._toolbar_separator(),
+                     self._tool_button("Refresh", self.refresh,
+                                       "Rebuild the view", icon="refresh")])
+        work_bar = self._toolbar_group("Workbench", [self.workbench_combo])
+        view_bar = self._toolbar_group(
+            "View",
+            [self._tool_button("Fit all", self.fit_view,
+                               "Fit everything in the view", icon="fit"),
+             self._tool_button("Fit selection", self.fit_selection,
+                               "Fit the picked shape in the view",
+                               icon="fit_selection"),
+             self._menu_button("Standard views", "view_group",
+                               self._view_items()),
+             self._missing_button("Align to selection", "align"),
+             self._missing_button("Draw style", "draw_style"),
+             self._missing_button("Measure", "measure"),
+             self._missing_button("Mass properties", "mass")])
+        structure_bar = self._toolbar_group(
+            "Structure",
+            [self._tool_button("Part", self.new_body,
+                               "A new empty part with its Origin planes",
+                               icon="part_container"),
+             self._tool_button("Group", self.group_shapes,
+                               "Put the picked shapes in a named group",
+                               icon="group"),
+             self._missing_button("Link", "link"),
+             self._missing_button("Var set", "varset"),
+             self.btn_group, self.btn_ungroup, self.btn_group_show])
+        help_bar = self._toolbar_group(
+            "Help",
+            [self._tool_button("What's this?", app._show_help,
+                               "Shortcuts and tool guide", icon="whats_this")])
+
+        bars = [file_bar, edit_bar, work_bar, view_bar, structure_bar,
+                help_bar]
+        for bar in bars:
+            self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
+        self.common_bar = bars[0]
+        return bars
 
     def eventFilter(self, watched, event):
         if watched is getattr(self, "view", None) and \
@@ -9372,21 +10656,22 @@ class ObjectEditor3D(QWidget):
         cube.raise_()
 
     def _set_workbench(self, name):
-        page = self.toolbar_pages.get(name)
-        if page is not None:
-            self.toolbar_stack.setCurrentWidget(page)
-        hints = {
-            "Part Design": "Bodies and their features.",
-            "Sketcher": "Sketches on the XY, XZ or YZ plane.",
-            "Part": "Plain shapes and booleans.",
-        }
-        self.workbench_hint.setText(hints.get(name, ""))
+        """Show the toolbars of one workbench, as FreeCAD does."""
+        self.current_workbench = name
+        for workbench, bars in self.workbench_toolbars.items():
+            for bar in bars:
+                bar.setVisible(workbench == name)
+
+    def _show_tasks(self):
+        """Show the Tasks tab, as FreeCAD does when a tool needs it."""
+        self.combo_tabs.setTabVisible(1, True)
+        self.combo_tabs.setCurrentIndex(1)
 
     def _open_tasks(self):
-        self.combo_tabs.setCurrentIndex(1)
+        self._show_tasks()
 
     def _open_dress_up(self):
-        self.combo_tabs.setCurrentIndex(1)
+        self._show_tasks()
         obj = self.scene.current()
         if obj is None:
             self.info.setText("Pick a shape first.")
@@ -9394,10 +10679,148 @@ class ObjectEditor3D(QWidget):
         self.info.setText("Set the dress-up size in the Dress-Up Features box, "
                           "on the Tasks tab.")
 
+    # --- the start page ---------------------------------------------------
+    def _show_start_page(self):
+        """Open the Start page again from the Start button."""
+        page = self.start_page
+        self._start_hidden = False
+        self._start_shown = True
+        page.refresh_lists(getattr(self.app_ref, "recent_files", []))
+        page.setVisible(True)
+        self.view.setVisible(False)
+        self.nav_cube.setVisible(False)
+        self.info.setText("Start page. Pick a tile, a recent file or an "
+                          "example.")
+
+    def _units_changed(self, _index=0):
+        """Read the CAD and Dimension boxes into the length format."""
+        unit, factor = self.cad_units_combo.currentData()
+        self.cad_unit = unit
+        self.cad_factor = factor
+        self.cad_decimals = int(self.dimension_combo.currentData() or 2)
+        self.refresh()
+        names = {"mm": "millimetres", "cm": "centimetres", "in": "inches"}
+        self.info.setText(
+            "Lengths show in %s, with %d decimal(s)."
+            % (names.get(unit, unit), self.cad_decimals))
+
+    def _fmt_mm(self, value):
+        """One length in the unit and decimals the status bar shows."""
+        return "%.*f %s" % (self.cad_decimals, float(value) * self.cad_factor,
+                             self.cad_unit)
+
+    def _set_start_hidden(self, hidden):
+        self._start_hidden = bool(hidden)
+        self._update_start_page()
+
+    def _update_start_page(self):
+        """Show the FreeCAD start page while the scene is empty."""
+        page = getattr(self, "start_page", None)
+        if page is None:
+            return
+        empty = not self.scene.objects and not self.scene.assemblies
+        show = empty and not getattr(self, "_start_hidden", False)
+        if getattr(self, "_start_shown", None) != show:
+            self._start_shown = show
+            page.setVisible(show)
+            self.view.setVisible(not show)
+            cube = getattr(self, "nav_cube", None)
+            if cube is not None:
+                cube.setVisible(not show)
+        if show:
+            page.refresh_lists(getattr(self.app_ref, "recent_files", []))
+        else:
+            self._place_nav_cube()
+
+    def _start_action(self, key, payload=None):
+        """Do what a tile, a card or the footer button asks for."""
+        if key == "body":
+            self.new_body("Body")
+        elif key == "assembly":
+            self.new_body("Assembly")
+        elif key == "draft":
+            index = self.sketch_plane.findData("xy")
+            if index >= 0:
+                self.sketch_plane.setCurrentIndex(index)
+            self.sketch_shape.setCurrentIndex(0)
+            self.new_sketch()
+        elif key == "bim":
+            self._new_wall()
+        elif key == "empty":
+            self._start_hidden = True
+            self._update_start_page()
+            self.info.setText("Blank 3D file. The toolbar is ready for a shape.")
+        elif key == "open":
+            self.app_ref.open_3d_object()
+        elif key == "recent":
+            if isinstance(payload, str) and os.path.isfile(payload):
+                self.app_ref.open_3d_object(payload)
+            else:
+                self.info.setText("That file is not on the disk any more.")
+        elif key == "example":
+            self._load_example(payload)
+
+    def new_body(self, label="Body"):
+        """Make an empty body with its Origin planes, as FreeCAD does."""
+        self.scene.begin()
+        name = label
+        if name in self.scene.assemblies:
+            count = 2
+            while "%s %d" % (label, count) in self.scene.assemblies:
+                count += 1
+            name = "%s %d" % (label, count)
+        self.scene.assemblies[name] = {"visible": True,
+                                       "rot": [0.0, 0.0, 0.0],
+                                       "empty": True}
+        self.scene.touch()
+        self.scene._last_push = 0.0
+        self.selected_group = name
+        self.scene.selected = -1
+        self.after_scene_change(True)
+        self.app_ref.status_label.setText(
+            "New body “%s”. Pick a plane under Origin, then press "
+            "Create Sketch." % name)
+        return name
+
+    def _new_wall(self):
+        """BIM needs its own workbench, so start the file with a plain wall."""
+        self.scene.begin()
+        wall = self.scene.add("box", "Wall")
+        wall.size = [2400.0, 120.0, 2700.0]
+        wall.color = "#d6cbb8"
+        set_object_bottom(wall, 0.0)
+        self.scene.touch()
+        self.scene._last_push = 0.0
+        self.selected_group = None
+        self.after_scene_change(True)
+        self.info.setText("A 2400 x 120 x 2700 mm wall stands on the floor. "
+                          "This version has no BIM workbench, so the wall is a box.")
+
+    def _load_example(self, key):
+        """Open one of the sample scenes as a new body."""
+        scene = build_example(key)
+        self.scene.begin()
+        self.scene.objects = scene.objects
+        self.scene.assemblies = scene.assemblies
+        self.scene.counters = scene.counters
+        self.scene.selected = -1
+        self.selected_group = None
+        self.scene.touch()
+        self.scene._last_push = 0.0
+        self.after_scene_change(True)
+        self.fit_view()
+        title = {k: t for t, _note, k in START_EXAMPLES}.get(key, "Example")
+        self.app_status_note(title)
+
+    def app_status_note(self, title):
+        self.app_ref.status_label.setText(
+            "%s is open as a body. Press Exact Solid to rebuild it in FreeCAD."
+            % title)
+
     def _build_combo_view(self):
         """The left panel of FreeCAD: Model and Tasks on two tabs."""
         panel = QWidget()
-        panel.setFixedWidth(330)
+        panel.setFixedWidth(280)
         wrap = QVBoxLayout(panel)
         wrap.setContentsMargins(0, 0, 0, 0)
         self.combo_tabs = QTabWidget()
@@ -9407,7 +10830,12 @@ class ObjectEditor3D(QWidget):
         model_layout.setContentsMargins(2, 2, 2, 2)
         split = QSplitter(Qt.Orientation.Vertical)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Labels"])
+        # FreeCAD's tree has no header and draws its own row background.
+        self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(14)
+        self.tree.setUniformRowHeights(True)
+        self.tree.setStyleSheet(FREECAD_TREE_STYLE)
+        self.tree.setItemDelegate(FreeCadTreeDelegate(self.tree))
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.tree.setToolTip("Ctrl+click or Shift+click to pick several shapes, "
                              "then press Create Body.")
@@ -9424,16 +10852,27 @@ class ObjectEditor3D(QWidget):
         model_layout.addWidget(split)
         self.combo_tabs.addTab(model, "Model")
         self.combo_tabs.addTab(self._build_tasks_page(), "Tasks")
+        # FreeCAD shows the Tasks tab only when a tool opens a task panel.
+        self.combo_tabs.setTabVisible(1, False)
         wrap.addWidget(self.combo_tabs)
         return panel
 
     def _make_prop_table(self):
+        """A property table drawn the FreeCAD way: two columns, thin lines."""
         table = QTableWidget(0, 2)
         table.setHorizontalHeaderLabels(["Property", "Value"])
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setShowGrid(False)
+        table.setFrameShape(QFrame.Shape.NoFrame)
+        table.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        table.setStyleSheet(FREECAD_TABLE_STYLE)
+        table.setItemDelegate(FreeCadPropertyDelegate(table))
+        table.verticalHeader().setDefaultSectionSize(22)
         table.horizontalHeader().setStretchLastSection(True)
+        table.horizontalHeader().setHighlightSections(False)
         return table
 
     def _build_tasks_page(self):
@@ -9655,7 +11094,7 @@ class ObjectEditor3D(QWidget):
         self._row_clicked(row)
 
     def _tree_double_clicked(self, _item, _column):
-        self.combo_tabs.setCurrentIndex(1)
+        self._show_tasks()
 
     def _tree_changed_to_sketch(self):
         obj = self.scene.current()
@@ -9675,39 +11114,51 @@ class ObjectEditor3D(QWidget):
             self._syncing = False
 
     def _fill_props(self):
+        """Fill the Data and View tables with FreeCAD's property groups."""
         for table in (self.prop_data, self.prop_view):
             table.setRowCount(0)
+            table.clearSpans()
         group = self.selected_group
         obj = self.scene.current()
         if group is not None:
             info = self.scene.assemblies.get(group, {})
             centre = self._group_centre(group)
             rot = info.get("rot", [0.0, 0.0, 0.0])
-            data = [("Label", group), ("Type", "Body"),
+            data = [("Base", None),
+                    ("Label", group), ("Type", "Body"),
                     ("Shapes", str(len(self.scene.assembly_members(group)))),
+                    ("Placement", None),
                     ("Placement.X (mm)", "%.3f" % centre[0]),
                     ("Placement.Y (mm)", "%.3f" % centre[1]),
                     ("Placement.Z (mm)", "%.3f" % self._group_bottom(group)),
+                    ("Angle", None),
                     ("Angle.X (deg)", "%.3f" % float(rot[0])),
                     ("Angle.Y (deg)", "%.3f" % float(rot[1])),
                     ("Angle.Z (deg)", "%.3f" % float(rot[2]))]
-            view = [("Visibility",
+            view = [("Base", None),
+                    ("Visibility",
                      "true" if info.get("visible", True) else "false")]
         elif obj is not None:
-            data = [("Label", obj.name),
+            data = [("Base", None),
+                    ("Label", obj.name),
                     ("Type", SHAPE_LABELS.get(obj.kind, obj.kind)),
-                    ("Placement.X (mm)", "%.3f" % obj.pos[0]),
-                    ("Placement.Y (mm)", "%.3f" % obj.pos[1]),
-                    ("Placement.Z (mm)", "%.3f" % object_bottom(obj)),
-                    ("Angle.X (deg)", "%.3f" % obj.rot[0]),
-                    ("Angle.Y (deg)", "%.3f" % obj.rot[1]),
-                    ("Angle.Z (deg)", "%.3f" % obj.rot[2]),
+                    ("Body", obj.assembly or "-"),
+                    ("Dimensions", None),
                     ("Length (mm)", "%.3f" % obj.size[0]),
                     ("Width (mm)", "%.3f" % obj.size[1]),
                     ("Height (mm)", "%.3f" % obj.size[2]),
-                    ("Body", obj.assembly or "-")]
-            view = [("Visibility", "true" if obj.visible else "false"),
+                    ("Placement", None),
+                    ("Placement.X (mm)", "%.3f" % obj.pos[0]),
+                    ("Placement.Y (mm)", "%.3f" % obj.pos[1]),
+                    ("Placement.Z (mm)", "%.3f" % object_bottom(obj)),
+                    ("Angle", None),
+                    ("Angle.X (deg)", "%.3f" % obj.rot[0]),
+                    ("Angle.Y (deg)", "%.3f" % obj.rot[1]),
+                    ("Angle.Z (deg)", "%.3f" % obj.rot[2])]
+            view = [("Base", None),
+                    ("Visibility", "true" if obj.visible else "false"),
                     ("Pocket", "true" if obj.hole else "false"),
+                    ("Shape", None),
                     ("Fillet (mm)", "%g" % obj.fillet),
                     ("Chamfer (mm)", "%g" % obj.chamfer),
                     ("Thickness (mm)", "%g" % obj.shell),
@@ -9717,10 +11168,27 @@ class ObjectEditor3D(QWidget):
         for table, rows in ((self.prop_data, data), (self.prop_view, view)):
             table.setRowCount(len(rows))
             for index, (name, value) in enumerate(rows):
-                table.setItem(index, 0, QTableWidgetItem(name))
-                table.setItem(index, 1, QTableWidgetItem(str(value)))
+                item = QTableWidgetItem(name)
+                if value is None:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    item.setData(Qt.ItemDataRole.UserRole, "section")
+                    item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    table.setItem(index, 0, item)
+                    table.setItem(index, 1, QTableWidgetItem(""))
+                    table.setSpan(index, 0, 1, 2)
+                    table.setRowHeight(index, 20)
+                    continue
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled |
+                              Qt.ItemFlag.ItemIsSelectable)
+                value_item = QTableWidgetItem(str(value))
+                value_item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                table.setItem(index, 0, item)
+                table.setItem(index, 1, value_item)
+                table.setRowHeight(index, 22)
             table.resizeColumnToContents(0)
-            table.setColumnWidth(0, min(190, table.columnWidth(0)))
+            table.setColumnWidth(0, max(160, min(210, table.columnWidth(0))))
 
     def check_geometry(self):
         """Report the size and the triangle count of the picked shape."""
@@ -9728,9 +11196,10 @@ class ObjectEditor3D(QWidget):
         if obj is None:
             self.info.setText("Pick a shape first.")
             return
-        self.info.setText("%s: %g x %g x %g mm, %d triangles"
-                          % (obj.name, obj.size[0], obj.size[1], obj.size[2],
-                             len(obj.mesh)))
+        self.info.setText("%s: %s x %s x %s, %d triangles"
+                          % (obj.name, self._fmt_mm(obj.size[0]),
+                             self._fmt_mm(obj.size[1]),
+                             self._fmt_mm(obj.size[2]), len(obj.mesh)))
 
     def set_scene(self, scene):
         self.scene = scene if scene is not None else Scene3D()
@@ -9755,7 +11224,7 @@ class ObjectEditor3D(QWidget):
         """List rows: loose shapes first, then each assembly with its members."""
         rows = [("object", index) for index, obj in enumerate(self.scene.objects)
                 if not obj.assembly]
-        names = []
+        names = list(self.scene.assemblies)
         for obj in self.scene.objects:
             if obj.assembly and obj.assembly not in names:
                 names.append(obj.assembly)
@@ -9793,8 +11262,7 @@ class ObjectEditor3D(QWidget):
                     font = item.font(0)
                     font.setBold(True)
                     item.setFont(0, font)
-                    item.setForeground(0, QBrush(QColor("#c7d2fe")))
-                    item.setBackground(0, QBrush(QColor("#262636")))
+                    item.setIcon(0, cad_icon("body"))
                     tip = "A named body with %d shape(s)." % count
                     if not shown:
                         tip += " It is hidden."
@@ -9814,8 +11282,13 @@ class ObjectEditor3D(QWidget):
                     continue
                 obj = self.scene.objects[value]
                 item = QTreeWidgetItem([obj.name])
-                item.setToolTip(0, "%s: %g x %g x %g mm"
-                                % (obj.name, obj.size[0], obj.size[1], obj.size[2]))
+                icon_key = TREE_KIND_ICONS.get(obj.kind)
+                if icon_key:
+                    item.setIcon(0, cad_icon(icon_key))
+                item.setToolTip(0, "%s: %s x %s x %s"
+                                % (obj.name, self._fmt_mm(obj.size[0]),
+                                   self._fmt_mm(obj.size[1]),
+                                   self._fmt_mm(obj.size[2])))
                 if obj.hole:
                     item.setForeground(0, QBrush(QColor("#f87171")))
                 if obj.assembly and body_item is not None:
@@ -9830,6 +11303,7 @@ class ObjectEditor3D(QWidget):
         finally:
             self._syncing = False
         self.selection_changed()
+        self._update_start_page()
 
     def _validate_group(self):
         """Drop a group selection that undo or a delete made invalid."""
@@ -9837,10 +11311,11 @@ class ObjectEditor3D(QWidget):
             return
         members = self.scene.assembly_members(self.selected_group)
         if not members:
-            if self.selected_group in self.scene.assemblies:
+            info = self.scene.assemblies.get(self.selected_group)
+            if info is None or not info.get("empty"):
                 self.scene.assemblies.pop(self.selected_group, None)
-            self.selected_group = None
-            self.scene.selected = -1
+                self.selected_group = None
+                self.scene.selected = -1
 
     def _picked_shape(self):
         """A click in the view picks one shape, never a group."""
@@ -10252,6 +11727,22 @@ class ObjectEditor3D(QWidget):
     def look(self, yaw, pitch):
         self.view.yaw = yaw
         self.view.pitch = pitch
+        self.view.update()
+
+    def fit_selection(self):
+        """Point the camera at the picked shape, or at everything."""
+        obj = self.scene.current()
+        verts, _faces = object_local_mesh(obj) if obj is not None else ([], [])
+        if not len(verts):
+            self.fit_view()
+            return
+        points = obj.world_points(verts)
+        low = points.min(axis=0)
+        high = points.max(axis=0)
+        self.view.target = (low + high) * 0.5
+        reach = float(np.linalg.norm(high - low))
+        self.view.distance = max(30.0, min(6000.0, reach * 2.2))
+        self.view._cache_key = None
         self.view.update()
 
     def fit_view(self):
@@ -10723,7 +12214,7 @@ class ObjectEditor3D(QWidget):
         self.after_scene_change(True)
 
     def clear(self):
-        if not self.scene.objects:
+        if not self.scene.objects and not self.scene.assemblies:
             return
         self.scene.begin()
         self.scene.objects = []
@@ -14079,11 +15570,27 @@ class OmniPixelApp(QMainWindow):
         btn_new_tab.setFixedWidth(36)
         btn_new_tab.setToolTip("Start another project in a new tab")
         btn_new_tab.clicked.connect(lambda: self.add_tab())
+
+        # FreeCAD keeps the document tabs at the bottom, with a Start tab first.
+        self.start_tab_bar = QTabBar()
+        self.start_tab_bar.setExpanding(False)
+        self.start_tab_bar.setDrawBase(False)
+        self.start_tab_bar.addTab("Start")
+        self.start_tab_bar.setToolTip("Show the Start page")
+        self.start_tab_bar.tabBarClicked.connect(
+            lambda _index: self._start_tab())
+        tab_style = ("QTabBar::tab { background: #27272b; color: #d4d4d8;"
+                     " padding: 4px 12px; border: 1px solid #3f3f46;"
+                     " border-bottom: none; }"
+                     "QTabBar::tab:selected { background: #3a3a42;"
+                     " color: #ffffff; }")
+
         tab_row = QHBoxLayout()
-        tab_row.setSpacing(4)
+        tab_row.setSpacing(2)
+        tab_row.addWidget(self.start_tab_bar)
         tab_row.addWidget(self.tab_bar, stretch=1)
         tab_row.addWidget(btn_new_tab)
-        center_layout.addLayout(tab_row)
+        self.doc_tab_row = tab_row
         self.top_bar_widget = QWidget()
         self.top_bar_widget.setLayout(top_bar)
         center_layout.addWidget(self.top_bar_widget)
@@ -14096,6 +15603,7 @@ class OmniPixelApp(QMainWindow):
         self.center_stack.addWidget(self.view3d)
         self.center_stack.addWidget(self.audio_editor)
         center_layout.addWidget(self.center_stack, stretch=1)
+        center_layout.addLayout(self.doc_tab_row)
 
         # VIDEO FRAME MODE
         self.video_panel = QWidget()
@@ -18200,6 +19708,15 @@ class OmniPixelApp(QMainWindow):
             "then use the effects on the right.")
         return self.audio_editor
 
+    def _start_tab(self):
+        """The Start tab at the bottom: show the start page, as FreeCAD does."""
+        for index, doc in enumerate(self.docs):
+            if getattr(doc, "kind", "image") == "3d" and not doc.scene.objects:
+                self.tab_bar.setCurrentIndex(index)
+                self.view3d._show_start_page()
+                return
+        self._open_object_editor(None, None)
+
     def _open_object_editor(self, scene=None, name=None):
         """Open the 3D editor with a scene, or an empty one."""
         if getattr(self, "tab_bar", None) is None or not self.docs:
@@ -18834,8 +20351,12 @@ def run_selfcheck(out_path):
     win.show()
     app.processEvents()
     result = {"menus": [], "plane": None, "engine": None, "volume": None,
-              "info": "", "stage": "start"}
+              "info": "", "stage": "start", "start_page": False}
     try:
+        starter = win._open_object_editor(Scene3D(), "Self Check Start")
+        app.processEvents()
+        result["start_page"] = not starter.start_page.isHidden()
+        result["stage"] = "start page"
         scene = Scene3D()
         for hole, name in ((False, "Pad"), (True, "Pocket")):
             size = 30.0 if hole else 60.0
@@ -18874,6 +20395,11 @@ def run_selfcheck(out_path):
             plane.setSelected(True)
             editor._tree_selection_changed()
         result["plane"] = editor.sketch_plane.currentData()
+        result["stage"] = "icons"
+        result["icon_folder"] = freecad_icon_folder()
+        result["missing_icons"] = sorted(
+            name for name, file_name in FREECAD_ICON_FILES.items()
+            if freecad_icon_pixmap(file_name, 24) is None)
         result["stage"] = "exact solid"
         made = editor.exact_solid()
         if made is not None:
@@ -18896,7 +20422,9 @@ def run_selfcheck(out_path):
                     and "&Image" in image_menus
                     and "&Sketch" not in image_menus
                     and "&Part Design" not in image_menus
+                    and result.get("start_page")
                     and result["plane"] == "xz"
+                    and not result.get("missing_icons")
                     and result["volume"] is not None)
     try:
         with open(out_path, "w", encoding="utf-8") as handle:

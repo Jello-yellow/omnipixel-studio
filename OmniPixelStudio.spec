@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = []
+datas = [('assets/freecad-icons', 'assets/freecad-icons')]
 binaries = []
 hiddenimports = []
 tmp_ret = collect_all('imageio_ffmpeg')
