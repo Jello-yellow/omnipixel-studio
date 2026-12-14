@@ -25,7 +25,7 @@ sys.excepthook = sys.__excepthook__
 
 import numpy as np
 from PIL import Image
-from PyQt6.QtCore import Qt, QPoint, QEvent
+from PyQt6.QtCore import Qt, QPoint, QEvent, QBuffer
 from PyQt6.QtGui import QKeyEvent, QContextMenuEvent
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (QApplication, QComboBox, QFileDialog, QInputDialog,
@@ -243,6 +243,33 @@ def main():
     check("calligraphy preset sets a flat tip",
           win.brush_presets[5][7] < 60, win.brush_presets[5][7])
 
+    # --- hardness option --------------------------------------------------
+    hardness_tools = {"brush", "eraser", "clone", "heal", "smudge", "blur",
+                      "sharpen", "dodge", "burn", "sponge"}
+    miss_hardness = []
+    extra_hardness = []
+    for _name, _shortcut, tool_key in omp.DEFAULT_TOOLS:
+        win._select_tool(tool_key)
+        if win.slider_hardness.isHidden():
+            if tool_key in hardness_tools:
+                miss_hardness.append(tool_key)
+        elif tool_key not in hardness_tools:
+            extra_hardness.append(tool_key)
+    win._select_tool("magic_eraser")
+    magic_ok = (win.slider_hardness.isHidden()
+                and win.lbl_hardness.isHidden()
+                and not win.slider_brush.isHidden())
+    win._select_tool("move")
+    hidden_after_move = win.slider_hardness.isHidden() and win.lbl_hardness.isHidden()
+    win._select_tool("brush")
+    back_again = (not win.slider_hardness.isHidden()
+                  and not win.lbl_hardness.isHidden())
+    check("hardness slider hides for tools that do not use it and returns",
+          not miss_hardness and not extra_hardness and magic_ok
+          and hidden_after_move and back_again,
+          (miss_hardness, extra_hardness, magic_ok,
+           hidden_after_move, back_again))
+
     # --- dodge, burn, sharpen ---------------------------------------------
     layer = win.engine.active_layer()
     canvas.brush_size = 30
@@ -282,6 +309,23 @@ def main():
     check("sharpen increases the edge contrast",
           (right - left) > 0.31 and not np.allclose(before, layer.rgba),
           (left, right))
+    layer.rgba[:] = [0.5, 0.5, 0.5, 1.0]
+    layer.rgba[:, :150] = [0.2, 0.2, 0.2, 1.0]
+    canvas.brush_opacity = 1.0
+    canvas._paint_dab(layer, 150, 120, blur=False)
+    full_edge = (float(layer.rgba[120, 151, 0])
+                 - float(layer.rgba[120, 149, 0]))
+    layer.rgba[:] = [0.5, 0.5, 0.5, 1.0]
+    layer.rgba[:, :150] = [0.2, 0.2, 0.2, 1.0]
+    canvas.brush_opacity = 0.5
+    canvas._paint_dab(layer, 150, 120, blur=False)
+    half_edge = (float(layer.rgba[120, 151, 0])
+                 - float(layer.rgba[120, 149, 0]))
+    check("sharpen opacity ramps gently",
+          full_edge - 0.3 > 0.1
+          and (half_edge - 0.3) < 0.4 * (full_edge - 0.3),
+          (full_edge, half_edge))
+    canvas.brush_opacity = 1.0
     win._make_new_document(200, 200)
     canvas.fit_to_window()
     sync(win, app)
@@ -1819,6 +1863,52 @@ def main():
           and "&Sketch" in drawn_3d and "&Part Design" in drawn_3d
           and "&Image" in names_before and "&Image" in names_after, drawn_3d)
 
+    help_action = next((a for a in win.menuBar().actions()
+                        if a.text() == "&Help"), None)
+    discord_action = None
+    if help_action is not None and help_action.menu() is not None:
+        discord_action = next((a for a in help_action.menu().actions()
+                               if a.text() == "Discord"), None)
+    discord_picture = None
+    if discord_action is not None and not discord_action.icon().isNull():
+        discord_picture = discord_action.icon().pixmap(32, 32).toImage()
+    discord_colours = set()
+    if discord_picture is not None and not discord_picture.isNull():
+        for x in range(discord_picture.width()):
+            for y in range(discord_picture.height()):
+                colour = discord_picture.pixelColor(x, y)
+                if colour.alpha() > 0:
+                    discord_colours.add(colour.name().lower())
+    discord_ink = (omp.DISCORD_ICON_COLOUR.lower() in discord_colours
+                   and "#ffffff" in discord_colours)
+    help_items = help_action.menu().actions() if help_action is not None else []
+    discord_first = bool(discord_action is not None and help_items
+                         and help_items[0] is discord_action
+                         and len(help_items) > 1 and help_items[1].isSeparator())
+    opened = []
+
+    class FakeDesktopServices:
+        @staticmethod
+        def openUrl(url):
+            opened.append(url.toString())
+            return True
+
+    real_desktop = omp.QDesktopServices
+    omp.QDesktopServices = FakeDesktopServices
+    try:
+        if discord_action is not None:
+            discord_action.trigger()
+    finally:
+        omp.QDesktopServices = real_desktop
+    check("Help menu: Discord has its icon and the invite",
+          discord_action is not None and discord_first
+          and omp.DISCORD_URL == "https://discord.gg/jbq9EU5cDc"
+          and discord_action.toolTip() == omp.DISCORD_URL
+          and discord_action.statusTip() == omp.DISCORD_URL
+          and discord_ink and opened == [omp.DISCORD_URL],
+          (None if discord_action is None else discord_action.text(),
+           omp.DISCORD_URL, discord_ink, discord_first, opened))
+
     body = omp.Obj3D("box", "Body Box")
     body.assembly = "Body"
     ed.scene.objects.append(body)
@@ -2022,6 +2112,174 @@ def main():
     items = [] if not prim else [a.text() for a in prim[0].menu().actions()]
     check("Toolbar icons: a group button opens its menu of tools",
           items == ["Box", "Cylinder", "Sphere", "Cone", "Torus"], items)
+
+    # --- the SolidWorks rows ---------------------------------------------
+    # SW Sketching shares the Sketcher workbench, so its bars sit there.
+    sw_home = {label: ("Sketcher" if label == "SW Sketching" else label)
+               for label, _m, _g in omp.SOLIDWORKS_MODULES}
+    sw_missing = []
+    sw_count = 0
+    for module_label, _module, groups in omp.SOLIDWORKS_MODULES:
+        bars = editor.workbench_toolbars.get(sw_home[module_label], [])
+        texts = {b.text() for bar in bars
+                 for b in bar.findChildren(omp.QToolButton) if b.text()}
+        for _title, tools in groups:
+            for tool, _text in tools:
+                if tool in omp.SOLIDWORKS_HAVE:
+                    continue
+                sw_count += 1
+                if tool not in texts:
+                    sw_missing.append(tool)
+    check("SolidWorks rows: every tool of the list has its button",
+          sw_count > 150 and not sw_missing
+          and len(editor.workbench_toolbars) >= 11
+          and all(editor.workbench_toolbars.get(label)
+                  for label, _m, _g in omp.SOLIDWORKS_MODULES
+                  if label != "SW Sketching"),
+          (sw_count, sw_missing[:4], len(editor.workbench_toolbars)))
+    combo_items = [editor.workbench_combo.itemText(index)
+                   for index in range(editor.workbench_combo.count())]
+    sketch_titles = {bar.windowTitle()
+                     for bar in editor.workbench_toolbars.get("Sketcher", [])}
+    sw_sketch_titles = {title for title, _tools in
+                        omp.SOLIDWORKS_BY_WORKBENCH["SW Sketching"]}
+    check("Workbenches: Sketcher and SW Sketching are one entry",
+          "SW Sketching" not in combo_items and "Sketcher" in combo_items
+          and "Sketcher Geometries" in sketch_titles
+          and bool(sketch_titles & sw_sketch_titles),
+          (len(sketch_titles), sorted(sw_sketch_titles)[:2],
+           "SW Sketching" in combo_items))
+    sw_buttons = [b for module_label, _m, _g in omp.SOLIDWORKS_MODULES
+                  for bar in editor.workbench_toolbars.get(
+                      sw_home[module_label], [])
+                  for b in bar.findChildren(omp.QToolButton) if b.text()]
+    no_picture = [b.text() for b in sw_buttons if b.icon().isNull()]
+    editor.scene.objects.append(omp.Obj3D("box", "Tool Box"))
+    editor.scene.selected = len(editor.scene.objects) - 1
+    app.processEvents()
+    before = len(editor.scene.objects)
+    boxes = [b for b in sw_buttons if b.text() == "Bounding Box"]
+    if boxes:
+        boxes[0].click()
+    app.processEvents()
+    check("SolidWorks rows: a button has a picture and a real tool adds a shape",
+          not no_picture and bool(boxes)
+          and len(editor.scene.objects) == before + 1,
+          (no_picture[:3], before, len(editor.scene.objects),
+           editor.info.text()[:60]))
+
+    flat = omp.surface_planar("rect", 40.0, 30.0, "xy")
+    wall = omp.surface_thicken(flat, 2.0)
+    tube = omp.surface_revolved(40.0, 15.0)
+    check("Surface engine: a skin thickens into a closed solid",
+          len(flat) == 2 and len(tube) == 72 and len(wall) == 12
+          and abs(omp.mesh_volume(wall) - 2400.0) < 1.0,
+          (len(flat), len(tube), len(wall), round(omp.mesh_volume(wall), 1)))
+
+    beam = omp.beam_check([40.0, 30.0, 15.0], 500.0)
+    image, _summary = omp.drawing_image(
+        omp.surface_planar("rect", 40.0, 30.0, "xy"), "Test", "3view")
+    code = omp.cam_profile_gcode([40.0, 30.0, 15.0])
+    check("Engines: the beam, the drawing sheet and the G-code agree",
+          abs(beam["stress"] - 17.8) < 0.2
+          and abs(beam["deflection"] - 0.006) < 0.001
+          and image.width() == 1680 and image.height() == 1188
+          and image.pixelColor(5, 5).red() == 255
+          and code.startswith("; OmniPixel CAM") and "M30" in code
+          and "G1 Z" in code,
+          (round(beam["stress"], 2), round(beam["deflection"], 4),
+           image.width(), image.height()))
+
+    vault = omp.pdm_vault()
+    temp_folder = tempfile.gettempdir().lower()
+    check("Engines: the PDM vault is on the disk, not in the temp folder",
+          "omnipixel-engines" not in vault.lower()
+          and not vault.lower().startswith(temp_folder), vault)
+    sw_names = [name for _l, _m, groups in omp.SOLIDWORKS_MODULES
+                for _t, items in groups for name, _txt in items
+                if name not in omp.SOLIDWORKS_HAVE]
+    all_names = []
+    for _l, _m, groups in omp.SOLIDWORKS_MODULES:
+        for _t, items in groups:
+            for name, _txt in items:
+                if name not in all_names:
+                    all_names.append(name)
+    pictures = set()
+    grey_pictures = set()
+    for name in all_names:
+        for colour, bucket in ((None, pictures), ("#d4d4d8", grey_pictures)):
+            image = omp.sw_icon(name, 24, color=colour).pixmap(48, 48).toImage()
+            buffer = QBuffer()
+            buffer.open(QBuffer.OpenModeFlag.WriteOnly)
+            image.save(buffer, "PNG")
+            bucket.add(bytes(buffer.data()))
+    check("Toolbar icons: every tool button has its own picture",
+          len(pictures) == len(all_names) and len(sw_names) > 180
+          and len(grey_pictures) == len(all_names),
+          (len(pictures), len(grey_pictures), len(all_names), len(sw_names)))
+    plan = omp.sw_icon_plan()
+    shape_names = [plan[name][0] for name in all_names]
+    named = [name for name in all_names if name in omp.SW_ICON_EXACT]
+    check("Toolbar icons: the shape is different, not only the colour",
+          len(set(shape_names)) == len(all_names) == len(named),
+          (len(all_names), len(set(shape_names)), len(named)))
+    family_draws = []
+    original_family = omp._sw_paint_family
+    omp._sw_paint_family = lambda painter, family, s: family_draws.append(family)
+    try:
+        canvas = omp.QImage(48, 48, omp.QImage.Format.Format_ARGB32)
+        canvas.fill(0)
+        painter = omp.QPainter(canvas)
+        for shape_name in set(shape_names):
+            omp._sw_paint_shape(painter, shape_name, 2.0)
+        painter.end()
+    finally:
+        omp._sw_paint_family = original_family
+    check("Toolbar icons: every shape has its own painter",
+          not family_draws, family_draws[:5])
+
+    def ink(name):
+        image = omp.sw_icon(name, 24, color="#d4d4d8").pixmap(32, 32).toImage()
+        pixels = set()
+        for y in range(image.height()):
+            for x in range(image.width()):
+                if image.pixelColor(x, y).alpha() > 0:
+                    pixels.add((x, y))
+        return pixels
+
+    masks = {}
+    worst = (0.0, "", "")
+    for _module, _unused, bars in omp.SOLIDWORKS_MODULES:
+        for _title, items in bars:
+            names = [name for name, _text in items]
+            for first, second in zip(names, names[1:]):
+                if first not in masks:
+                    masks[first] = ink(first)
+                if second not in masks:
+                    masks[second] = ink(second)
+                union = len(masks[first] | masks[second]) or 1
+                score = len(masks[first] & masks[second]) / union
+                if score > worst[0]:
+                    worst = (score, first, second)
+    check("Toolbar icons: neighbours in one bar have their own shape",
+          worst[0] < 0.8, (round(worst[0], 3), worst[1], worst[2]))
+    wants = {"Fillet": "fillet", "Corner Rectangle": "rectangle_corner",
+             "Cut with Surface": "cut_surface", "Circle": "circle",
+             "Point": "point_shape", "Line": "line_shape",
+             "Planar Surface": "surface_plane", "Hem": "sheet_hem",
+             "Detail View": "drawing_detail", "Core": "mold_core",
+             "Edge Flange": "edge_flange", "Knit Surface": "surface_knit",
+             "Fully Define Sketch": "define_sketch",
+             "SOLIDWORKS Flow Simulation": "cfd"}
+    wrong = [name for name, shape in wants.items()
+             if omp.sw_icon_family(name) != shape]
+    sketch_items = [item for _title, items in
+                    omp.SOLIDWORKS_BY_WORKBENCH["SW Sketching"]
+                    for item in items]
+    sketch_shapes = {omp.sw_icon_family(tool) for tool, _text in sketch_items}
+    check("Toolbar icons: the picture follows the words of the tool",
+          not wrong and len(sketch_shapes) == len(sketch_items),
+          (wrong[:3], len(sketch_shapes), len(sketch_items)))
 
     folder = omp.freecad_icon_folder()
     missing = sorted({omp.FREECAD_ICON_FILES[key] for key in omp.FREECAD_ICON_FILES

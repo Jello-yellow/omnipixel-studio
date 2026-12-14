@@ -20,6 +20,56 @@ editor, each in its own tab.
 - The status bar is a real `QStatusBar`, with the `Start` button, the message,
   the engine line and the `CAD` and `Dimension` boxes.
 
+### SolidWorks tool rows in the 3D tab
+
+The workbench box has nine more entries: `SW Solid`,
+`SW Reference`, `SW Surface`, `SW Sheet Metal`, `SW Weldments`, `SW Mold`,
+`SW Assembly`, `SW Drawings` and `SW Analysis`. They carry every tool of the
+SolidWorks tool list as a button: 185 buttons, on one row or two, with the
+tool name and the list text as the tooltip. No button has a dead press.
+Fifty tools do the work in the tab: the hole, pattern, scale, move,
+delete, combine, bounding box, centre of mass, measure and mass property tools,
+the six tools of the surface engine (`Planar Surface`, `Extruded Surface`,
+`Revolved Surface`, `Offset Surface`, `Knit Surface`, `Thicken`), and the
+engines below. Every other button writes the model to an STL file and starts
+FreeCAD on it, because that tool needs an engine this tab does not have.
+
+### Engineering engines in the 3D tab
+
+- **Drawings:** three views, isometric, section, detail and model items on a
+  white sheet, opened as an image, with a title block.
+- **Sheet metal:** base flange, edge flange and a flat pattern.
+- **Weldments:** a structural member, an end cap, a gusset and a cut list.
+- **Mold:** a tooling split with the part as a cavity, a core body and a
+  parting surface.
+- **Simulation:** a static beam check and the first bending frequency, by
+  formula on the picked body.
+- **Flow:** pipe pressure drop with Darcy-Weisbach, and the air drag of a box.
+- **CAM:** a 2.5D profile cut as a `.nc` G-code file.
+- **PDM:** a vault with revisions, a history list and a document compare. The
+  vault is at `%LOCALAPPDATA%\OmniPixel Studio\PDM vault`, not in the temp
+  folder.
+
+The simulation, flow and CAM windows say **estimate, not a solve**. Each one
+asks if you want a real solve: Yes sends the model to FreeCAD and its FEM, CFD
+or Path workbench. Every SolidWorks button has its own line picture, drawn from
+the full tool name, so no button shows letters. The catalogue has 196 tools and
+196 pictures, one for each: the 185 buttons use 185 of them, and the other 11
+are tools the tab already has. No two tools share a shape. A bend marks a
+flange, a wave marks flow and a curve marks a parting line. The buttons of one
+bar share a colour, so the shape alone tells the neighbours apart.
+
+Each engine writes a report file in `%TEMP%\omnipixel-engines`. A formula is
+not a solver: the simulation and flow numbers are estimates for simple shapes.
+
+### Surface bodies in the 3D tab
+
+The `SW Surface` workbench builds thin skins: flat, pulled, revolved, offset,
+knitted. `Thicken` turns a skin into a closed solid, so the surface tools work
+with `Boolean`, `Measure` and the STL export. Surface bodies are light blue and
+save with the project. The other surface tools (Swept, Lofted, Boundary, Filled,
+Ruled, Trim, Extend, Untrim, Delete Hole, Mid Surface) still go to FreeCAD.
+
 ### 1.1.0
 
 - **Audio editor** in its own tab: Mode > Audio Editor. Wave view with a time
@@ -68,6 +118,13 @@ https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.0/OmniPi
 
 Keep the `_internal` folder beside the exe. The app needs it. The `freecad`
 folder gives the 3D tab its Exact Solid and Open in FreeCAD buttons.
+
+## Community
+
+**Help > Discord** opens the community Discord server:
+https://discord.gg/jbq9EU5cDc
+
+The menu item has the Discord picture.
 
 ## Updates
 

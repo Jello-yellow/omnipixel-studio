@@ -210,7 +210,8 @@ On a 3D tab the menu bar takes FreeCAD's names and order, from the source
 - The image menus (`Image`, `Layer`, `Select`, `Filter`, `Convert`, `Mode`,
   `Workstation`) hide on a 3D tab and come back on an image tab.
 - `Macro` has the FreeCAD engine commands. `Windows` has the 3D editor and the
-  speed dialog. `Help` has `FreeCAD Website` and `About FreeCAD`.
+  speed dialog. `Help` has `Discord` (it opens https://discord.gg/jbq9EU5cDc),
+  `FreeCAD Website` and `About FreeCAD`.
 - A Body's `Origin` has `XY_Plane`, `XZ_Plane` and `YZ_Plane` as picks. A pick
   sets the sketch plane, and the status line says what to press next.
 - Toolbar groups use FreeCAD's names from
@@ -240,6 +241,170 @@ On a 3D tab the `File` menu holds `New 3D Object`, `Open 3D Object...`,
 `Import STL / OBJ...`, `Export STL...` and `Export OBJ...`. The `View` menu holds
 `Fit All`, `Isometric`, `Front`, `Top` and `Right`. Both hide again on an image
 tab, and the image menu order comes back.
+
+## The SolidWorks rows
+
+The workbench box has one entry for each module of
+`SOLIDWORKS_Complete_Tools_Breakdown.csv`: `SW Solid`, `SW Reference`,
+`SW Surface`, `SW Sheet Metal`, `SW Weldments`, `SW Mold`, `SW Assembly`,
+`SW Drawings`, `SW Analysis`.
+
+The module `SW Sketching` is not an entry of its own. Its bars sit in the
+`Sketcher` entry, after the FreeCAD sketch bars, so the two sketching tool sets
+share one workbench, as they do in the real thing. `_sw_module_bars` builds the
+bars of a module, and `_build_workbench_toolbars` adds them to `Sketcher`.
+
+Each entry holds one button for each tool of the list, and one toolbar for each
+category of the list.
+
+`_pack_toolbars` fills the rows: it puts a bar after the bar before it until
+the next one would not fit, then it starts a new row with a toolbar break.
+This is the way a row looks after a toolbar is dragged into place by hand, and
+it is the way FreeCAD fills its rows. A filled row is not squeezed, so no
+button hides in the chevron menu. The rows are made again when the workbench
+changes and when the tab changes size, so a wide tab shows two rows and a
+narrow tab shows more rows, with every button still on screen.
+
+This fills the rows of every workbench, not only the SolidWorks ones: the
+FreeCAD rows use the same fit. Every button has the tool name as its tooltip and the
+description from the list.
+
+Every SolidWorks button has a picture, and no button shows letters. `sw_icon`
+draws a small line picture from the exact tool name. There are 196 pictures for
+196 tools, so no two tools share a shape. Some examples:
+
+- `Extruded Boss/Base` is a block with an arrow up, and `Extruded Cut` is a
+  block with a notch. `Revolved Boss/Base` has a turned part next to an axis,
+  and `Swept Boss/Base` has a curved path with a round profile at its start.
+- `Planar Surface` is a slanted sheet, `Knit Surface` is two arcs that meet,
+  and `Thicken` is an arc with a second arc under it.
+- `Base Flange/Tab` is a flat plate, `Edge Flange` is a plate with a wall up,
+  and `Hem` is a plate with a rolled end.
+- `Tooling Split` is a block split in two, `Core` is a block in a block, and
+  `Parting Lines` is a block with a curve across it.
+- `Standard 3 View` is a sheet with three small views, `Detail View` is a sheet
+  with a magnifier, and `Model Items` is a part with a dimension pulled out.
+- `SOLIDWORKS Simulation` is a triangle mesh, `Flow` is a set of waves,
+  `CAM` is a path with a cutter, and `PDM` is a folder with a clock.
+
+`SW_ICON_EXACT` gives each tool its own picture by its full name.
+`SW_ICON_RULES` and `SW_ICON_FAMILIES` are the fallback for a name that is not
+in that table. `sw_icon_plan` gives the buttons of one bar the same colour, so
+neighbours differ by shape and not by colour. A test draws all 196 pictures in
+one colour, checks that every picture differs, and checks that two buttons next
+to each other in a bar do not share the same drawing.
+
+A press writes what the tool does on the status line and points at **Exact
+Solid** or **Open in FreeCAD**. The eleven tools the tab really has (Line,
+Point, Circle, Polygon, Corner Rectangle, Extruded Boss/Base, Extruded Cut,
+Fillet, Chamfer, Shell, Thread) stay on the FreeCAD rows and get no second
+button. The list is `SOLIDWORKS_MODULES` in `omnipixel-v5.py`;
+`SOLIDWORKS_HAVE` names the tools that already work there.
+
+## What every button does
+
+No button has a dead press. A press does one of two things.
+
+**The work happens in this tab** for these tools, with the numbers in the
+`Pattern` and `Dress-Up` boxes of the Tasks tab:
+
+- `Hole Wizard` and `Advanced Hole` put a real lined hole in the tree; press
+  `Boolean` to cut it out of the solid.
+- `Linear Pattern`, `Circular Pattern`, `Polar Pattern`, `Mirror`, `Mirrored`,
+  `Point Pattern` and `MultiTransform` make real copies of the picked shapes.
+  `Copies`, `Spacing` and `Step` set the count, the distance and the angle.
+- `Scale`, `Move/Copy Bodies`, `Delete/Keep Body` and `Combine` change the
+  shapes for real.
+- `Bounding Box` adds a box around the picked shape, and `Center of Mass` adds
+  a small marker at its centre.
+- `Measure` and `Mass Properties & Measure` report the size, the distance, the
+  volume, the area, the centre and the box of a shape.
+- `Planar Surface`, `Extruded Surface`, `Revolved Surface`, `Offset Surface`,
+  `Knit Surface` and `Thicken` make a real surface body. See **Surface bodies**
+  below.
+- `Align to selection` fits the view to the picked shape, `Validate Sketch`
+  shows the constraints and the degrees of freedom, and `Link` and
+  `Create SubShapeBinder` copy the picked shapes. `_sw_actions` and
+  `_cad_actions` hold the names.
+
+**FreeCAD does the work** for every other tool: the tab writes the model to an
+STL file in a temporary folder and starts FreeCAD on that file. This covers the
+surface, sheet metal, weldment, mold, drawing, simulation, flow, CAM and PDM
+tools, which need an engine that this tab does not have. The status line says
+that the model is open in FreeCAD.
+
+## Surface bodies
+
+The tab has its own surface engine. A surface body is a thin skin: it has
+triangles, but no solid inside. Six buttons make one:
+
+- `Planar Surface` puts a flat skin on the plane and the outline of the Sketch
+  box.
+- `Extruded Surface` pulls that outline along the plane normal and leaves both
+  ends open.
+- `Revolved Surface` turns a line around the Z axis into a tube.
+- `Offset Surface` copies a picked surface at a distance, along its normals.
+- `Knit Surface` joins two or more picked surfaces into one body.
+- `Thicken` gives a picked surface a wall. This makes a real solid, so you can
+  press `Boolean`, measure it or export it.
+
+A surface body has the light blue colour. The code is `surface_planar`,
+`surface_extruded`, `surface_revolved`, `surface_offset` and
+`surface_thicken`; the buttons are in `_sw_actions`.
+
+`Thicken` uses the averaged triangle normals. A surface with sharp folds can
+leave a small gap at the fold. The other surface tools, such as Swept, Lofted,
+Boundary, Filled, Ruled, Trim, Extend, Untrim, Delete Hole and Mid Surface, are
+still handed to FreeCAD.
+
+## The engineering engines
+
+Each button below runs a small engine inside the tab. A press writes a report
+file in `%TEMP%\omnipixel-engines` and shows the numbers in a window.
+
+The simulation, flow and CAM reports say **estimate, not a solve** in the title
+and in the first line. Those numbers are one formula each, not a solver. After
+the report, the window asks **do you want a real solve?**. If you press Yes, the
+model goes to FreeCAD and its FEM, CFD or Path workbench does the work. If you
+press No, the estimate is all you get.
+
+- **Drawings.** `Standard 3 View & Model View`, `Projected & Auxiliary View`,
+  `Section & Aligned Section View`, `Detail View` and `Model Items` draw a white
+  sheet with the front, top, right and isometric views of the model, and open it
+  as an image. The sheet has a title block with the model size. The section view
+  cuts the model at the XZ plane, and the detail view enlarges the front view.
+  The views are flat silhouettes: there are no hidden lines and no dimensions.
+- **Sheet metal.** `Base Flange/Tab` makes a plate, `Edge Flange` bends a wall up
+  from the picked plate, and `Flatten` hides the bent bodies and makes one flat
+  plate. The bend radius, the bend allowance and the bend relief are not in the
+  flat length.
+- **Weldments.** `Structural Member` makes a square tube along X, `End Cap` puts a
+  plate on its end, `Gusset` adds a triangular plate, and `Cut List Management`
+  groups the picked members by length.
+- **Mold.** `Tooling Split` makes a block with the part as a hole in it, `Core`
+  makes a 98 % copy of the part, and `Parting Lines` puts a thin surface at the
+  mid height of the part. There is no draft angle and no parting surface.
+- **Simulation.** `SOLIDWORKS Simulation & Motion` runs a static check with beam
+  formulas on the picked body: bending stress, tip deflection and mass, with a
+  pass or fail against 235 N/mm2. A body that is short and thick gives a rough
+  number, because this is not a finite element study. `simulation_modal` gives
+  the first bending frequency for the same body.
+- **Flow.** `SOLIDWORKS Flow Simulation` gives the pressure drop of water in a
+  straight pipe with Darcy-Weisbach: speed, Reynolds number, friction factor and
+  drop in kPa. `flow_drag` gives the air drag of a box in a stream.
+- **CAM.** `SOLIDWORKS CAM, Plastics & Inspection` writes a 2.5D profile cut as
+  G-code: a 3 mm tool, a 2 mm step down and a 300 mm/min feed, around the
+  bounding box. The file is `<name>.nc`. It is a profile, not a pocket.
+- **PDM.** `Visualize, Composer & PDM` saves a revision of the scene in a vault
+  folder, with a history list and the object count. `Compare Documents` lists
+  the bodies that are new or gone against the last revision. `pdm_history_action`
+  shows the list. The vault is at
+  `%LOCALAPPDATA%\OmniPixel Studio\PDM vault`. It is not in the temp folder, so
+  Windows does not clean it up. A vault that is still in the old temp place moves
+  across on the first press.
+
+The code is in the `engine_*` helpers and the methods from `drawing_sheet_view`
+to `pdm_compare_action` in `omnipixel-v5.py`.
 
 ## Not copied yet
 

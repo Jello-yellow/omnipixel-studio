@@ -54,7 +54,8 @@ try:
     QStyleOptionViewItem
     )
     from PyQt6.QtCore import (Qt, QPoint, QRect, QRectF, QPointF, QSize, QTimer,
-                              QThread, pyqtSignal, QEvent, QTime, QObject, QUrl)
+                              QThread, pyqtSignal, QEvent, QTime, QObject, QUrl,
+                              QByteArray)
     from PyQt6.QtGui import (
         QImage, QPixmap, QPainter, QPen, QColor, QFont, QBrush,         QAction, QActionGroup,
         QKeySequence, QPolygonF, QPainterPath, QIcon, QLinearGradient,
@@ -2491,7 +2492,10 @@ class PhotoshopCanvas(QWidget):
             if blur:
                 res = patch * (1.0 - m3) + soft * m3
             else:
-                res = patch + (patch - soft) * 0.9 * m3
+                # The mask already has opacity in it. Multiply by opacity
+                # again so low slider values stay gentle.
+                op = max(0.0, min(1.0, float(self.brush_opacity)))
+                res = patch + (patch - soft) * (0.8 * op) * m3
             target[:, :, :3] = np.clip(res, 0.0, 1.0)
             return
 
@@ -7012,6 +7016,13 @@ GITHUB_REPO = "Jello-yellow/omnipixel-studio"
 GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
 GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"
 UPDATE_AGENT = "OmniPixelStudio/" + APP_VERSION
+DISCORD_URL = "https://discord.gg/jbq9EU5cDc"
+DISCORD_ICON_COLOUR = "#5865f2"
+DISCORD_MARK_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+    '<path fill="#ffffff" d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/>'
+    '</svg>'
+)
 
 
 def parse_version(text):
@@ -7413,7 +7424,474 @@ SHAPE_KINDS = [("Box", "box"), ("Cylinder", "cylinder"), ("Sphere", "sphere"),
                ("Cone", "cone"), ("Torus", "torus"), ("Tube", "tube"),
                ("Wedge", "wedge"), ("Pyramid", "pyramid")]
 
-WORKBENCHES_3D = ("Part Design", "Sketcher", "Part")
+# ------------------------------------------- the SolidWorks tool list ----
+# Every tool of SOLIDWORKS_Complete_Tools_Breakdown.csv, by module and by
+# category, with the description from the list. A tool in SOLIDWORKS_HAVE is
+# already a working button on a FreeCAD row, so it gets no second button.
+# Every other tool gets a button of its own under a "SW ..." workbench. Press
+# one and the status line says what the tool does.
+SOLIDWORKS_MODULES = (
+    ("SW Sketching", "2D & 3D Sketching", (
+        ("Drawing Entities", (
+            ("Line", "Draws straight line segments between two points."),
+            ("Centerline", "Creates infinite or finite construction lines for "
+                           "symmetry and revolutions."),
+            ("Midpoint Line", "Draws a line symmetrically outward from a "
+                              "central click point."),
+            ("Corner Rectangle", "Draws a standard rectangle defined by two "
+                                 "opposite diagonal corners."),
+            ("Center Rectangle", "Draws a rectangle outward from its geometric "
+                                 "center point."),
+            ("3 Point Corner Rectangle", "Draws a rotated rectangle by "
+                                         "defining its width, angle, and "
+                                         "height."),
+            ("3 Point Center Rectangle", "Draws a rotated rectangle starting "
+                                         "from its center point."),
+            ("Parallelogram", "Draws a four-sided shape with opposite "
+                              "parallel sides at custom angles."),
+            ("Straight Slot", "Creates a linear slot defined by its two "
+                              "end-arc centers and width."),
+            ("Centerpoint Straight Slot", "Creates a linear slot symmetrically "
+                                          "from its midpoint."),
+            ("3 Point Arc Slot", "Creates a curved slot along an arc defined "
+                                 "by two endpoints and a midpoint."),
+            ("Centerpoint Arc Slot", "Creates a curved slot defined by a "
+                                     "center point, start point, and end "
+                                     "point."),
+            ("Polygon", "Creates regular polygons from 3 to 40 sides using "
+                        "inscribed or circumscribed circles."),
+            ("Circle", "Draws a circle defined by a center point and radius."),
+            ("Perimeter Circle", "Draws a circle passing through three "
+                                 "selected points or tangent to three "
+                                 "lines."),
+            ("Centerpoint Arc", "Draws a circular arc from a center point, "
+                                "start point, and end point."),
+            ("Tangent Arc", "Draws an arc smoothly tangent to an existing "
+                            "sketch endpoint."),
+            ("3 Point Arc", "Draws an arc passing through two endpoints and a "
+                            "third point on the circumference."),
+            ("Ellipse", "Draws a full ellipse defined by a center point, "
+                        "major axis, and minor axis."),
+            ("Partial Ellipse", "Draws an elliptical arc segment."),
+            ("Parabola", "Draws a parabolic curve defined by a focus, apex, "
+                         "and start/end points."),
+            ("Conic", "Draws a smooth conic curve controlled by endpoints, "
+                      "shoulder point, and rho value."),
+            ("Spline", "Draws a freeform B-spline curve through multiple "
+                       "interpolated control points."),
+            ("Style Spline", "Draws a Bezier-based spline controlled by an "
+                             "external control polygon for Class-A "
+                             "curvature."),
+            ("Equation Driven Curve", "Generates exact mathematical curves "
+                                      "from explicit or parametric "
+                                      "equations."),
+            ("Point", "Places a 2D or 3D reference vertex within a sketch."),
+            ("Sketch Text", "Places TrueType text along curves or lines for "
+                            "engraving and embossing."))),
+        ("Sketch Modification", (
+            ("Sketch Fillet", "Rounds the sharp intersection corner between "
+                              "two sketch entities."),
+            ("Sketch Chamfer", "Bevels the corner between two sketch entities "
+                               "by distance-distance or angle-distance."),
+            ("Offset Entities", "Creates parallel copies of sketch lines, "
+                                "arcs, or face edges at a set distance."),
+            ("Convert Entities", "Projects existing 3D model edges or loops "
+                                 "directly onto the active sketch plane."),
+            ("Intersection Curve", "Generates sketch curves where a sketch "
+                                   "plane intersects 3D faces or surfaces."),
+            ("Trim Entities", "Cuts away unwanted sketch segments with Power "
+                              "Trim, Corner, Trim Away or Trim to Closest."),
+            ("Extend Entities", "Lengthens a line or arc until it meets the "
+                                "nearest intersecting sketch entity."),
+            ("Split Entities", "Breaks a sketch line, arc, or spline into "
+                               "segments at clicked points."),
+            ("Mirror Entities", "Creates symmetric copies of sketch geometry "
+                                "across a centerline."),
+            ("Linear Sketch Pattern", "Repeats sketch entities in one or two "
+                                      "linear directions."),
+            ("Circular Sketch Pattern", "Repeats sketch entities radially "
+                                        "around a center point."),
+            ("Move / Copy / Rotate / Scale / Stretch Entities", "Transforms "
+                "selected sketch geometry within the sketch plane."))),
+        ("Constraints & Layout", (
+            ("Smart Dimension", "Applies linear, angular, radial, diametric, "
+                                "or arc-length dimensions."),
+            ("Add / Display / Delete Relations", "Applies or inspects "
+                "Coincident, Parallel, Perpendicular, Tangent, Concentric, "
+                "Symmetric, Equal, Fix and Pierce."),
+            ("Fully Define Sketch", "Calculates and applies all dimensions "
+                                    "and relations needed to lock a "
+                                    "sketch."),
+            ("SketchXpert", "Diagnoses over-defined sketches and cycles "
+                            "through valid constraint repair solutions."),
+            ("3D Sketch", "Draws lines, splines, and points freely in 3D "
+                          "space across X, Y, and Z axes."),
+            ("Blocks (Make / Edit / Insert / Explode)", "Groups sketch "
+                "entities into reusable rigid sub-mechanisms."),
+            ("Sketch Picture & Autotrace", "Imports raster images onto a "
+                "sketch plane for tracing or automatic vector "
+                "conversion."))))),
+    ("SW Solid", "3D Solid Modeling", (
+        ("Additive Boss/Base", (
+            ("Extruded Boss/Base", "Projects a 2D sketch profile linearly into "
+                                   "a 3D solid body."),
+            ("Revolved Boss/Base", "Sweeps a 2D profile around a centerline "
+                                   "axis."),
+            ("Swept Boss/Base", "Drives a cross-sectional profile along a 2D "
+                                "or 3D path, with twist and guide curves."),
+            ("Lofted Boss/Base", "Blends smooth solid geometry between two or "
+                                 "more dissimilar sketch profiles."),
+            ("Boundary Boss/Base", "Creates curvature-continuous solids using "
+                                   "two-directional boundary curves."),
+            ("Thicken", "Converts a zero-thickness surface body into a solid "
+                        "by adding wall thickness."),
+            ("Rib", "Extrudes thin support webs from open or closed sketches "
+                     "up to existing walls."))),
+        ("Subtractive Cuts", (
+            ("Extruded Cut", "Removes material linearly through a solid body "
+                             "using a sketch profile."),
+            ("Revolved Cut", "Removes material radially by rotating a "
+                             "profile around an axis."),
+            ("Swept Cut", "Removes material along a path with a sketch or a "
+                          "3D solid tool body."),
+            ("Lofted Cut", "Removes material by blending between multiple "
+                           "cross-sectional cut profiles."),
+            ("Boundary Cut", "Removes material using a two-directional grid "
+                             "of boundary curves."),
+            ("Thickened Cut", "Removes solid material by offsetting a surface "
+                              "body into a solid."),
+            ("Cut with Surface", "Trims away part of a solid body using an "
+                                 "intersecting surface."),
+            ("Hole Wizard", "Inserts standard ANSI/ISO/DIN counterbored, "
+                            "countersunk, tapped, pipe-tapped or slotted "
+                            "holes."),
+            ("Advanced Hole", "Builds custom multi-stepped holes with near "
+                              "and far side elements."),
+            ("Thread", "Cuts or extrudes true 3D helical threads onto shafts "
+                       "or holes."))),
+        ("Applied & Finishing", (
+            ("Fillet", "Rounds sharp edges: Constant Size, Variable Size, "
+                       "Face or Full Round."),
+            ("Chamfer", "Bevels edges by Angle-Distance, Distance-Distance, "
+                        "Vertex or Offset Face."),
+            ("Draft", "Tapers model faces by an angle for mold release."),
+            ("Shell", "Hollows a solid body to a specified wall and removes "
+                      "the selected faces."),
+            ("Wrap", "Projects a sketch onto cylindrical, conical or freeform "
+                     "faces to emboss, deboss or scribe."),
+            ("Dome", "Adds convex or concave spherical caps onto faces."),
+            ("Indent", "Deforms a target body around a tool body with a "
+                       "clearance and wall thickness."),
+            ("Deform", "Reshapes solids or surfaces locally with Point, "
+                       "Curve-to-Curve or Surface Push controls."),
+            ("Flex", "Bends, twists, tapers or stretches entire solid "
+                     "bodies."),
+            ("Freeform", "Pushes and pulls control curves and mesh points on "
+                         "a face for organic sculpting."))),
+        ("Fastening Features", (
+            ("Mounting Boss", "Generates plastic enclosure screw bosses with "
+                              "pins and radial fins."),
+            ("Snap Hook & Snap Hook Groove", "Creates plastic cantilever snap "
+                "clips and matching grooves."),
+            ("Vent", "Generates louvered or spoked cooling vents on "
+                     "thin-walled enclosures."),
+            ("Lip/Groove", "Creates interlocking perimeter steps along split "
+                           "housing walls."))),
+        ("Patterns & Mirroring", (
+            ("Linear Pattern", "Repeats features, faces, or bodies along one "
+                               "or two linear directions."),
+            ("Circular Pattern", "Repeats features, faces, or bodies radially "
+                                 "around an axis."),
+            ("Curve Driven Pattern", "Arrays features along any 2D or 3D "
+                                     "curve."),
+            ("Sketch Driven Pattern", "Places instances at every point of a "
+                                      "selected sketch."),
+            ("Table Driven Pattern", "Places instances using X-Y coordinates "
+                                     "from a table or file."),
+            ("Fill Pattern", "Populates a face with staggered, circular, "
+                             "square or polygon hole arrays."),
+            ("Variable Pattern", "Arrays features while varying dimensions "
+                                 "per instance."),
+            ("Mirror", "Mirrors features, faces, or bodies across a plane or "
+                       "planar face."))),
+        ("Direct Editing & Multi-Body", (
+            ("Move Face", "Offsets, translates, or rotates faces on solid or "
+                          "imported models."),
+            ("Delete Face", "Removes faces from a solid, optionally patching "
+                            "and healing the geometry."),
+            ("Replace Face", "Swaps solid faces with a new surface body "
+                             "contour."),
+            ("Move/Copy Bodies", "Translates, rotates, or mates solid and "
+                                 "surface bodies."),
+            ("Combine", "Runs Boolean Add, Subtract, or Common on "
+                        "overlapping solid bodies."),
+            ("Split", "Slices a solid into independent bodies using sketches, "
+                      "planes, or surfaces."),
+            ("Save Bodies", "Exports the bodies of a multi-body part into "
+                            "separate part files."),
+            ("Delete/Keep Body", "Removes or keeps named solid or surface "
+                                 "bodies in the feature history."),
+            ("Intersect", "Joins, trims, and caps intersecting solids, "
+                          "surfaces, and planes."),
+            ("Scale", "Scales a body uniformly or non-uniformly about its "
+                      "centroid or origin."))))),
+    ("SW Reference", "Reference Geometry & Curves", (
+        ("Reference Geometry", (
+            ("Reference Plane", "Creates planes from offsets, angles, "
+                                "midplanes, tangencies, or points."),
+            ("Reference Axis", "Creates axes from two planes, cylindrical "
+                               "faces, points, or conical surfaces."),
+            ("Coordinate System", "Defines custom X-Y-Z origins for mass "
+                                  "properties, loads, CAM and exports."),
+            ("Reference Point", "Places datum points at face centers, "
+                                "intersections, or along curves."),
+            ("Center of Mass", "Inserts a live point at the center of "
+                               "gravity of a model."),
+            ("Bounding Box", "Calculates the smallest enclosing cuboid or "
+                             "cylinder around a model."),
+            ("Mate Reference", "Pre-defines smart mating rules on a part for "
+                               "automatic snapping."))),
+        ("3D Curves", (
+            ("Split Line", "Projects a sketch onto a face to divide it into "
+                           "regions."),
+            ("Projected Curve", "Creates a 3D curve by projecting sketches "
+                                "together or onto a face."),
+            ("Composite Curve", "Joins sketch entities, edges, and curves "
+                                "into one continuous curve."),
+            ("Curve Through XYZ Points", "Generates a 3D spline through "
+                "imported or typed X, Y, Z coordinates."),
+            ("Curve Through Reference Points", "Generates a 3D spline "
+                "through selected vertices or datum points."),
+            ("Helix and Spiral", "Creates helical spring paths or flat "
+                                 "spirals by pitch, revolutions, and "
+                                 "taper."))))),
+    ("SW Surface", "Surface Modeling", (
+        ("Surface Creation", (
+            ("Extruded Surface", "Projects a sketch profile into a "
+                                 "zero-thickness surface body."),
+            ("Revolved Surface", "Rotates a profile around an axis to form a "
+                                 "surface."),
+            ("Swept Surface", "Sweeps a profile along a 2D or 3D path to "
+                              "create a surface."),
+            ("Lofted Surface", "Blends a smooth surface between two or more "
+                               "profiles."),
+            ("Boundary Surface", "Creates curvature-continuous surfaces from "
+                                 "two-directional boundary curves."),
+            ("Filled Surface", "Patches an N-sided hole with Contact, "
+                               "Tangent, or Curvature continuity."),
+            ("Planar Surface", "Creates a flat surface bounded by a closed "
+                               "sketch or edge loop."),
+            ("Offset Surface", "Copies selected faces at a set offset "
+                               "distance."),
+            ("Ruled Surface", "Extends straight-line surfaces from edges at "
+                             "an angle, tangent, or normal."),
+            ("Radiate Surface", "Extends a surface outward parallel to a "
+                                "reference plane."))),
+        ("Surface Editing", (
+            ("Extend Surface", "Lengthens a surface along its curvature or "
+                               "linearly."),
+            ("Trim Surface", "Cuts away sections of surfaces with sketches, "
+                             "planes, or other surfaces."),
+            ("Untrim Surface", "Restores trimmed boundaries back to the "
+                               "natural four-sided patch."),
+            ("Knit Surface", "Stitches adjacent surfaces into a watertight "
+                             "quilt or solid."),
+            ("Delete Hole", "Removes internal holes or cutouts from a "
+                            "surface body."),
+            ("Mid Surface", "Generates a centered sheet midway between the "
+                            "walls of a thin solid."))))),
+    ("SW Sheet Metal", "Sheet Metal", (
+        ("Base & Flanges", (
+            ("Base Flange/Tab", "Creates the first sheet metal body from a "
+                                "sketch or adds coplanar tabs."),
+            ("Convert to Sheet Metal", "Transforms a solid block into a "
+                "bendable sheet metal part."),
+            ("Edge Flange", "Pulls a bent wall at any angle and length from "
+                            "a straight edge."),
+            ("Miter Flange", "Sweeps a multi-segment flange around connected "
+                             "edges with miters."),
+            ("Swept Flange", "Sweeps a flange profile along linear or curved "
+                             "edges."),
+            ("Hem", "Folds a sheet metal edge back onto itself: Closed, "
+                    "Open, Tear Drop or Rolled."))),
+        ("Bends & Forming", (
+            ("Jog", "Adds two parallel opposite bends to offset a flange "
+                    "plane."),
+            ("Sketched Bend", "Bends a flat sheet metal face along a drawn "
+                              "line."),
+            ("Cross-Break", "Adds cosmetic diagonal crease lines to large "
+                            "flat panels."),
+            ("Lofted Bends", "Generates sheet metal transitions such as "
+                             "square-to-round ducts."),
+            ("Forming Tool", "Stamps louvers, lances, ribs, and embosses with "
+                             "library dies."))),
+        ("Corners & Flat Pattern", (
+            ("Sheet Metal Gusset", "Stamps a stiffening rib across a sheet "
+                                   "metal bend."),
+            ("Tab and Slot", "Creates interlocking alignment tabs and slots "
+                             "between mating parts."),
+            ("Closed Corner / Welded Corner / Break Corner", "Closes gaps, "
+                "adds weld beads, or rounds and chamfers corners."),
+            ("Corner Relief", "Applies rectangular, circular, tear or obround "
+                              "relief cutouts at bend intersections."),
+            ("Rip & Insert Bends", "Slits solid corners and converts sharp "
+                                   "edges into bends."),
+            ("Unfold / Fold", "Flattens specific bends to add cuts across "
+                             "bend lines, then refolds them."),
+            ("Flatten", "Toggles the whole part into its flat-pattern state "
+                        "with bend lines."))))),
+    ("SW Weldments", "Weldments & Structure System", (
+        ("Structural Modeling", (
+            ("Structural Member", "Sweeps standard beams, pipes, and tubes "
+                                  "along sketch segments."),
+            ("Structure System", "Builds multi-tiered frames with primary "
+                                 "and secondary grid members."),
+            ("Trim/Extend", "Copes, miters, or trims members against "
+                            "intersecting beams."),
+            ("End Cap", "Places flat or rounded closure plates on tube "
+                        "ends."),
+            ("Gusset", "Adds triangular or polygonal reinforcement plates at "
+                       "beam joints."),
+            ("Weld Bead", "Inserts cosmetic or full-fillet weld beads and "
+                          "weld symbols along joints."),
+            ("Cut List Management", "Groups identical lengths and updates "
+                                   "the cut-list BOM."),
+        )),
+    )),
+    ("SW Mold", "Mold Design", (
+        ("Analysis & Parting", (
+            ("Draft Analysis", "Colour-codes faces to show positive, "
+                              "negative, and straddle draft angles."),
+            ("Undercut Analysis", "Detects trapped geometry that stops a "
+                                  "part from ejecting."),
+            ("Parting Lines", "Finds the split boundary where the mold "
+                              "halves separate."),
+            ("Shut-off Surfaces", "Patches through-holes so the mold blocks "
+                                  "seal."),
+            ("Parting Surfaces", "Extrudes from the parting line to form the "
+                                 "mating plane."),
+            ("Tooling Split", "Splits a mold block into Core and Cavity "
+                              "bodies."),
+            ("Core", "Extracts side-action lifter or slide core bodies from "
+                     "the geometry."),
+        )),
+    )),
+    ("SW Assembly", "Assembly Modeling", (
+        ("Components & Mates", (
+            ("Insert / Replace Components", "Places parts or subassemblies "
+                "in an assembly, or swaps them and keeps the mates."),
+            ("Standard Mates", "Constrains parts with Coincident, Parallel, "
+                               "Perpendicular, Tangent, Concentric, Lock, "
+                               "Distance and Angle."),
+            ("Advanced Mates", "Controls alignment with Profile Center, "
+                               "Symmetric, Width, Path, Coupler and "
+                               "Limits."),
+            ("Mechanical Mates", "Simulates motion with Cam, Slot, Hinge, "
+                                 "Gear, Rack Pinion, Screw and Universal "
+                                 "Joint."),
+            ("Magnetic Mates", "Snaps modular equipment together with "
+                               "connection points and ground planes."))),
+        ("Hardware & Features", (
+            ("Smart Fasteners & Toolbox", "Auto-populates holes with "
+                "ISO/ANSI bolts, nuts, and washers."),
+            ("Belt/Chain", "Creates a belt or chain loop around pulleys and "
+                           "finds the length."),
+            ("Assembly Features (Hole Series, Cut, Weld)", "Machines holes "
+                "or cuts across several assembled parts at once."),
+            ("Component Patterns & Mirror", "Arrays components linearly, "
+                "circularly or by hole pattern, and mirrors parts."))),
+        ("Evaluation & Large Assemblies", (
+            ("Interference Detection", "Highlights the volumes where parts "
+                                       "overlap."),
+            ("Clearance Verification", "Checks the smallest air gaps between "
+                                       "components."),
+            ("Hole Alignment", "Detects misaligned fastener holes across "
+                               "plates."),
+            ("Collision Detection & Physical Dynamics", "Stops or pushes "
+                "parts during a drag test."),
+            ("Exploded View & Explode Line Sketch", "Separates components "
+                "along axes with routed alignment lines."),
+            ("Large Design Review / SpeedPak / Defeature", "Speeds up very "
+                "large assemblies and strips internal detail."))))),
+    ("SW Drawings", "2D Drawings & MBD", (
+        ("Drawing Views", (
+            ("Standard 3 View & Model View", "Places front, top, right, and "
+                "isometric views from a part or assembly."),
+            ("Projected & Auxiliary View", "Unfolds orthographic views or "
+                                           "views at a custom angle."),
+            ("Section & Aligned Section View", "Slices through a model "
+                "along a cutting line."),
+            ("Broken-out Section", "Peels away outer material to a depth to "
+                                   "show internals."),
+            ("Detail View", "Enlarges a circled part of a view."),
+            ("Break View", "Shortens long shafts or beams with break "
+                           "lines."),
+            ("Crop View & Alternate Position View", "Trims a view to a "
+                "sketch or shows phantom lines of travel."))),
+        ("Annotations & Tables", (
+            ("Model Items", "Imports dimensions, hole callouts, and "
+                            "tolerances from the feature tree."),
+            ("Dimensioning & DimXpert", "Places Ordinate, Baseline, Chain "
+                                        "and GD&T schemes."),
+            ("Engineering Symbols", "Inserts tolerance frames, datums, "
+                                    "surface finish, weld symbols and "
+                                    "centres."),
+            ("Tables & Balloons", "Generates BOMs, balloons, hole tables, "
+                                  "revisions, cut lists and bend "
+                                  "tables."),
+            ("SOLIDWORKS MBD", "Applies 3D PMI annotations for paperless "
+                               "3D PDF manufacturing."))))),
+    ("SW Analysis", "Analysis, Automation & Ecosystem", (
+        ("Geometry & DFM Evaluation", (
+            ("Mass Properties & Measure", "Calculates weight, volume, area, "
+                "center of gravity, inertia and distances."),
+            ("Curvature & Zebra Stripes", "Shows G0, G1 and G2 surface "
+                                          "continuity and reflection "
+                                          "smoothness."),
+            ("Thickness & Geometry Analysis", "Finds thin and thick walls, "
+                "sliver faces, short edges and knife edges."),
+            ("Compare Documents", "Highlights differences between two "
+                                  "revisions."),
+            ("DFMXpress & SOLIDWORKS Costing", "Checks "
+                "manufacturability rules and estimates production "
+                "cost."))),
+        ("Automation & Interoperability", (
+            ("Configurations & Design Tables", "Drives part and assembly "
+                "sizes with spreadsheets or equations."),
+            ("DriveWorksXpress & API Macros", "Automates modelling and "
+                                              "batch exports with rules "
+                                              "or scripts."),
+            ("ScanTo3D & 3D Interconnect", "Converts scan meshes into "
+                "surfaces and imports native CAD files."))),
+        ("Simulation & Flow", (
+            ("SOLIDWORKS Simulation & Motion", "Runs FEA stress, thermal, "
+                "buckling, frequency, drop and motion studies."),
+            ("SOLIDWORKS Flow Simulation", "Runs CFD for airflow, liquid "
+                "flow, and heat transfer."))),
+        ("Electrical & Routing", (
+            ("SOLIDWORKS Electrical & Routing", "Creates 2D schematics, "
+                "routes 3D harnesses and pipes, and syncs PCBs."),)),
+        ("Manufacturing & Quality", (
+            ("SOLIDWORKS CAM, Plastics & Inspection", "Generates CNC "
+                "toolpaths, simulates molding, and automates inspection "
+                "reports."),)),
+        ("Visualization & Data", (
+            ("Visualize, Composer & PDM", "Ray-traced renders, assembly "
+                "manuals, and vault revision control."),)))))
+
+# The tools this tab really has, on a FreeCAD row. They get no second button.
+SOLIDWORKS_HAVE = frozenset({
+    "Line", "Point", "Circle", "Polygon", "Corner Rectangle",
+    "Extruded Boss/Base", "Extruded Cut", "Fillet", "Chamfer", "Shell",
+    "Thread",
+})
+
+SOLIDWORKS_BY_WORKBENCH = {name: groups
+                           for name, _module, groups in SOLIDWORKS_MODULES}
+
+WORKBENCHES_3D = (("Part Design", "Sketcher", "Part") +
+                  tuple(name for name, _module, _groups in SOLIDWORKS_MODULES
+                        if name != "SW Sketching"))
 
 SHAPE_LABELS = {kind: label for label, kind in SHAPE_KINDS}
 
@@ -8285,6 +8763,479 @@ def mesh_volume(mesh):
     b = tris[:, 1] - a
     c = tris[:, 2] - a
     return float(abs(np.einsum("ij,ij->i", np.cross(b, c), a).sum()) / 6.0)
+
+
+def mesh_area(mesh):
+    """The surface area of a triangle mesh, in mm2."""
+    tris = np.asarray(mesh, dtype=float)
+    if not len(tris):
+        return 0.0
+    first = tris[:, 1] - tris[:, 0]
+    second = tris[:, 2] - tris[:, 0]
+    return float(np.linalg.norm(np.cross(first, second), axis=1).sum() * 0.5)
+
+
+def write_stl_triangles(path, triangles, name="OmniPixel Model"):
+    """Write a binary STL from triangles of three points."""
+    tris = np.asarray(triangles, dtype=float).reshape(-1, 3, 3)
+    with open(path, "wb") as handle:
+        handle.write(name.encode("ascii", "replace")[:80].ljust(80, b" "))
+        handle.write(struct.pack("<I", len(tris)))
+        for a, b, c in tris:
+            normal = np.cross(b - a, c - a)
+            length = float(np.linalg.norm(normal)) or 1.0
+            normal = normal / length
+            handle.write(struct.pack("<12fH", *normal, *a, *b, *c, 0))
+
+
+# --- the surface engine ----------------------------------------------------
+def surface_outline(shape, width, height, sides=24):
+    """The points of a surface outline, in the sketch plane."""
+    width = max(0.5, float(width))
+    height = max(0.5, float(height))
+    if shape in ("circle", "polygon"):
+        count = max(3, int(sides))
+        radius = min(width, height) * 0.5
+        return [(radius + radius * np.cos(a), radius + radius * np.sin(a))
+                for a in np.linspace(0.0, 2.0 * np.pi, count, endpoint=False)]
+    return [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
+
+
+def on_plane(points, plane="xy", offset=0.0):
+    """Put 2D points on one of the three planes, moved along the normal."""
+    offset = float(offset)
+    if plane == "xz":
+        return [(u, offset, v) for u, v in points]
+    if plane == "yz":
+        return [(offset, u, v) for u, v in points]
+    return [(u, v, offset) for u, v in points]
+
+
+def surface_planar(shape, width, height, plane="xy", sides=24):
+    """A flat surface body, as a fan of triangles."""
+    corners = on_plane(surface_outline(shape, width, height, sides), plane)
+    tris = [(corners[0], corners[i], corners[i + 1])
+            for i in range(1, len(corners) - 1)]
+    return np.asarray(tris, dtype=float)
+
+
+def surface_extruded(shape, width, height, depth, plane="xy", sides=24):
+    """The open wall of an outline pulled along the plane normal."""
+    outline = surface_outline(shape, width, height, sides)
+    low = on_plane(outline, plane, 0.0)
+    high = on_plane(outline, plane, float(depth))
+    tris = []
+    count = len(low)
+    for i in range(count):
+        a, b = low[i], low[(i + 1) % count]
+        c, d = high[i], high[(i + 1) % count]
+        tris.append((a, b, c))
+        tris.append((b, d, c))
+    return np.asarray(tris, dtype=float)
+
+
+def surface_revolved(width, height, segments=36):
+    """A wall of revolution around Z: a line turned into a tube."""
+    radius = max(0.5, float(width)) * 0.5
+    height = max(0.5, float(height))
+    tris = []
+    for i in range(max(8, int(segments))):
+        a0 = 2.0 * np.pi * i / segments
+        a1 = 2.0 * np.pi * (i + 1) / segments
+        low0 = (radius * np.cos(a0), radius * np.sin(a0), 0.0)
+        low1 = (radius * np.cos(a1), radius * np.sin(a1), 0.0)
+        high1 = (low1[0], low1[1], height)
+        high0 = (low0[0], low0[1], height)
+        tris.append((low0, low1, high1))
+        tris.append((low0, high1, high0))
+    return np.asarray(tris, dtype=float)
+
+
+def _triangle_normals(tris):
+    """One unit normal for each triangle."""
+    normals = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    lengths[lengths == 0.0] = 1.0
+    return normals / lengths[:, None]
+
+
+def surface_offset(mesh, distance):
+    """Move a surface along its own normals."""
+    tris = np.asarray(mesh, dtype=float).reshape(-1, 3, 3)
+    if not len(tris):
+        return tris
+    return tris + _triangle_normals(tris)[:, None, :] * float(distance)
+
+
+def surface_thicken(mesh, thickness):
+    """Give a surface body a wall: two shells and a rim, as one solid."""
+    tris = np.asarray(mesh, dtype=float).reshape(-1, 3, 3)
+    if not len(tris):
+        return tris
+    wall = max(0.05, float(thickness))
+    normals = _triangle_normals(tris) * wall
+    low = tris[:, [0, 2, 1], :]
+    high = tris + normals[:, None, :]
+    flip = high
+    edges = {}
+    for index, tri in enumerate(tris):
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            key = (tuple(np.round(tri[a], 6)), tuple(np.round(tri[b], 6)))
+            back = (key[1], key[0])
+            if back in edges:
+                edges.pop(back, None)
+            else:
+                edges[key] = normals[index]
+    rim = []
+    for (a, b), normal in edges.items():
+        start = np.asarray(a, dtype=float)
+        end = np.asarray(b, dtype=float)
+        far_start = start + normal
+        far_end = end + normal
+        rim.append((start, end, far_end))
+        rim.append((start, far_end, far_start))
+    parts = [low, flip]
+    if rim:
+        parts.append(np.asarray(rim, dtype=float))
+    return np.concatenate(parts)
+
+
+# --- the engineering engines -------------------------------------------------
+def engine_folder():
+    """The folder the engines write their files to."""
+    folder = os.path.join(tempfile.gettempdir(), "omnipixel-engines")
+    os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def safe_file_name(text):
+    """A file name with no character the system refuses."""
+    clean = re.sub(r"[^A-Za-z0-9]+", "_", str(text)).strip("_")
+    return clean[:60] or "engine"
+
+
+def engine_file(name, text):
+    """Write a text file for an engine and return its path."""
+    path = os.path.join(engine_folder(), safe_file_name(name) + ".txt")
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+    return path
+
+
+def scene_triangles(scene):
+    """Every solid of the scene as world triangles."""
+    if scene is None or not scene.objects:
+        return np.zeros((0, 3, 3), dtype=float)
+    try:
+        mesh = build_solid_mesh(scene)
+    except Exception:
+        return np.zeros((0, 3, 3), dtype=float)
+    return np.asarray(mesh, dtype=float).reshape(-1, 3, 3)
+
+
+DRAWING_VIEW_LABELS = {"front": "Front", "top": "Top", "right": "Right",
+                       "iso": "Isometric", "aux": "Auxiliary 30 deg"}
+
+
+def view_axes(name):
+    """The two screen axes and the depth axis of a named view."""
+    angle = np.radians(30.0)
+    if name == "top":
+        return (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]),
+                np.array([0.0, 0.0, 1.0]))
+    if name == "right":
+        return (np.array([0.0, 1.0, 0.0]), np.array([0.0, 0.0, 1.0]),
+                np.array([-1.0, 0.0, 0.0]))
+    if name == "iso":
+        return (np.array([0.7071, -0.7071, 0.0]),
+                np.array([-0.4082, -0.4082, 0.8165]),
+                np.array([0.5774, 0.5774, 0.5774]))
+    if name == "aux":
+        return (np.array([np.cos(angle), np.sin(angle), 0.0]),
+                np.array([0.0, 0.0, 1.0]),
+                np.array([-np.sin(angle), np.cos(angle), 0.0]))
+    return (np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0]),
+            np.array([0.0, 1.0, 0.0]))
+
+
+def project_view(triangles, name):
+    """The 2D polygons of one view, with the depth of each triangle."""
+    tris = np.asarray(triangles, dtype=float).reshape(-1, 3, 3)
+    if not len(tris):
+        return []
+    u_axis, v_axis, depth_axis = view_axes(name)
+    return [(np.column_stack([tri @ u_axis, tri @ v_axis]),
+             float(np.mean(tri @ depth_axis))) for tri in tris]
+
+
+def drawing_image(triangles, title="Model", mode="3view", width=1680,
+                  height=1188):
+    """A white sheet with the views of the model, as a QImage."""
+    tris = np.asarray(triangles, dtype=float).reshape(-1, 3, 3)
+    if mode == "section":
+        tris = tris[np.mean(tris[:, :, 1], axis=1) <= 0.0]
+    names = ["front", "top", "right", "iso"]
+    if mode == "projected":
+        names.append("aux")
+    if mode == "detail":
+        names = ["front"]
+    columns = 1 if len(names) == 1 else 2
+    rows = int(np.ceil(len(names) / float(columns)))
+    image = QImage(int(width), int(height), QImage.Format.Format_RGB32)
+    image.fill(QColor("#ffffff"))
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(QPen(QColor("#0f172a"), 2))
+    painter.drawRect(10, 10, int(width) - 21, int(height) - 21)
+    grid_w = (int(width) - 40) / columns
+    grid_h = (int(height) - 180) / max(1, rows)
+    if not len(tris):
+        painter.setPen(QColor("#b91c1c"))
+        painter.drawText(40, 70, "No solid body is in the scene.")
+    for index, name in enumerate(names):
+        polygons = project_view(tris, name)
+        if not polygons:
+            continue
+        column, row = index % columns, index // columns
+        us = np.concatenate([points[:, 0] for points, _d in polygons])
+        vs = np.concatenate([points[:, 1] for points, _d in polygons])
+        low_u, high_u = float(us.min()), float(us.max())
+        low_v, high_v = float(vs.min()), float(vs.max())
+        span_u = max(1e-6, high_u - low_u)
+        span_v = max(1e-6, high_v - low_v)
+        zoom = min((grid_w - 80.0) / span_u, (grid_h - 90.0) / span_v)
+        if mode == "detail":
+            zoom *= 1.7
+        origin_x = 20.0 + column * grid_w + (grid_w - span_u * zoom) / 2.0
+        origin_y = 20.0 + row * grid_h + (grid_h - span_v * zoom) / 2.0
+        painter.setBrush(QBrush(QColor("#bfdbfe")))
+        painter.setPen(QPen(QColor("#bfdbfe"), 1))
+        for points, _depth in sorted(polygons, key=lambda item: item[1]):
+            painter.drawPolygon(QPolygonF([
+                QPointF(origin_x + (float(p[0]) - low_u) * zoom,
+                        origin_y + (high_v - float(p[1])) * zoom)
+                for p in points]))
+        painter.setPen(QPen(QColor("#0f172a"), 2))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawText(int(20 + column * grid_w + 10),
+                         int(20 + row * grid_h + 20),
+                         DRAWING_VIEW_LABELS.get(name, name))
+    box = "%.1f x %.1f x %.1f mm" % tuple(
+        [float(v) for v in (tris.reshape(-1, 3).max(axis=0) -
+                            tris.reshape(-1, 3).min(axis=0))]) if len(tris) else "-"
+    painter.setPen(QPen(QColor("#0f172a"), 1))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.drawRect(20, int(height) - 145, int(width) - 41, 125)
+    painter.setPen(QPen(QColor("#0f172a"), 2))
+    painter.drawText(36, int(height) - 110, title, )
+    painter.setPen(QPen(QColor("#334155"), 1))
+    painter.drawText(36, int(height) - 80, "Model size: " + box)
+    painter.drawText(36, int(height) - 58,
+                     "Views: %d   Sheet: %d x %d px" % (len(names), width, height))
+    painter.drawText(36, int(height) - 36,
+                     "Scale: fits the sheet   Units: mm   Made by OmniPixel Studio")
+    painter.end()
+    summary = "%d views, model %s, sheet %d x %d" % (len(names), box, width,
+                                                     height)
+    return image, summary
+
+
+def drawing_sheet(triangles, title="Drawing", mode="3view"):
+    """Draw a sheet and save it. Returns (path, summary)."""
+    image, summary = drawing_image(triangles, title, mode)
+    path = os.path.join(engine_folder(),
+                        "drawing_%s.png" % safe_file_name(mode))
+    image.save(path, "PNG")
+    return path, summary
+
+
+STEEL_E = 210000.0            # N/mm2
+STEEL_DENSITY = 7.85e-6       # kg/mm3
+STEEL_YIELD = 235.0           # N/mm2
+
+
+def beam_check(size, load_n):
+    """A cantilever check of a box-shaped body, with beam formulas."""
+    length = max(0.1, float(size[0]))
+    width = max(0.1, float(size[1]))
+    height = max(0.1, float(size[2]))
+    inertia = width * height ** 3 / 12.0
+    section = width * height ** 2 / 6.0
+    stress = float(load_n) * length / section
+    deflection = float(load_n) * length ** 3 / (3.0 * STEEL_E * inertia)
+    return {"length": length, "stress": stress, "deflection": deflection,
+            "limit": STEEL_YIELD,
+            "mass": length * width * height * STEEL_DENSITY}
+
+
+def beam_frequency(size):
+    """The first bending frequency of a cantilever body, in Hz."""
+    length = max(0.1, float(size[0]))
+    width = max(0.1, float(size[1]))
+    height = max(0.1, float(size[2]))
+    inertia = width * height ** 3 / 12.0
+    area = width * height
+    omega = np.sqrt(STEEL_E * inertia /
+                    (STEEL_DENSITY * area * length ** 4)) * 1.8751 ** 2
+    return float(omega / (2.0 * np.pi))
+
+
+def pipe_flow(diameter, length, litres_per_min):
+    """The pressure drop of water in a pipe, by Darcy-Weisbach."""
+    diameter_m = max(1e-6, float(diameter) / 1000.0)
+    length_m = max(1e-6, float(length) / 1000.0)
+    flow = max(1e-9, float(litres_per_min) / 60000.0)
+    area = np.pi * diameter_m ** 2 / 4.0
+    speed = flow / area
+    reynolds = 998.0 * speed * diameter_m / 0.001
+    if reynolds < 2300.0:
+        friction = 64.0 / max(1e-9, reynolds)
+    else:
+        friction = 0.316 * reynolds ** -0.25
+    drop = friction * (length_m / diameter_m) * 998.0 * speed ** 2 / 2.0
+    return {"diameter": diameter_m * 1000.0, "length": length_m * 1000.0,
+            "speed": speed, "reynolds": reynolds, "friction": friction,
+            "drop": drop / 1000.0}
+
+
+def box_drag(size, speed):
+    """The air drag of a box that faces the flow, in newtons."""
+    area = max(1e-6, float(size[1]) * float(size[2]) / 1e6)
+    drag = 0.5 * 1.2 * float(speed) ** 2 * 1.05 * area
+    return {"area": area, "speed": float(speed), "drag": drag}
+
+
+def cam_profile_gcode(size, tool=3.0, step=2.0, feed=300.0, plunge=120.0):
+    """A 2.5D profile cut around a box body, as G-code."""
+    length = max(1.0, float(size[0]))
+    width = max(1.0, float(size[1]))
+    depth = max(0.5, float(size[2]))
+    radius = max(0.1, float(tool) / 2.0)
+    corner = [(0.0, 0.0), (length, 0.0), (length, width), (0.0, width)]
+    corner = [(x + (radius if x == 0.0 else -radius),
+               y + (radius if y == 0.0 else -radius)) for x, y in corner]
+    lines = ["; OmniPixel CAM - 2.5D profile","; Tool %.1f mm, step down %.1f mm"
+             % (float(tool), float(step)), "G21", "G90", "G17",
+             "G0 Z5.000", "M3 S12000", "G0 X%.3f Y%.3f" % corner[0]]
+    cut = -abs(float(step))
+    while True:
+        lines.append("G1 Z%.3f F%.0f" % (max(cut, -depth), plunge))
+        for x, y in corner[1:] + [corner[0]]:
+            lines.append("G1 X%.3f Y%.3f F%.0f" % (x, y, feed))
+        lines.append("G0 Z5.000")
+        if -cut >= depth - 1e-9:
+            break
+        cut -= abs(float(step))
+    lines.extend(["M5", "M30"])
+    return "\n".join(lines) + "\n"
+
+
+def app_data_folder():
+    """A folder that stays on the disk and out of the temp folder."""
+    base = (os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            or os.path.join(os.path.expanduser("~"), ".local", "share"))
+    folder = os.path.join(base, "OmniPixel Studio")
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        folder = os.path.join(os.path.expanduser("~"), "OmniPixel Studio")
+        os.makedirs(folder, exist_ok=True)
+    return folder
+
+
+def pdm_vault():
+    """The folder that holds the checked-in revisions. It stays on the disk.
+
+    The old place was the temp folder, which Windows can clean up. The first
+    call moves anything it finds there to the new place.
+    """
+    folder = os.path.join(app_data_folder(), "PDM vault")
+    os.makedirs(folder, exist_ok=True)
+    old = os.path.join(tempfile.gettempdir(), "omnipixel-engines", "vault")
+    if os.path.isdir(old) and not os.path.isfile(
+            os.path.join(folder, "history.json")):
+        for name in os.listdir(old):
+            source = os.path.join(old, name)
+            target = os.path.join(folder, name)
+            if os.path.isfile(source) and not os.path.exists(target):
+                try:
+                    shutil.copy2(source, target)
+                except OSError:
+                    pass
+    return folder
+
+
+def pdm_history():
+    """The list of saved revisions."""
+    path = os.path.join(pdm_vault(), "history.json")
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def pdm_check_in(scene, label="scene"):
+    """Save a revision of the scene in the vault."""
+    history = pdm_history()
+    number = len(history) + 1
+    name = "rev%03d.json" % number
+    path = os.path.join(pdm_vault(), name)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(scene.to_dict(), handle)
+    history.append({"rev": number, "time": time.strftime("%Y-%m-%d %H:%M"),
+                    "file": name, "objects": len(scene.objects),
+                    "label": str(label)})
+    with open(os.path.join(pdm_vault(), "history.json"), "w",
+              encoding="utf-8") as handle:
+        json.dump(history, handle, indent=1)
+    return history
+
+
+def pdm_compare(scene, history):
+    """The objects that a revision has and the scene does not, and back."""
+    if not history:
+        return {"old": [], "new": [obj.name for obj in scene.objects]}
+    path = os.path.join(pdm_vault(), history[-1].get("file", ""))
+    if not os.path.isfile(path):
+        return {"old": [], "new": [obj.name for obj in scene.objects]}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            old = Scene3D.from_dict(json.load(handle))
+    except Exception:
+        return {"old": [], "new": [obj.name for obj in scene.objects]}
+    old_names = {obj.name for obj in old.objects}
+    new_names = {obj.name for obj in scene.objects}
+    return {"old": sorted(old_names - new_names),
+            "new": sorted(new_names - old_names)}
+
+
+def shape_area(obj):
+    """The surface area of a plain shape, in mm2, to about 1 %."""
+    sx, sy, sz = [max(1e-6, float(v)) for v in obj.size]
+    if obj.kind == "box":
+        return 2.0 * (sx * sy + sx * sz + sy * sz)
+    if obj.kind == "cylinder":
+        radius = min(sx, sy) * 0.5
+        return 2.0 * np.pi * radius * (radius + sz)
+    if obj.kind == "sphere":
+        radius = min(sx, sy, sz) * 0.5
+        return 4.0 * np.pi * radius * radius
+    if obj.kind == "cone":
+        radius = min(sx, sy) * 0.5
+        return np.pi * radius * (radius + np.hypot(radius, sz))
+    if obj.kind == "prism":
+        area = 0.0
+        count = len(obj.profile or [])
+        for i in range(count):
+            a = obj.profile[i]
+            b = obj.profile[(i + 1) % count]
+            area += a[0] * b[1] - b[0] * a[1]
+        return abs(area) + 0.0
+    return 0.0
 
 
 class Obj3D:
@@ -9236,6 +10187,31 @@ CAD_ICON_CACHE = {}
 FREECAD_ICON_DIR = {"path": None, "found": False}
 
 
+def discord_icon(side=16):
+    """The Discord picture: a white mark on a blurple square."""
+    cache_key = ("discord", side)
+    hit = CAD_ICON_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    size = side * 2
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QBrush(QColor(DISCORD_ICON_COLOUR)))
+    radius = size * 0.22
+    painter.drawRoundedRect(QRectF(0, 0, size, size), radius, radius)
+    renderer = QSvgRenderer(QByteArray(DISCORD_MARK_SVG.encode("utf-8")))
+    margin = size * 0.16
+    renderer.render(painter, QRectF(margin, margin, size - 2 * margin,
+                                    size - 2 * margin))
+    painter.end()
+    icon = QIcon(pix)
+    CAD_ICON_CACHE[cache_key] = icon
+    return icon
+
+
 def freecad_icon_folder():
     """The folder with the FreeCAD icon files, or None."""
     if FREECAD_ICON_DIR["found"]:
@@ -9276,12 +10252,1921 @@ def freecad_icon_pixmap(file_name, side):
     return pix
 
 
+SW_ICON_FAMILIES = (
+    (("mirror",), "mirror"),
+    (("pattern", "array", "curve driven", "sketch driven", "table driven",
+      "chain", "fill"), "pattern"),
+    (("hole",), "hole"),
+    (("thread", "helix", "coil", "spring"), "thread"),
+    (("fillet", "round"), "fillet"),
+    (("chamfer",), "chamfer"),
+    (("shell", "mid surface", "thin wall"), "shell"),
+    (("surface", "knit", "thicken", "ruled", "boundary", "filled",
+      "radiate", "trim", "extend", "untrim", "offset surface"), "surface"),
+    (("flange", "sheet", "bend", "hem", "jog", "unfold", "flatten",
+      "miter", "corner", "tab", "slot", "forming", "cross-break",
+      "gusset", "rib"), "sheet"),
+    (("weld", "structural", "member", "end cap", "cope", "cut list"),
+     "weld"),
+    (("mold", "cavity", "core", "parting", "shut-off", "draft",
+      "undercut", "tooling"), "mold"),
+    (("drawing", "view", "section", "detail", "crop", "break",
+      "annotation", "dimension", "tolerance", "symbol", "table", "balloon",
+      "mbd", "model items"), "drawing"),
+    (("simulation", "study", "motion", "thermal", "buckling", "frequency",
+      "fatigue", "stress", "analysis", "defeature"), "analysis"),
+    (("flow", "cfd", "liquid", "air"), "flow"),
+    (("cam", "cnc", "toolpath", "plastics", "inspection", "machining"),
+     "cam"),
+    (("pdm", "vault", "revision", "check in", "compare", "visualize",
+      "composer", "configuration", "design table", "macro", "driveworks",
+      "scanto3d", "interconnect", "speedpak"), "pdm"),
+    (("mate", "assembly", "component", "interference", "clearance",
+      "explode", "collision", "belt", "fastener", "toolbox"), "assembly"),
+    (("sketch", "line", "point", "circle", "polygon", "rectangle",
+      "spline", "arc", "relation", "ellipse", "conic", "parabola",
+      "curve", "entities", "convert"), "sketch"),
+    (("extruded", "boss", "base", "loft", "sweep", "revolve", "dome",
+      "wrap", "indent", "deform", "flex", "freeform"), "extrude"),
+    (("cut", "pocket", "groove", "delete", "keep", "split", "combine",
+      "boolean", "intersect"), "cut"),
+    (("move", "copy", "rotate", "scale", "translate", "align"), "move"),
+    (("measure", "mass", "volume", "bounding", "curvature", "zebra",
+      "thickness", "cost", "dfm"), "measure"),
+    (("import", "export", "document", "file", "open", "save"), "file"),
+)
+
+# The exact picture of a tool, by the words of its name. It is read before
+# SW_ICON_FAMILIES, so a long name gets its own picture and not the picture of
+# its group.
+SW_ICON_RULES = (
+    (("extruded surface",), "surface_extrude"),
+    (("revolved surface",), "surface_revolve"),
+    (("swept surface",), "sweep"),
+    (("lofted surface", "boundary surface"), "loft"),
+    (("planar surface",), "surface_plane"),
+    (("offset surface",), "surface_offset"),
+    (("knit",), "surface_knit"),
+    (("thicken",), "surface_thicken"),
+    (("trim surface", "untrim", "delete hole"), "surface_trim"),
+    (("extend surface", "radiate"), "surface_extend"),
+    (("ruled",), "surface_ruled"),
+    (("mid surface",), "surface_mid"),
+    (("extruded boss", "extruded base"), "extrude"),
+    (("extruded cut",), "cut"),
+    (("revolved cut",), "revolve_cut"),
+    (("revolved boss", "revolve"), "revolve"),
+    (("swept cut",), "sweep_cut"),
+    (("swept boss", "sweep"), "sweep"),
+    (("lofted cut",), "loft_cut"),
+    (("lofted boss", "loft"), "loft"),
+    (("rib",), "rib"),
+    (("dome",), "dome"),
+    (("wrap",), "wrap"),
+    (("hole wizard", "advanced hole"), "hole_wizard"),
+    (("linear pattern",), "pattern_linear"),
+    (("circular pattern", "polar pattern"), "pattern_circular"),
+    (("pattern",), "pattern"),
+    (("mirror",), "mirror"),
+    (("reference plane", "plane"), "plane"),
+    (("reference axis", "axis"), "axis"),
+    (("coordinate system",), "coordinate"),
+    (("base flange",), "sheet_plate"),
+    (("edge flange", "miter flange"), "sheet_flange"),
+    (("hem",), "sheet_hem"),
+    (("flatten",), "sheet_flat"),
+    (("unfold", "fold"), "sheet_unfold"),
+    (("jog",), "sheet_jog"),
+    (("corner relief", "closed corner", "break corner"), "sheet_corner"),
+    (("cross-break", "forming tool"), "sheet_plate"),
+    (("structural member", "structure system"), "beam"),
+    (("gusset",), "gusset"),
+    (("end cap",), "plate"),
+    (("cut list",), "table"),
+    (("weld",), "weld"),
+    (("tooling split", "cavity"), "mold"),
+    (("core",), "mold_core"),
+    (("parting",), "mold_part"),
+    (("draft analysis", "undercut", "shut-off"), "mold_draft"),
+    (("standard 3 view",), "drawing"),
+    (("projected",), "drawing_iso"),
+    (("section",), "drawing_section"),
+    (("detail view",), "drawing_detail"),
+    (("break view",), "drawing_break"),
+    (("crop",), "drawing_crop"),
+    (("model items", "dimension"), "dimension"),
+    (("symbol", "balloon"), "balloon"),
+    (("table", "mbd"), "table"),
+    (("simulation", "stress", "buckling", "drop", "fatigue"), "fea"),
+    (("flow", "cfd"), "cfd"),
+    (("cam", "cnc", "toolpath", "plastics", "inspection"), "cam"),
+    (("pdm", "vault", "visualize", "composer"), "pdm"),
+    (("compare",), "compare"),
+    (("macro", "driveworks", "api"), "macro"),
+    (("scanto3d", "interconnect", "scan"), "scan"),
+    (("mate",), "mate"),
+    (("interference", "collision"), "interference"),
+    (("explode",), "explode"),
+    (("belt", "chain"), "belt"),
+    (("fastener", "toolbox"), "fastener"),
+    (("straight slot", "arc slot", "slot"), "slot"),
+    (("centerline", "centreline"), "centreline"),
+    (("ellipse", "parabola", "conic"), "conic_curve"),
+    (("spline", "equation driven curve"), "spline"),
+    (("offset entities",), "surface_offset"),
+    (("convert entities",), "convert_curve"),
+    (("trim entities",), "surface_trim"),
+    (("center rectangle",), "rectangle"),
+    (("selection",), "cursor"),
+    # Sketch geometry: each kind of line has its own picture, not one pencil
+    # for all of them.
+    (("corner rectangle", "3 point center rectangle"), "rectangle"),
+    (("center rectangle",), "rectangle"),
+    (("3 point arc", "centerpoint arc", "tangent arc", "arc"), "arc_shape"),
+    (("polygon",), "polygon_shape"),
+    (("perimeter circle", "circle"), "circle_shape"),
+    (("midpoint line", "construction line", "split line", "line"),
+     "line_shape"),
+    (("point",), "point_shape"),
+    (("sketch text", "text"), "text_note"),
+    (("fillet",), "fillet"),
+    (("cut with surface",), "cut"),
+)
+
+# One picture for each tool, by its exact name. Every button of the 3D editor
+# has its own picture, so two buttons never differ only by colour.
+SW_ICON_EXACT = {
+    # SW Sketching
+    "Line": "line_shape",
+    "Centerline": "centreline",
+    "Midpoint Line": "midpoint_line",
+    "Corner Rectangle": "rectangle_corner",
+    "Center Rectangle": "rectangle_center",
+    "3 Point Corner Rectangle": "rectangle_3corner",
+    "3 Point Center Rectangle": "rectangle_3center",
+    "Parallelogram": "parallelogram",
+    "Straight Slot": "slot_straight",
+    "Centerpoint Straight Slot": "slot_center",
+    "3 Point Arc Slot": "slot_arc3",
+    "Centerpoint Arc Slot": "slot_arc_center",
+    "Polygon": "polygon_shape",
+    "Circle": "circle",
+    "Perimeter Circle": "circle_perimeter",
+    "Centerpoint Arc": "arc_center",
+    "Tangent Arc": "arc_tangent",
+    "3 Point Arc": "arc_3point",
+    "Ellipse": "ellipse",
+    "Partial Ellipse": "ellipse_partial",
+    "Parabola": "parabola",
+    "Conic": "conic",
+    "Spline": "spline",
+    "Style Spline": "spline_style",
+    "Equation Driven Curve": "curve_equation",
+    "Point": "point_shape",
+    "Sketch Text": "text_note",
+    "Sketch Fillet": "sketch_fillet",
+    "Sketch Chamfer": "sketch_chamfer",
+    "Offset Entities": "offset_entities",
+    "Convert Entities": "convert_curve",
+    "Intersection Curve": "intersection_curve",
+    "Trim Entities": "trim_entities",
+    "Extend Entities": "extend_entities",
+    "Split Entities": "split_entities",
+    "Mirror Entities": "mirror_entities",
+    "Linear Sketch Pattern": "pattern_sketch_linear",
+    "Circular Sketch Pattern": "pattern_sketch_circular",
+    "Move / Copy / Rotate / Scale / Stretch Entities": "transform_entities",
+    "Smart Dimension": "dimension",
+    "Add / Display / Delete Relations": "relations",
+    "Fully Define Sketch": "define_sketch",
+    "SketchXpert": "sketch_expert",
+    "3D Sketch": "sketch_3d",
+    "Blocks (Make / Edit / Insert / Explode)": "blocks",
+    "Sketch Picture & Autotrace": "sketch_picture",
+    # SW Solid
+    "Extruded Boss/Base": "extrude",
+    "Revolved Boss/Base": "revolve",
+    "Swept Boss/Base": "sweep_boss",
+    "Lofted Boss/Base": "loft_boss",
+    "Boundary Boss/Base": "boundary_boss",
+    "Thicken": "surface_thicken",
+    "Rib": "rib",
+    "Extruded Cut": "cut_extrude",
+    "Revolved Cut": "revolve_cut",
+    "Swept Cut": "sweep_cut",
+    "Lofted Cut": "loft_cut",
+    "Boundary Cut": "boundary_cut",
+    "Thickened Cut": "thickened_cut",
+    "Cut with Surface": "cut_surface",
+    "Hole Wizard": "hole_wizard",
+    "Advanced Hole": "hole_advanced",
+    "Thread": "thread",
+    "Fillet": "fillet",
+    "Chamfer": "chamfer",
+    "Draft": "draft",
+    "Shell": "shell",
+    "Wrap": "wrap",
+    "Dome": "dome",
+    "Indent": "indent",
+    "Deform": "deform",
+    "Flex": "flex",
+    "Freeform": "freeform",
+    "Mounting Boss": "mounting_boss",
+    "Snap Hook & Snap Hook Groove": "snap_hook",
+    "Vent": "vent",
+    "Lip/Groove": "lip_groove",
+    "Linear Pattern": "pattern_linear",
+    "Circular Pattern": "pattern_circular",
+    "Curve Driven Pattern": "pattern_curve",
+    "Sketch Driven Pattern": "pattern_sketch",
+    "Table Driven Pattern": "pattern_table",
+    "Fill Pattern": "pattern_fill",
+    "Variable Pattern": "pattern_variable",
+    "Mirror": "mirror",
+    "Move Face": "move_face",
+    "Delete Face": "delete_face",
+    "Replace Face": "replace_face",
+    "Move/Copy Bodies": "move_copy",
+    "Combine": "combine",
+    "Split": "split_body",
+    "Save Bodies": "file",
+    "Delete/Keep Body": "delete_keep",
+    "Intersect": "intersect",
+    "Scale": "scale_body",
+    # SW Reference
+    "Reference Plane": "plane",
+    "Reference Axis": "axis",
+    "Coordinate System": "coordinate",
+    "Reference Point": "reference_point",
+    "Center of Mass": "center_of_mass",
+    "Bounding Box": "bounding_box",
+    "Mate Reference": "mate_reference",
+    "Split Line": "split_line",
+    "Projected Curve": "projected_curve",
+    "Composite Curve": "composite_curve",
+    "Curve Through XYZ Points": "curve_xyz",
+    "Curve Through Reference Points": "curve_ref",
+    "Helix and Spiral": "helix",
+    # SW Surface
+    "Extruded Surface": "surface_extrude",
+    "Revolved Surface": "surface_revolve",
+    "Swept Surface": "surface_sweep",
+    "Lofted Surface": "surface_loft",
+    "Boundary Surface": "surface_boundary",
+    "Filled Surface": "surface_filled",
+    "Planar Surface": "surface_plane",
+    "Offset Surface": "surface_offset",
+    "Ruled Surface": "surface_ruled",
+    "Radiate Surface": "surface_radiate",
+    "Extend Surface": "surface_extend",
+    "Trim Surface": "surface_trim",
+    "Untrim Surface": "surface_untrim",
+    "Knit Surface": "surface_knit",
+    "Delete Hole": "surface_delete_hole",
+    "Mid Surface": "surface_mid",
+    # SW Sheet Metal
+    "Base Flange/Tab": "base_flange",
+    "Convert to Sheet Metal": "convert_sheet",
+    "Edge Flange": "edge_flange",
+    "Miter Flange": "miter_flange",
+    "Swept Flange": "swept_flange",
+    "Hem": "sheet_hem",
+    "Jog": "sheet_jog",
+    "Sketched Bend": "sketched_bend",
+    "Cross-Break": "cross_break",
+    "Lofted Bends": "lofted_bends",
+    "Forming Tool": "forming_tool",
+    "Sheet Metal Gusset": "sheet_gusset",
+    "Tab and Slot": "tab_slot",
+    "Closed Corner / Welded Corner / Break Corner": "closed_corner",
+    "Corner Relief": "corner_relief",
+    "Rip & Insert Bends": "rip_bends",
+    "Unfold / Fold": "sheet_unfold",
+    "Flatten": "sheet_flat",
+    # SW Weldments
+    "Structural Member": "structural_member",
+    "Structure System": "structure_system",
+    "Trim/Extend": "trim_extend",
+    "End Cap": "end_cap",
+    "Gusset": "gusset",
+    "Weld Bead": "weld_bead",
+    "Cut List Management": "cut_list",
+    # SW Mold
+    "Draft Analysis": "draft_analysis",
+    "Undercut Analysis": "undercut",
+    "Parting Lines": "parting_lines",
+    "Shut-off Surfaces": "shut_off",
+    "Parting Surfaces": "parting_surface",
+    "Tooling Split": "tooling_split",
+    "Core": "mold_core",
+    # SW Assembly
+    "Insert / Replace Components": "insert_component",
+    "Standard Mates": "mate_standard",
+    "Advanced Mates": "mate_advanced",
+    "Mechanical Mates": "mate_mechanical",
+    "Magnetic Mates": "mate_magnetic",
+    "Smart Fasteners & Toolbox": "fastener",
+    "Belt/Chain": "belt",
+    "Assembly Features (Hole Series, Cut, Weld)": "assembly_features",
+    "Component Patterns & Mirror": "component_pattern",
+    "Interference Detection": "interference",
+    "Clearance Verification": "clearance",
+    "Hole Alignment": "hole_alignment",
+    "Collision Detection & Physical Dynamics": "collision",
+    "Exploded View & Explode Line Sketch": "exploded_view",
+    "Large Design Review / SpeedPak / Defeature": "large_review",
+    # SW Drawings
+    "Standard 3 View & Model View": "three_view",
+    "Projected & Auxiliary View": "projected_view",
+    "Section & Aligned Section View": "section_view",
+    "Broken-out Section": "broken_section",
+    "Detail View": "drawing_detail",
+    "Break View": "drawing_break",
+    "Crop View & Alternate Position View": "drawing_crop",
+    "Model Items": "model_items",
+    "Dimensioning & DimXpert": "dimensioning",
+    "Engineering Symbols": "engineering_symbols",
+    "Tables & Balloons": "tables_balloons",
+    "SOLIDWORKS MBD": "mbd",
+    # SW Analysis
+    "Mass Properties & Measure": "mass_measure",
+    "Curvature & Zebra Stripes": "curvature",
+    "Thickness & Geometry Analysis": "analysis",
+    "Compare Documents": "compare",
+    "DFMXpress & SOLIDWORKS Costing": "dfm",
+    "Configurations & Design Tables": "configurations",
+    "DriveWorksXpress & API Macros": "macro",
+    "ScanTo3D & 3D Interconnect": "scan",
+    "SOLIDWORKS Simulation & Motion": "fea",
+    "SOLIDWORKS Flow Simulation": "cfd",
+    "SOLIDWORKS Electrical & Routing": "electrical",
+    "SOLIDWORKS CAM, Plastics & Inspection": "cam",
+    "Visualize, Composer & PDM": "pdm",
+}
+
+SW_ICON_COLOUR_SET = ("#f87171", "#fb923c", "#fbbf24", "#a3e635", "#34d399",
+                      "#2dd4bf", "#38bdf8", "#60a5fa", "#818cf8",
+                      "#c084fc", "#f472b6", "#e2e8f0")
+
+SW_ICON_PLAN = None
+
+
+def sw_icon_family(label):
+    """The picture of a tool name."""
+    name = str(label)
+    shape = SW_ICON_EXACT.get(name)
+    if shape is not None:
+        return shape
+    words = name.lower()
+    for keywords, family in SW_ICON_RULES:
+        for keyword in keywords:
+            if keyword in words:
+                return family
+    for keywords, family in SW_ICON_FAMILIES:
+        for keyword in keywords:
+            if keyword in words:
+                return family
+    return "cube"
+
+
+def sw_icon_plan():
+    """The picture and the colour of each tool.
+
+    Every tool keeps the picture of its own name, so no two buttons of the
+    3D editor show the same picture. The buttons of one bar share a colour,
+    so the bars stay easy to read.
+    """
+    global SW_ICON_PLAN
+    if SW_ICON_PLAN is not None:
+        return SW_ICON_PLAN
+    plan = {}
+    colour = 0
+    for _label, _module, groups in SOLIDWORKS_MODULES:
+        for _title, items in groups:
+            for name, _text in items:
+                if name in plan:
+                    continue
+                plan[name] = (sw_icon_family(name), colour)
+            colour = (colour + 1) % len(SW_ICON_COLOUR_SET)
+    SW_ICON_PLAN = plan
+    return plan
+
+
+def _sw_paint_family(painter, family, s):
+    """Draw the picture of one family on a 24 x 24 grid."""
+    def box(x, y, w, h, radius=1.4):
+        painter.drawRoundedRect(QRectF(x * s, y * s, w * s, h * s),
+                                radius * s, radius * s)
+
+    def line(x1, y1, x2, y2):
+        painter.drawLine(QPointF(x1 * s, y1 * s), QPointF(x2 * s, y2 * s))
+
+    def spot(x, y, r=1.5):
+        painter.drawEllipse(QPointF(x * s, y * s), r * s, r * s)
+
+    def triangle(points):
+        painter.drawPolygon(QPolygonF([QPointF(x * s, y * s) for x, y in points]))
+
+    if family == "hole":
+        painter.drawEllipse(QPointF(12 * s, 12 * s), 6.5 * s, 6.5 * s)
+        line(12, 2.5, 12, 5.5)
+        line(12, 18.5, 12, 21.5)
+        line(2.5, 12, 5.5, 12)
+        line(18.5, 12, 21.5, 12)
+    elif family == "pattern":
+        for x in (4.0, 13.5):
+            for y in (4.0, 13.5):
+                box(x, y, 6.0, 6.0)
+    elif family == "mirror":
+        box(3.0, 5.0, 7.0, 14.0)
+        box(14.0, 5.0, 7.0, 14.0)
+        line(12, 2.5, 12, 21.5)
+    elif family == "thread":
+        for y in (6.0, 10.0, 14.0, 18.0):
+            painter.drawArc(QRectF(4 * s, (y - 2.5) * s, 16 * s, 5 * s),
+                            0, 180 * 16)
+    elif family == "fillet":
+        line(3, 21, 3, 10)
+        painter.drawArc(QRectF(3 * s, 3 * s, 18 * s, 18 * s), 180 * 16, -90 * 16)
+        line(12, 3, 21, 3)
+        line(21, 12, 21, 21)
+    elif family == "chamfer":
+        line(3, 21, 3, 9)
+        line(3, 9, 9, 3)
+        line(9, 3, 21, 3)
+        line(21, 3, 21, 21)
+        line(21, 21, 3, 21)
+        line(3, 9, 9, 3)
+    elif family == "shell":
+        box(3.0, 4.0, 18.0, 16.0)
+        box(7.0, 8.0, 10.0, 8.0)
+    elif family == "surface":
+        painter.drawArc(QRectF(3 * s, 5 * s, 18 * s, 14 * s), 0, 180 * 16)
+        line(3, 12, 21, 12)
+        line(3, 19, 21, 19)
+    elif family == "sheet":
+        line(3, 19, 3, 8)
+        line(3, 8, 13, 8)
+        painter.drawArc(QRectF(13 * s, 8 * s, 8 * s, 8 * s), 90 * 16, -90 * 16)
+        line(21, 12, 21, 19)
+        line(3, 19, 21, 19)
+    elif family == "weld":
+        line(3, 20, 3, 11)
+        line(3, 11, 20, 11)
+        line(20, 11, 20, 20)
+        triangle([(3, 11), (11, 11), (11, 3)])
+        line(3, 20, 20, 20)
+    elif family == "mold":
+        box(3.0, 4.0, 18.0, 16.0)
+        triangle([(8, 16), (16, 16), (12, 8)])
+    elif family == "drawing":
+        box(3.0, 3.0, 18.0, 18.0, 0.8)
+        box(6.0, 6.0, 5.5, 5.5, 0.6)
+        box(12.5, 6.0, 5.5, 5.5, 0.6)
+        box(6.0, 12.5, 12.0, 5.5, 0.6)
+    elif family == "analysis":
+        line(3, 21, 21, 21)
+        for x, top in ((5.0, 12.0), (9.5, 8.0), (14.0, 14.0), (18.0, 5.0)):
+            box(x, top, 3.0, 21.0 - top, 0.5)
+    elif family == "flow":
+        for y in (7.0, 12.0, 17.0):
+            painter.drawArc(QRectF(3 * s, (y - 2.5) * s, 12 * s, 5 * s),
+                            0, 180 * 16)
+            painter.drawArc(QRectF(9 * s, (y - 2.5) * s, 12 * s, 5 * s),
+                            0, 180 * 16)
+    elif family == "cam":
+        box(4.0, 4.0, 16.0, 16.0)
+        box(8.0, 8.0, 8.0, 8.0, 0.6)
+        spot(12, 12, 1.8)
+        line(12, 12, 20, 4)
+    elif family == "pdm":
+        line(3, 7, 10, 7)
+        line(3, 7, 3, 19)
+        line(3, 19, 21, 19)
+        line(21, 19, 21, 11)
+        line(10, 7, 10, 11)
+        line(10, 11, 21, 11)
+        painter.drawEllipse(QPointF(16 * s, 8 * s), 3.0 * s, 3.0 * s)
+    elif family == "assembly":
+        box(3.0, 3.0, 8.0, 8.0)
+        box(13.0, 13.0, 8.0, 8.0)
+        line(11, 11, 13, 13)
+    elif family == "sketch":
+        line(3, 20, 21, 20)
+        line(5, 16, 9, 12)
+        line(9, 12, 18, 4)
+        line(18, 4, 20, 6)
+        line(20, 6, 11, 14)
+        line(11, 14, 5, 16)
+    elif family == "extrude":
+        box(4.0, 12.0, 10.0, 8.0)
+        line(9, 10, 9, 3)
+        triangle([(6.5, 6), (11.5, 6), (9, 2.5)])
+        spot(17, 17, 2.0)
+    elif family == "cut":
+        box(3.0, 4.0, 18.0, 16.0)
+        triangle([(9, 9), (15, 15), (9, 15)])
+        triangle([(9, 9), (15, 9), (15, 15)])
+    elif family == "move":
+        box(3.0, 11.0, 8.0, 8.0)
+        line(4, 7, 19, 7)
+        triangle([(16, 4), (21, 7), (16, 10)])
+    elif family == "measure":
+        box(3.0, 8.0, 18.0, 8.0, 0.6)
+        for x in (6.0, 9.0, 12.0, 15.0, 18.0):
+            line(x, 8, x, 12)
+    elif family == "file":
+        line(5, 3, 15, 3)
+        line(15, 3, 19, 7)
+        line(19, 7, 19, 21)
+        line(19, 21, 5, 21)
+        line(5, 21, 5, 3)
+        line(15, 3, 15, 7)
+        line(15, 7, 19, 7)
+    else:
+        painter.drawPolygon(QPolygonF([QPointF(3 * s, 9 * s),
+                                       QPointF(12 * s, 3 * s),
+                                       QPointF(21 * s, 9 * s),
+                                       QPointF(21 * s, 19 * s),
+                                       QPointF(12 * s, 23 * s),
+                                       QPointF(3 * s, 19 * s)]))
+        line(3, 9, 12, 14)
+        line(21, 9, 12, 14)
+
+
+def _sw_paint_shape(painter, shape, s):
+    """Draw the exact picture of one tool on a 24 x 24 grid."""
+    def box(x, y, w, h, radius=1.2):
+        painter.drawRoundedRect(QRectF(x * s, y * s, w * s, h * s),
+                                radius * s, radius * s)
+
+    def line(x1, y1, x2, y2):
+        painter.drawLine(QPointF(x1 * s, y1 * s), QPointF(x2 * s, y2 * s))
+
+    def spot(x, y, r=1.6):
+        painter.drawEllipse(QPointF(x * s, y * s), r * s, r * s)
+
+    def ring(x, y, r):
+        painter.drawEllipse(QPointF(x * s, y * s), r * s, r * s)
+
+    def triangle(points):
+        painter.drawPolygon(QPolygonF([QPointF(x * s, y * s) for x, y in points]))
+
+    def arc(x, y, w, h, start, span):
+        painter.drawArc(QRectF(x * s, y * s, w * s, h * s),
+                        int(start * 16), int(span * 16))
+
+    def dot(x, y, r=1.7):
+        col = painter.pen().color()
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(col))
+        painter.drawEllipse(QPointF(x * s, y * s), r * s, r * s)
+        painter.restore()
+
+    def dash(x1, y1, x2, y2):
+        pen = QPen(painter.pen())
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.save()
+        painter.setPen(pen)
+        line(x1, y1, x2, y2)
+        painter.restore()
+
+    def dash_poly(points):
+        pen = QPen(painter.pen())
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.save()
+        painter.setPen(pen)
+        triangle(points)
+        painter.restore()
+
+    def head(x, y, dx, dy, size=3.4):
+        length = (dx * dx + dy * dy) ** 0.5 or 1.0
+        ux, uy = dx / length, dy / length
+        half = size * 0.55
+        col = painter.pen().color()
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(col))
+        painter.drawPolygon(QPolygonF([
+            QPointF(x * s, y * s),
+            QPointF((x - ux * size - uy * half) * s,
+                    (y - uy * size + ux * half) * s),
+            QPointF((x - ux * size + uy * half) * s,
+                    (y - uy * size - ux * half) * s)]))
+        painter.restore()
+
+    def arrow(x1, y1, x2, y2):
+        line(x1, y1, x2, y2)
+        head(x2, y2, x2 - x1, y2 - y1)
+
+    def arrow_both(x1, y1, x2, y2):
+        line(x1, y1, x2, y2)
+        head(x2, y2, x2 - x1, y2 - y1)
+        head(x1, y1, x1 - x2, y1 - y2)
+
+    def curve(points):
+        """A smooth line through points, with a bend at each one."""
+        path = QPainterPath()
+        path.moveTo(points[0][0] * s, points[0][1] * s)
+        for index in range(1, len(points) - 1):
+            x, y = points[index]
+            nx, ny = points[index + 1]
+            path.quadTo(x * s, y * s, (x + nx) / 2.0 * s, (y + ny) / 2.0 * s)
+        path.lineTo(points[-1][0] * s, points[-1][1] * s)
+        painter.drawPath(path)
+
+    if shape == "surface_extrude":
+        line(4, 21, 4, 8)
+        line(20, 21, 20, 8)
+        arc(4, 3, 16, 10, 0, 180)
+    elif shape == "surface_revolve":
+        line(12, 3, 12, 8)
+        line(12, 16, 12, 21)
+        arc(3, 5, 18, 14, 200, 140)
+        triangle([(3, 12), (3, 17), (7, 15)])
+    elif shape == "surface_plane":
+        triangle([(4, 17), (9, 7), (20, 7), (15, 17)])
+        spot(12, 12, 1.2)
+    elif shape == "surface_offset":
+        arc(2, 8, 20, 12, 0, 180)
+        arc(4, 11, 16, 10, 0, 180)
+    elif shape == "surface_knit":
+        arc(1, 7, 13, 12, 0, 180)
+        arc(10, 7, 13, 12, 0, 180)
+        line(12, 4, 12, 9)
+    elif shape == "surface_thicken":
+        arc(3, 6, 18, 12, 0, 180)
+        arc(3, 10, 18, 9, 0, 180)
+        line(3, 11, 3, 15)
+        line(21, 11, 21, 15)
+    elif shape == "surface_trim":
+        arc(3, 11, 18, 10, 0, 180)
+        line(8, 5, 16, 13)
+        line(16, 5, 8, 13)
+    elif shape == "surface_extend":
+        arc(3, 10, 13, 10, 0, 180)
+        line(13, 15, 20, 15)
+        triangle([(19, 12), (22, 15), (19, 18)])
+    elif shape == "surface_ruled":
+        line(4, 19, 12, 5)
+        line(12, 19, 20, 5)
+        line(6, 16, 14, 16)
+        line(9, 11, 17, 11)
+    elif shape == "surface_mid":
+        line(4, 6, 20, 6)
+        line(4, 18, 20, 18)
+        line(4, 12, 20, 12)
+        line(8, 10, 8, 14)
+        line(16, 10, 16, 14)
+    elif shape == "revolve":
+        line(6, 2, 6, 22)
+        box(9, 7, 10, 10)
+        arc(3, 9, 18, 10, 300, 200)
+        triangle([(21, 12), (18, 9), (18, 15)])
+    elif shape == "revolve_cut":
+        line(4, 2, 4, 22)
+        box(7, 6, 13, 12)
+        triangle([(7, 6), (20, 6), (13, 13)])
+    elif shape == "sweep":
+        arc(2, 4, 12, 12, 270, 120)
+        box(14, 9, 7, 7)
+    elif shape == "sweep_cut":
+        arc(2, 4, 12, 12, 270, 120)
+        box(14, 9, 7, 7)
+        line(15, 9, 17, 12)
+        line(17, 12, 19, 9)
+    elif shape == "loft":
+        box(8, 2, 8, 4, 0.8)
+        box(3, 17, 18, 5, 0.8)
+        line(8, 6, 6, 17)
+        line(16, 6, 18, 17)
+    elif shape == "loft_cut":
+        box(8, 2, 8, 4, 0.8)
+        box(3, 17, 18, 5, 0.8)
+        triangle([(9, 17), (15, 17), (12, 22)])
+    elif shape == "rib":
+        line(3, 20, 21, 20)
+        line(3, 20, 3, 5)
+        triangle([(3, 7), (3, 20), (15, 20)])
+    elif shape == "dome":
+        line(3, 20, 21, 20)
+        arc(6, 8, 12, 24, 0, 180)
+    elif shape == "wrap":
+        box(6, 3, 12, 18)
+        line(6, 17, 18, 7)
+        triangle([(15, 6), (19, 6), (18, 10)])
+    elif shape == "hole_wizard":
+        ring(12, 12, 8)
+        ring(12, 12, 4.8)
+        dot(12, 12, 1.7)
+        line(12, 2, 12, 4)
+        line(12, 20, 12, 22)
+        line(2, 12, 4, 12)
+        line(20, 12, 22, 12)
+    elif shape == "hole_advanced":
+        line(3, 5, 3, 20)
+        line(21, 5, 21, 20)
+        line(3, 20, 21, 20)
+        line(3, 5, 8, 5)
+        line(16, 5, 21, 5)
+        line(8, 5, 8, 10)
+        line(16, 5, 16, 10)
+        line(8, 10, 10, 10)
+        line(14, 10, 16, 10)
+        line(10, 10, 10, 14)
+        line(14, 10, 14, 14)
+        line(10, 14, 10, 19)
+        line(14, 14, 14, 19)
+        line(10, 19, 14, 19)
+        dash(12, 2, 12, 21)
+    elif shape == "pattern_linear":
+        for x in (3.0, 9.5, 16.0):
+            box(x, 9, 4.5, 6, 0.8)
+    elif shape == "pattern_circular":
+        for x, y in ((12, 4), (20, 12), (12, 20), (4, 12)):
+            spot(x, y, 2.0)
+        spot(12, 12, 1.2)
+    elif shape == "plane":
+        triangle([(3, 18), (8, 6), (21, 6), (16, 18)])
+    elif shape == "axis":
+        line(12, 2, 12, 6)
+        line(12, 9, 12, 14)
+        line(12, 17, 12, 22)
+        spot(12, 7.5, 1.0)
+        spot(12, 15.5, 1.0)
+    elif shape == "coordinate":
+        line(7, 18, 7, 5)
+        triangle([(4, 6), (10, 6), (7, 2)])
+        line(6, 19, 20, 19)
+        triangle([(19, 16), (19, 22), (22, 19)])
+        line(7, 18, 16, 9)
+    elif shape == "sheet_plate":
+        box(2, 9, 20, 6, 0.8)
+        spot(7, 12, 1.0)
+        spot(17, 12, 1.0)
+    elif shape == "sheet_flange":
+        box(2, 15, 11, 5, 0.8)
+        box(13, 4, 5, 12, 0.8)
+        arc(10, 12, 7, 7, 180, 90)
+    elif shape == "sheet_hem":
+        box(2, 10, 12, 5, 0.8)
+        ring(17, 14, 5)
+    elif shape == "sheet_flat":
+        box(2, 9, 20, 6, 0.8)
+        line(10, 9, 10, 15)
+        line(14, 9, 14, 15)
+    elif shape == "sheet_unfold":
+        box(11, 5, 5, 12, 0.8)
+        box(5, 14, 7, 4, 0.8)
+        line(9, 9, 3, 9)
+        triangle([(4, 6), (4, 12), (1, 9)])
+    elif shape == "sheet_jog":
+        line(2, 13, 9, 13)
+        line(9, 13, 12, 8)
+        line(12, 8, 22, 8)
+        line(2, 17, 9, 17)
+        line(9, 17, 12, 12)
+        line(12, 12, 22, 12)
+    elif shape == "sheet_corner":
+        triangle([(3, 8), (16, 8), (21, 13), (21, 17), (3, 17)])
+        line(13, 8, 18, 13)
+    elif shape == "beam":
+        line(8, 3, 8, 21)
+        line(16, 3, 16, 21)
+        line(8, 3, 16, 3)
+        line(8, 21, 16, 21)
+    elif shape == "gusset":
+        triangle([(4, 21), (21, 21), (4, 6)])
+        line(6, 17, 10, 17)
+        line(6, 13, 8, 13)
+    elif shape == "plate":
+        box(4, 8, 16, 8, 0.8)
+        spot(8, 12, 1.2)
+        spot(16, 12, 1.2)
+    elif shape == "mold_core":
+        box(2.5, 2.5, 19, 19, 1.0)
+        box(8, 8, 8, 8, 0.8)
+    elif shape == "mold_part":
+        box(2.5, 4, 19, 16, 1.0)
+        line(2.5, 12, 8, 12)
+        line(8, 12, 11, 8)
+        line(11, 8, 16, 8)
+        line(16, 8, 19, 12)
+        line(19, 12, 21.5, 12)
+    elif shape == "mold_draft":
+        triangle([(6, 21), (18, 21), (15, 4), (9, 4)])
+        line(3, 12, 21, 12)
+    elif shape == "drawing_iso":
+        box(2.5, 2.5, 19, 19, 0.8)
+        box(8, 9, 8, 6, 0.6)
+        line(8, 9, 11, 6)
+        line(16, 9, 19, 6)
+        line(8, 15, 11, 12)
+    elif shape == "drawing_section":
+        box(2.5, 2.5, 19, 19, 0.8)
+        box(6, 9, 12, 6, 0.6)
+        for x in (8.0, 11.0, 14.0):
+            line(x, 9, x + 2, 15)
+    elif shape == "drawing_detail":
+        box(2.5, 2.5, 19, 19, 0.8)
+        ring(12, 11, 5.5)
+        line(16, 15, 21, 20)
+    elif shape == "drawing_break":
+        box(2.5, 2.5, 19, 19, 0.8)
+        line(9, 2.5, 9, 8)
+        line(9, 8, 6, 11)
+        line(6, 11, 12, 14)
+        line(12, 14, 9, 17)
+        line(9, 17, 9, 21.5)
+    elif shape == "drawing_crop":
+        line(4, 9, 4, 4)
+        line(4, 4, 9, 4)
+        line(15, 4, 20, 4)
+        line(20, 4, 20, 9)
+        line(20, 15, 20, 20)
+        line(20, 20, 15, 20)
+        line(9, 20, 4, 20)
+        line(4, 20, 4, 15)
+    elif shape == "dimension":
+        line(3, 10, 21, 10)
+        triangle([(3, 7), (3, 13), (6, 10)])
+        triangle([(21, 7), (21, 13), (18, 10)])
+        line(3, 5, 3, 15)
+        line(21, 5, 21, 15)
+    elif shape == "balloon":
+        ring(10, 9, 6)
+        line(15, 14, 21, 20)
+        spot(10, 9, 2.0)
+    elif shape == "table":
+        box(2.5, 4, 19, 16, 0.6)
+        line(2.5, 9.5, 21.5, 9.5)
+        line(2.5, 15, 21.5, 15)
+        line(9, 4, 9, 20)
+        line(15, 4, 15, 20)
+    elif shape == "fea":
+        triangle([(4, 21), (20, 21), (12, 4)])
+        line(8, 12.5, 16, 12.5)
+        line(8, 12.5, 6, 21)
+        line(16, 12.5, 18, 21)
+        spot(4, 21, 1.4)
+        spot(20, 21, 1.4)
+        spot(12, 4, 1.4)
+    elif shape == "cfd":
+        for y in (8.0, 13.0, 18.0):
+            arc(2, y - 3, 12, 6, 0, 180)
+            arc(9, y - 3, 12, 6, 0, 180)
+        line(19, 13, 22, 13)
+    elif shape == "compare":
+        box(2.5, 5, 8, 15, 0.6)
+        box(13.5, 5, 8, 15, 0.6)
+        line(6, 10, 7, 12)
+        line(7, 10, 6, 12)
+        line(16, 10, 19, 10)
+        line(16, 14, 19, 14)
+    elif shape == "macro":
+        ring(12, 12, 5.5)
+        for x1, y1, x2, y2 in ((12, 3, 12, 6), (12, 18, 12, 21),
+                               (3, 12, 6, 12), (18, 12, 21, 12),
+                               (6, 6, 8, 8), (16, 16, 18, 18),
+                               (6, 18, 8, 16), (16, 8, 18, 6)):
+            line(x1, y1, x2, y2)
+    elif shape == "scan":
+        for x, y in ((5, 9), (9, 5), (8, 14), (14, 7), (16, 13)):
+            spot(x, y, 1.5)
+        line(10, 19, 20, 19)
+        triangle([(19, 16), (19, 22), (22, 19)])
+    elif shape == "mate":
+        box(2.5, 5, 8, 8, 0.7)
+        box(13.5, 11, 8, 8, 0.7)
+        line(10, 13, 14, 11)
+        spot(12, 12, 1.4)
+    elif shape == "interference":
+        ring(9, 12, 6)
+        ring(15, 12, 6)
+        spot(12, 12, 1.4)
+    elif shape == "explode":
+        box(2.5, 9, 6, 6, 0.7)
+        box(9.5, 9, 6, 6, 0.7)
+        box(16.5, 9, 6, 6, 0.7)
+        line(8.5, 4, 8.5, 7)
+        line(15.5, 4, 15.5, 7)
+    elif shape == "belt":
+        ring(7, 12, 4)
+        ring(17, 12, 4)
+        line(7, 8, 17, 8)
+        line(7, 16, 17, 16)
+    elif shape == "fastener":
+        triangle([(12, 3), (19, 7), (19, 16), (12, 20), (5, 16), (5, 7)])
+        line(7, 11, 17, 11)
+        line(7, 14, 17, 14)
+    elif shape == "slot":
+        line(6, 7, 18, 7)
+        line(6, 17, 18, 17)
+        arc(2, 7, 8, 10, 90, 180)
+        arc(14, 7, 8, 10, 270, 180)
+    elif shape == "centreline":
+        line(3, 12, 8, 12)
+        line(10, 12, 14, 12)
+        line(16, 12, 21, 12)
+        line(3, 8, 3, 16)
+        line(21, 8, 21, 16)
+    elif shape == "conic_curve":
+        painter.drawEllipse(QPointF(12 * s, 12 * s), 9 * s, 6 * s)
+        spot(12, 12, 1.0)
+    elif shape == "spline":
+        arc(2, 4, 12, 9, 200, 160)
+        arc(9, 8, 12, 10, 20, 160)
+        line(2, 19, 22, 19)
+        spot(6, 10, 1.2)
+        spot(13, 14, 1.2)
+        spot(19, 9, 1.2)
+    elif shape == "convert_curve":
+        line(3, 8, 13, 8)
+        line(3, 16, 13, 16)
+        line(15, 8, 21, 8)
+        line(15, 16, 21, 16)
+        triangle([(14, 5), (14, 11), (18, 8)])
+        triangle([(14, 13), (14, 19), (18, 16)])
+    elif shape == "rectangle":
+        box(3.0, 6.0, 18.0, 12.0)
+        spot(12.0, 12.0, 1.2)
+    elif shape == "circle_shape":
+        ring(12, 12, 8)
+        line(12, 2, 12, 5)
+        line(12, 19, 12, 22)
+        line(2, 12, 5, 12)
+        line(19, 12, 22, 12)
+    elif shape == "line_shape":
+        line(4, 19, 20, 5)
+        spot(4, 19, 1.8)
+        spot(20, 5, 1.8)
+    elif shape == "point_shape":
+        spot(12, 12, 2.4)
+        line(12, 3, 12, 7)
+        line(12, 17, 12, 21)
+        line(3, 12, 7, 12)
+        line(17, 12, 21, 12)
+    elif shape == "polygon_shape":
+        triangle([(12, 3), (21, 8), (21, 17), (12, 21), (3, 17), (3, 8)])
+        spot(12, 12, 1.6)
+    elif shape == "arc_shape":
+        arc(3, 6, 18, 18, 0, 180)
+        spot(3, 15, 1.6)
+        spot(21, 15, 1.6)
+        spot(12, 6, 1.6)
+    elif shape == "text_note":
+        box(4, 3, 16, 18, 1.0)
+        line(7, 8, 17, 8)
+        line(7, 12, 17, 12)
+        line(7, 16, 13, 16)
+    # --- Sketch geometry ------------------------------------------------
+    elif shape == "midpoint_line":
+        line(3, 16, 21, 16)
+        line(3, 13, 3, 19)
+        line(21, 13, 21, 19)
+        dot(12, 16, 2.2)
+    elif shape == "rectangle_corner":
+        box(3, 6, 18, 12)
+        box(1.6, 4.6, 2.8, 2.8, 0.4)
+        box(19.6, 16.6, 2.8, 2.8, 0.4)
+        dash(4.4, 7.4, 19.6, 16.6)
+    elif shape == "rectangle_center":
+        box(3, 5, 18, 14)
+        line(9, 12, 15, 12)
+        line(12, 9, 12, 15)
+    elif shape == "rectangle_3corner":
+        triangle([(3, 19), (5, 5), (21, 5), (19, 19)])
+        dot(3, 19, 1.8)
+        dot(5, 5, 1.8)
+        dot(21, 5, 1.8)
+    elif shape == "rectangle_3center":
+        box(3, 5, 18, 14)
+        dash(3, 5, 10, 10.5)
+        dash(21, 5, 14, 10.5)
+        dash(3, 19, 10, 13.5)
+        dot(3, 5, 1.7)
+        dot(21, 5, 1.7)
+        dot(3, 19, 1.7)
+        dot(12, 12, 2.0)
+    elif shape == "parallelogram":
+        triangle([(6, 19), (3, 5), (18, 5), (21, 19)])
+    elif shape == "slot_straight":
+        line(6, 7, 18, 7)
+        line(6, 17, 18, 17)
+        arc(2, 7, 8, 10, 90, 180)
+        arc(14, 7, 8, 10, 270, 180)
+    elif shape == "slot_center":
+        painter.save()
+        painter.translate(12 * s, 12 * s)
+        painter.rotate(90)
+        painter.translate(-12 * s, -12 * s)
+        line(6, 7, 18, 7)
+        line(6, 17, 18, 17)
+        arc(2, 7, 8, 10, 90, 180)
+        arc(14, 7, 8, 10, 270, 180)
+        dash(1, 12, 23, 12)
+        line(9, 12, 15, 12)
+        line(12, 9, 12, 15)
+        painter.restore()
+    elif shape == "slot_arc3":
+        arc(3, 4, 18, 18, 20, 140)
+        arc(3, 8, 18, 18, 20, 140)
+        line(20.5, 9.9, 20.5, 13.9)
+        line(3.5, 9.9, 3.5, 13.9)
+        dot(3.5, 11.9, 1.6)
+        dot(20.5, 11.9, 1.6)
+        dot(12, 4, 1.6)
+    elif shape == "slot_arc_center":
+        arc(3, 3, 18, 18, 180, 180)
+        arc(5, 5, 14, 14, 180, 180)
+        line(3, 12, 5, 12)
+        line(19, 12, 21, 12)
+        dot(12, 12, 1.8)
+        dash(12, 12, 12, 20)
+    elif shape == "circle":
+        ring(12, 12, 8)
+        dot(12, 12, 1.8)
+    elif shape == "circle_perimeter":
+        ring(12, 12, 8)
+        dash_poly([(12, 4), (18.9, 16), (5.1, 16)])
+        dot(12, 4, 2.0)
+        dot(18.9, 16, 2.0)
+        dot(5.1, 16, 2.0)
+    elif shape == "arc_center":
+        arc(3, 6, 18, 18, 0, 180)
+        dot(12, 15, 1.8)
+        dash(12, 15, 12, 6)
+        spot(3, 15, 1.6)
+        spot(21, 15, 1.6)
+    elif shape == "arc_tangent":
+        line(3, 16, 11, 16)
+        arc(11, 11, 10, 10, 180, -90)
+        dot(11, 16, 1.8)
+    elif shape == "arc_3point":
+        arc(3, 6, 18, 18, 0, 180)
+        dot(3, 15, 1.8)
+        dot(21, 15, 1.8)
+        dot(12, 6, 1.8)
+    elif shape == "ellipse":
+        painter.drawEllipse(QPointF(12 * s, 12 * s), 9 * s, 6 * s)
+        dash(3, 12, 21, 12)
+        dot(12, 12, 1.4)
+    elif shape == "ellipse_partial":
+        arc(3, 5, 18, 14, 0, 180)
+        line(3, 12, 21, 12)
+        dot(3, 12, 1.6)
+        dot(21, 12, 1.6)
+        dot(12, 12, 1.6)
+    elif shape == "parabola":
+        path = QPainterPath()
+        path.moveTo(3 * s, 20 * s)
+        path.cubicTo(8 * s, 6 * s, 16 * s, 6 * s, 21 * s, 20 * s)
+        painter.drawPath(path)
+        dash(12, 20, 12, 7)
+        dot(12, 7, 1.6)
+    elif shape == "conic":
+        path = QPainterPath()
+        path.moveTo(4 * s, 19 * s)
+        path.cubicTo(4 * s, 6 * s, 20 * s, 18 * s, 20 * s, 5 * s)
+        painter.drawPath(path)
+        dot(4, 19, 1.6)
+        dot(20, 5, 1.6)
+    elif shape == "spline_style":
+        curve([(4, 18), (8, 5), (15, 19), (20, 6)])
+        dash(4, 18, 8, 5)
+        dash(8, 5, 15, 19)
+        dash(15, 19, 20, 6)
+        dot(4, 18, 1.6)
+        dot(8, 5, 1.6)
+        dot(15, 19, 1.6)
+        dot(20, 6, 1.6)
+    elif shape == "curve_equation":
+        line(3, 21, 21, 21)
+        line(3, 21, 3, 3)
+        path = QPainterPath()
+        path.moveTo(3 * s, 12 * s)
+        path.cubicTo(6 * s, 4 * s, 9 * s, 20 * s, 12 * s, 12 * s)
+        path.cubicTo(15 * s, 4 * s, 18 * s, 20 * s, 21 * s, 12 * s)
+        painter.drawPath(path)
+    elif shape == "sketch_fillet":
+        line(3, 21, 3, 12)
+        arc(3, 3, 18, 18, 180, -90)
+        line(12, 3, 21, 3)
+        dot(12, 12, 1.6)
+        dash(12, 12, 3, 12)
+        dash(12, 12, 12, 3)
+    elif shape == "sketch_chamfer":
+        line(3, 21, 3, 9)
+        line(3, 9, 9, 3)
+        line(9, 3, 21, 3)
+        dash(3, 9, 3, 3)
+        dash(3, 3, 9, 3)
+        dot(3, 9, 1.6)
+        dot(9, 3, 1.6)
+    elif shape == "offset_entities":
+        line(3, 7, 21, 7)
+        line(3, 14, 21, 14)
+        arrow_both(12, 7.5, 12, 13.5)
+    elif shape == "intersection_curve":
+        triangle([(3, 19), (8, 6), (21, 6), (16, 19)])
+        arc(4, 4, 16, 16, 0, 180)
+        dash(5, 12, 19, 12)
+        dot(5, 12, 1.6)
+        dot(19, 12, 1.6)
+    elif shape == "trim_entities":
+        line(3, 12, 9, 12)
+        line(15, 12, 21, 12)
+        line(9, 8, 15, 16)
+        line(15, 8, 9, 16)
+    elif shape == "extend_entities":
+        line(3, 12, 11, 12)
+        dash(11, 12, 18, 12)
+        arrow(17, 12, 21, 12)
+    elif shape == "split_entities":
+        line(3, 12, 9, 12)
+        line(15, 12, 21, 12)
+        line(9, 12, 12, 8)
+        line(15, 12, 12, 8)
+    elif shape == "mirror_entities":
+        triangle([(3, 20), (6, 5), (10, 20)])
+        dash_poly([(21, 20), (18, 5), (14, 20)])
+        line(12, 3, 12, 21)
+    elif shape == "pattern_sketch_linear":
+        for x in (5, 12, 19):
+            ring(x, 14, 2.5)
+        arrow(4, 5, 20, 5)
+    elif shape == "pattern_sketch_circular":
+        for x, y in ((12, 5), (18.5, 8.8), (18.5, 16.2),
+                     (12, 20), (5.5, 16.2), (5.5, 8.8)):
+            ring(x, y, 2.2)
+        dot(12, 12.5, 1.6)
+    elif shape == "transform_entities":
+        box(3, 11, 8, 8)
+        dash_poly([(16, 4), (21, 11), (16, 18), (11, 11)])
+        arrow(10, 6, 14, 3)
+    elif shape == "relations":
+        line(3, 19, 13, 19)
+        line(3, 19, 3, 6)
+        line(3, 15, 7, 15)
+        line(7, 15, 7, 19)
+        line(13, 19, 21, 19)
+        dot(13, 19, 1.8)
+    elif shape == "define_sketch":
+        triangle([(2, 20), (10, 4), (18, 20)])
+        box(14, 13, 8, 8, 0.8)
+        arc(14, 10, 8, 6, 0, 180)
+        dot(18, 17, 1.2)
+    elif shape == "sketch_expert":
+        box(2, 4, 14, 14, 0.8)
+        line(4, 15, 14, 5)
+        ring(15, 10, 5)
+        line(18.5, 13.5, 22, 18)
+    elif shape == "sketch_3d":
+        box(3, 8, 14, 13)
+        line(3, 8, 7, 3)
+        line(17, 8, 21, 3)
+        line(7, 3, 21, 3)
+        line(5, 16, 9, 11)
+        line(9, 11, 13, 17)
+        line(13, 17, 16, 10)
+        dot(5, 16, 1.4)
+        dot(9, 11, 1.4)
+        dot(13, 17, 1.4)
+        dot(16, 10, 1.4)
+    elif shape == "blocks":
+        box(2, 12, 9, 9)
+        box(7, 7, 9, 9)
+        box(12, 2, 9, 9)
+    elif shape == "sketch_picture":
+        box(2, 4, 18, 16, 0.8)
+        triangle([(5, 17), (10, 9), (14, 17)])
+        dot(16, 8, 1.6)
+        line(15, 19, 20, 14)
+        head(21, 13, 1, -1, 2.4)
+    # --- Solid body -----------------------------------------------------
+    elif shape == "sweep_boss":
+        arc(2, 4, 14, 14, 270, 90)
+        arc(4, 7, 14, 14, 270, 90)
+        line(9, 4, 11, 7)
+        line(16, 11, 18, 14)
+        ring(9, 4, 2.2)
+    elif shape == "loft_boss":
+        box(8, 2, 8, 4, 0.8)
+        box(3, 17, 18, 5, 0.8)
+        line(8, 6, 3, 17)
+        line(16, 6, 21, 17)
+        line(12, 6, 12, 17)
+    elif shape == "boundary_boss":
+        path = QPainterPath()
+        path.moveTo(3 * s, 13 * s)
+        path.cubicTo(5 * s, 3 * s, 19 * s, 3 * s, 21 * s, 13 * s)
+        path.cubicTo(19 * s, 21 * s, 5 * s, 21 * s, 3 * s, 13 * s)
+        painter.drawPath(path)
+        arrow(12, 3, 12, 8)
+    elif shape == "cut_extrude":
+        line(3, 20, 3, 8)
+        line(3, 8, 8, 8)
+        line(8, 8, 8, 17)
+        line(8, 17, 16, 17)
+        line(16, 17, 16, 8)
+        line(16, 8, 21, 8)
+        line(21, 8, 21, 20)
+        line(3, 20, 21, 20)
+        arrow(12, 2, 12, 13)
+    elif shape == "boundary_cut":
+        path = QPainterPath()
+        path.moveTo(3 * s, 13 * s)
+        path.cubicTo(5 * s, 3 * s, 19 * s, 3 * s, 21 * s, 13 * s)
+        path.cubicTo(19 * s, 21 * s, 5 * s, 21 * s, 3 * s, 13 * s)
+        painter.drawPath(path)
+        triangle([(9, 13), (15, 13), (12, 7)])
+        arrow(12, 2, 12, 6)
+    elif shape == "thickened_cut":
+        arc(3, 5, 18, 12, 0, 180)
+        arc(3, 9, 18, 12, 0, 180)
+        line(3, 11, 3, 15)
+        line(21, 11, 21, 15)
+        triangle([(9, 9), (15, 9), (12, 4)])
+        arrow(12, 1.5, 12, 4)
+    elif shape == "cut_surface":
+        box(3, 7, 18, 13, 0.8)
+        arc(2, 4, 20, 14, 0, 180)
+    elif shape == "thread":
+        box(4, 2, 16, 4, 0.6)
+        line(7, 6, 7, 21)
+        line(17, 6, 17, 21)
+        line(7, 21, 17, 21)
+        for y in (8, 11, 14, 17):
+            line(7, y, 17, y + 2)
+    elif shape == "draft":
+        triangle([(7, 4), (17, 4), (21, 20), (3, 20)])
+        dash(17, 4, 17, 20)
+        arc(13, 14, 8, 8, 0, 70)
+    elif shape == "indent":
+        box(3, 6, 18, 13)
+        ring(12, 13, 5)
+        arrow(20, 3, 15, 8)
+    elif shape == "deform":
+        path = QPainterPath()
+        path.moveTo(2 * s, 12 * s)
+        path.cubicTo(5 * s, 3 * s, 9 * s, 21 * s, 12 * s, 12 * s)
+        path.cubicTo(15 * s, 3 * s, 19 * s, 21 * s, 22 * s, 12 * s)
+        painter.drawPath(path)
+        arrow(6, 3, 6, 7)
+        arrow(18, 21, 18, 17)
+    elif shape == "flex":
+        path = QPainterPath()
+        path.moveTo(3 * s, 18 * s)
+        path.cubicTo(8 * s, 18 * s, 10 * s, 5 * s, 21 * s, 6 * s)
+        painter.drawPath(path)
+        path = QPainterPath()
+        path.moveTo(3 * s, 22 * s)
+        path.cubicTo(9 * s, 20 * s, 12 * s, 9 * s, 21 * s, 9 * s)
+        painter.drawPath(path)
+        line(3, 18, 3, 22)
+        line(21, 6, 21, 9)
+        arrow(4, 8, 4, 14)
+        arrow(20, 16, 20, 10)
+    elif shape == "freeform":
+        curve([(3, 7), (9, 3), (17, 11), (21, 7)])
+        curve([(3, 17), (9, 13), (17, 21), (21, 17)])
+        line(3, 7, 3, 17)
+        line(21, 7, 21, 17)
+        dot(3, 7, 1.5)
+        dot(21, 7, 1.5)
+        dot(3, 17, 1.5)
+        dot(21, 17, 1.5)
+    elif shape == "mounting_boss":
+        box(2, 15, 20, 6, 0.8)
+        line(7, 10, 7, 15)
+        line(17, 10, 17, 15)
+        arc(7, 5, 10, 10, 0, 180)
+        dot(12, 10, 1.8)
+    elif shape == "snap_hook":
+        path = QPainterPath()
+        path.moveTo(7 * s, 3 * s)
+        path.lineTo(7 * s, 12 * s)
+        path.cubicTo(7 * s, 19 * s, 17 * s, 20 * s, 19 * s, 13 * s)
+        path.cubicTo(20 * s, 9 * s, 16 * s, 6.5 * s, 13 * s, 9 * s)
+        painter.drawPath(path)
+        dash(20, 4, 20, 20)
+        line(20, 9, 22, 9)
+        line(20, 15, 22, 15)
+    elif shape == "vent":
+        box(2, 3, 20, 18, 0.8)
+        for y in (6, 11, 16):
+            line(5, y + 3, 19, y)
+            line(19, y, 19, y + 2)
+        line(5, 21, 5, 19)
+    elif shape == "lip_groove":
+        line(2, 7, 13, 7)
+        line(13, 7, 13, 11)
+        line(13, 11, 22, 11)
+        line(2, 16, 10, 16)
+        line(10, 16, 10, 13)
+        line(10, 13, 22, 13)
+        arrow_both(7, 7.5, 7, 12.5)
+    elif shape == "pattern_curve":
+        arc(3, 6, 18, 16, 0, 180)
+        box(1, 12, 4, 4, 0.6)
+        box(10, 4, 4, 4, 0.6)
+        box(19, 12, 4, 4, 0.6)
+    elif shape == "pattern_sketch":
+        for x, y in ((5, 17), (12, 6), (19, 17)):
+            ring(x, y, 2.0)
+            box(x + 1.5, y - 3.0, 3.0, 3.0, 0.4)
+    elif shape == "pattern_table":
+        box(3, 3, 9, 9, 0.6)
+        line(6, 3, 6, 12)
+        line(3, 7.5, 12, 7.5)
+        box(15, 4, 5, 5, 0.5)
+        box(15, 14, 5, 5, 0.5)
+    elif shape == "pattern_fill":
+        triangle([(12, 2), (21, 8), (21, 17), (12, 22), (3, 17), (3, 8)])
+        for x, y in ((8, 8), (12, 8), (16, 8), (10, 12),
+                     (14, 12), (8, 16), (12, 16), (16, 16)):
+            dot(x, y, 1.2)
+    elif shape == "pattern_variable":
+        box(3, 17, 4, 4, 0.6)
+        box(9, 14, 6, 6, 0.6)
+        box(16, 9, 7, 7, 0.6)
+        arrow(3, 8, 21, 8)
+    elif shape == "move_face":
+        box(3, 5, 13, 14)
+        dash(16, 5, 16, 19)
+        arrow(14, 12, 21, 12)
+    elif shape == "delete_face":
+        box(3, 5, 18, 15)
+        dash(3, 5, 21, 5)
+        line(8, 2, 14, 8)
+        line(14, 2, 8, 8)
+    elif shape == "replace_face":
+        line(3, 20, 3, 8)
+        line(3, 20, 21, 20)
+        line(21, 20, 21, 8)
+        dash(3, 8, 21, 8)
+        curve([(3, 8), (12, 2), (21, 8)])
+        arrow(12, 5, 12, 8)
+    elif shape == "move_copy":
+        box(3, 4, 8, 8)
+        dash_poly([(13, 13), (21, 13), (21, 21), (13, 21)])
+        arrow(11, 8, 15, 12)
+    elif shape == "combine":
+        box(3, 5, 10, 10)
+        box(10, 9, 10, 10)
+        line(17, 3, 21, 3)
+        line(19, 1, 19, 5)
+    elif shape == "split_body":
+        line(3, 4, 3, 20)
+        line(3, 4, 21, 4)
+        line(21, 4, 21, 20)
+        line(3, 20, 21, 20)
+        line(12, 4, 9, 9)
+        line(9, 9, 15, 14)
+        line(15, 14, 12, 20)
+        arrow(15, 10, 20, 10)
+        arrow(9, 15, 4, 15)
+    elif shape == "delete_keep":
+        box(3, 6, 8, 8)
+        line(4, 7, 10, 13)
+        line(10, 7, 4, 13)
+        box(13, 6, 8, 8)
+        line(15, 10, 17, 13)
+        line(17, 13, 20, 8)
+    elif shape == "intersect":
+        box(3, 5, 12, 12)
+        box(9, 9, 12, 12)
+        line(9, 9, 15, 15)
+        line(9, 13, 13, 17)
+    elif shape == "scale_body":
+        box(4, 15, 6, 6)
+        dash_poly([(4, 4), (20, 4), (20, 21), (4, 21)])
+        arrow(10, 15, 20, 5)
+    # --- Reference geometry ---------------------------------------------
+    elif shape == "reference_point":
+        dot(8, 14, 2.2)
+        line(10, 12, 18, 5)
+        box(17, 2, 5, 4, 0.6)
+    elif shape == "center_of_mass":
+        triangle([(3, 20), (12, 4), (21, 20)])
+        dot(12, 15, 2.0)
+        line(7, 15, 17, 15)
+        line(12, 10, 12, 20)
+    elif shape == "bounding_box":
+        box(6, 5, 12, 12, 0.6)
+        dash(2, 2, 8, 2)
+        dash(2, 2, 2, 8)
+        dash(16, 2, 22, 2)
+        dash(22, 2, 22, 8)
+        dash(2, 16, 2, 22)
+        dash(2, 22, 8, 22)
+        dash(22, 16, 22, 22)
+        dash(16, 22, 22, 22)
+    elif shape == "mate_reference":
+        box(4, 8, 9, 9)
+        dot(13, 12, 1.8)
+        line(13, 12, 19, 6)
+        ring(19, 5, 2.5)
+    elif shape == "split_line":
+        box(3, 5, 18, 15)
+        curve([(3, 15), (9, 8), (15, 17), (21, 10)])
+    elif shape == "projected_curve":
+        curve([(4, 6), (12, 2), (20, 6)])
+        triangle([(2, 16), (7, 20), (22, 20), (17, 16)])
+        curve([(4, 18), (12, 16), (20, 18)])
+        dash(4, 6, 4, 18)
+        dash(20, 6, 20, 18)
+    elif shape == "composite_curve":
+        line(2, 19, 8, 10)
+        arc(8, 5, 10, 10, 180, -90)
+        line(13, 5, 22, 5)
+        dot(8, 10, 1.8)
+        dot(13, 5, 1.8)
+    elif shape == "curve_xyz":
+        line(2, 21, 2, 9)
+        line(2, 21, 9, 21)
+        line(2, 21, 8, 16)
+        curve([(5, 16), (10, 6), (15, 15), (21, 5)])
+        dot(5, 16, 1.5)
+        dot(10, 6, 1.5)
+        dot(15, 15, 1.5)
+        dot(21, 5, 1.5)
+    elif shape == "curve_ref":
+        line(2, 20, 22, 20)
+        dot(6, 20, 1.6)
+        dot(12, 20, 1.6)
+        dot(18, 20, 1.6)
+        curve([(4, 8), (6, 20), (12, 20), (18, 20), (20, 8)])
+    elif shape == "helix":
+        for y in (4, 10, 16):
+            painter.drawEllipse(QPointF(12 * s, y * s), 8 * s, 3 * s)
+        line(4, 4, 4, 16)
+        line(20, 4, 20, 16)
+    # --- Surface --------------------------------------------------------
+    elif shape == "surface_sweep":
+        arc(2, 4, 14, 14, 270, 90)
+        arc(4, 7, 14, 14, 270, 90)
+        line(9, 4, 11, 7)
+        line(16, 11, 18, 14)
+        line(7, 4, 11, 4)
+    elif shape == "surface_loft":
+        arc(4, 2, 8, 5, 0, 180)
+        arc(2, 16, 20, 6, 0, 180)
+        line(4, 4.5, 2, 19)
+        line(12, 4.5, 12, 19)
+        line(12, 4.5, 22, 19)
+    elif shape == "surface_boundary":
+        path = QPainterPath()
+        path.moveTo(3 * s, 12 * s)
+        path.cubicTo(6 * s, 4 * s, 18 * s, 4 * s, 21 * s, 12 * s)
+        path.cubicTo(18 * s, 20 * s, 6 * s, 20 * s, 3 * s, 12 * s)
+        painter.drawPath(path)
+        curve([(6, 5), (8, 12), (6, 19)])
+        curve([(18, 5), (16, 12), (18, 19)])
+    elif shape == "surface_filled":
+        path = QPainterPath()
+        path.moveTo(4 * s, 16 * s)
+        path.cubicTo(2 * s, 8 * s, 8 * s, 3 * s, 14 * s, 5 * s)
+        path.cubicTo(21 * s, 6 * s, 22 * s, 14 * s, 18 * s, 19 * s)
+        path.cubicTo(13 * s, 22 * s, 6 * s, 21 * s, 4 * s, 16 * s)
+        painter.drawPath(path)
+        line(7, 16, 14, 9)
+        line(9, 19, 18, 10)
+        line(13, 20, 20, 13)
+    elif shape == "surface_radiate":
+        arc(3, 10, 18, 8, 0, 180)
+        for x in (3, 7, 11, 15, 19):
+            line(x, 14, x - 2, 21)
+    elif shape == "surface_untrim":
+        arc(3, 10, 18, 10, 0, 180)
+        arrow(10, 10, 7, 3)
+        arrow(14, 10, 17, 3)
+    elif shape == "surface_delete_hole":
+        arc(3, 10, 18, 10, 0, 180)
+        ring(12, 10, 3)
+        arrow(12, 3, 12, 7)
+    # --- Sheet metal ----------------------------------------------------
+    elif shape == "base_flange":
+        box(2, 8, 20, 7, 0.6)
+        box(9, 15, 6, 6, 0.6)
+        spot(6, 12, 1.0)
+        spot(18, 12, 1.0)
+    elif shape == "convert_sheet":
+        box(3, 4, 18, 10, 0.6)
+        arrow(12, 15, 12, 19)
+        line(2, 21, 22, 21)
+        line(2, 22, 22, 22)
+    elif shape == "edge_flange":
+        box(2, 14, 13, 5, 0.6)
+        box(14, 4, 6, 15, 0.6)
+        arc(11, 11, 7, 7, 180, 90)
+    elif shape == "miter_flange":
+        box(2, 15, 12, 5, 0.6)
+        box(13, 2, 5, 13, 0.6)
+        line(14, 14, 18, 10)
+    elif shape == "swept_flange":
+        arc(4, 2, 18, 18, 20, 140)
+        arc(4, 7, 18, 18, 20, 140)
+        line(21.5, 7.9, 21.5, 12.9)
+        line(4.5, 7.9, 4.5, 12.9)
+        arrow(12, 15, 12, 10)
+    elif shape == "sketched_bend":
+        box(2, 11, 20, 5, 0.6)
+        dash(12, 11, 12, 16)
+        arrow(12, 8, 12, 3)
+        line(16, 11, 20, 7)
+        line(16, 16, 20, 12)
+        line(20, 7, 20, 3)
+        line(20, 12, 20, 8)
+    elif shape == "cross_break":
+        box(2, 9, 20, 6, 0.6)
+        line(2, 9, 22, 15)
+        line(22, 9, 2, 15)
+    elif shape == "lofted_bends":
+        box(8, 2, 8, 4, 0.6)
+        box(3, 17, 18, 5, 0.6)
+        curve([(8, 6), (2, 12), (3, 17)])
+        curve([(16, 6), (22, 12), (21, 17)])
+    elif shape == "forming_tool":
+        box(2, 12, 20, 6, 0.6)
+        arc(8, 7, 8, 8, 0, 180)
+        line(8, 11, 8, 7)
+        line(16, 11, 16, 7)
+        arrow(12, 2, 12, 6)
+    elif shape == "sheet_gusset":
+        line(2, 21, 14, 21)
+        line(2, 17, 14, 17)
+        line(2, 21, 2, 5)
+        line(6, 21, 6, 5)
+        triangle([(6, 17), (14, 17), (6, 7)])
+    elif shape == "tab_slot":
+        box(2, 7, 12, 10, 0.6)
+        box(14, 10, 6, 4, 0.6)
+        line(20, 10, 22, 10)
+        line(20, 14, 22, 14)
+        arrow(10, 12, 14, 12)
+    elif shape == "closed_corner":
+        box(2, 14, 12, 6, 0.6)
+        box(14, 2, 6, 12, 0.6)
+        line(11, 11, 15, 15)
+        dot(13, 13, 1.6)
+    elif shape == "corner_relief":
+        line(2, 15, 12, 15)
+        line(12, 15, 12, 4)
+        line(2, 20, 12, 20)
+        line(12, 20, 12, 9)
+        ring(14, 14, 2.5)
+    elif shape == "rip_bends":
+        box(2, 9, 20, 6, 0.6)
+        line(11, 9, 11, 15)
+        line(13, 9, 13, 15)
+        arrow(8, 3, 8, 7)
+        arrow(16, 3, 16, 7)
+    # --- Weldments ------------------------------------------------------
+    elif shape == "structural_member":
+        line(8, 3, 8, 21)
+        line(16, 3, 16, 21)
+        line(8, 3, 16, 3)
+        line(8, 21, 16, 21)
+        line(8, 9, 16, 9)
+        line(8, 15, 16, 15)
+    elif shape == "structure_system":
+        line(4, 21, 4, 3)
+        line(20, 21, 20, 3)
+        line(4, 3, 20, 3)
+        line(4, 21, 20, 21)
+        line(4, 3, 20, 21)
+    elif shape == "trim_extend":
+        line(2, 16, 10, 16)
+        line(10, 16, 10, 4)
+        line(2, 20, 10, 20)
+        line(10, 16, 18, 8)
+        dash(10, 20, 18, 12)
+        line(10, 4, 18, 4)
+    elif shape == "end_cap":
+        line(4, 8, 10, 8)
+        line(4, 16, 10, 16)
+        box(11, 5, 6, 14, 0.6)
+        line(4, 16, 11, 16)
+    elif shape == "weld_bead":
+        line(3, 20, 3, 7)
+        line(3, 7, 20, 7)
+        for x in (6, 10, 14, 18):
+            triangle([(x, 7), (x + 3, 7), (x + 1.5, 4)])
+    elif shape == "cut_list":
+        box(3, 3, 18, 16, 0.6)
+        line(3, 7.5, 21, 7.5)
+        line(3, 12, 21, 12)
+        line(3, 16.5, 21, 16.5)
+        line(9, 3, 9, 19)
+        line(6, 9, 6, 11)
+        line(6, 9, 8, 9)
+        line(6, 11, 8, 11)
+        line(8, 9, 8, 11)
+    # --- Mold -----------------------------------------------------------
+    elif shape == "draft_analysis":
+        triangle([(6, 4), (18, 4), (21, 20), (3, 20)])
+        ring(16, 10, 4)
+        line(19, 13, 22, 17)
+    elif shape == "undercut":
+        box(3, 6, 18, 14, 0.6)
+        line(3, 13, 8, 13)
+        line(8, 13, 8, 18)
+        line(3, 18, 8, 18)
+        arrow(13, 16, 7, 16)
+    elif shape == "parting_lines":
+        line(3, 4, 21, 4)
+        line(3, 20, 21, 20)
+        line(3, 4, 3, 20)
+        line(21, 4, 21, 20)
+        line(3, 12, 8, 12)
+        curve([(8, 12), (12, 9), (16, 15), (21, 12)])
+    elif shape == "shut_off":
+        line(2, 5, 22, 5)
+        line(2, 19, 22, 19)
+        line(2, 5, 2, 19)
+        line(22, 5, 22, 19)
+        line(2, 12, 6, 9)
+        line(6, 9, 10, 14)
+        line(10, 14, 14, 9)
+        line(14, 9, 18, 14)
+        line(18, 14, 22, 12)
+    elif shape == "parting_surface":
+        box(5, 8, 14, 12, 0.6)
+        line(1, 14, 23, 14)
+        line(1, 14, 5, 14)
+        line(19, 14, 23, 14)
+    elif shape == "tooling_split":
+        box(3, 3, 18, 7, 0.6)
+        box(3, 12, 18, 8, 0.6)
+        line(3, 10, 21, 10)
+        arrow(12, 1, 12, 6)
+        arrow(12, 21, 12, 16)
+    # --- Assembly -------------------------------------------------------
+    elif shape == "insert_component":
+        box(8, 2, 8, 6, 0.7)
+        line(4, 11, 4, 20)
+        line(20, 11, 20, 20)
+        line(4, 20, 20, 20)
+        arrow(12, 9, 12, 14)
+    elif shape == "mate_standard":
+        box(2, 7, 8, 10)
+        box(14, 7, 8, 10)
+        line(10, 12, 14, 12)
+        dot(12, 12, 1.6)
+    elif shape == "mate_advanced":
+        line(5, 19, 12, 9)
+        line(12, 9, 19, 16)
+        arc(8, 5, 10, 9, 300, 60)
+        dot(12, 9, 1.8)
+    elif shape == "mate_mechanical":
+        ring(8, 13, 5)
+        for x, y, ox, oy in ((13, 13, 15, 13), (8, 8, 8, 6),
+                             (3, 13, 1, 13), (8, 18, 8, 20)):
+            line(x, y, ox, oy)
+        ring(17, 12, 4)
+        for x, y, ox, oy in ((19.8, 9.2, 20.9, 8.1), (14.2, 9.2, 13.1, 8.1),
+                             (14.2, 14.8, 13.1, 15.9), (19.8, 14.8, 20.9, 15.9)):
+            line(x, y, ox, oy)
+    elif shape == "mate_magnetic":
+        arc(4, 3, 16, 16, 0, 180)
+        line(4, 11, 4, 18)
+        line(20, 11, 20, 18)
+        line(2, 18, 6, 18)
+        line(18, 18, 22, 18)
+        box(8, 20, 8, 3, 0.4)
+    elif shape == "assembly_features":
+        box(3, 6, 18, 13, 0.6)
+        ring(8, 13, 2.5)
+        ring(14, 13, 2.5)
+        line(4, 3, 6, 6)
+        line(6, 3, 8, 6)
+        line(8, 3, 10, 6)
+    elif shape == "component_pattern":
+        for x in (2, 9, 16):
+            box(x, 8, 6, 8, 0.6)
+        arrow(2, 4, 22, 4)
+    elif shape == "clearance":
+        box(2, 5, 7, 14)
+        box(15, 5, 7, 14)
+        arrow_both(9, 12, 15, 12)
+    elif shape == "hole_alignment":
+        box(2, 4, 20, 5)
+        box(2, 15, 20, 5)
+        ring(8, 6.5, 2.2)
+        ring(13, 17.5, 2.2)
+        dash(8, 1, 13, 22)
+    elif shape == "collision":
+        box(2, 8, 8, 8)
+        box(14, 8, 8, 8)
+        for dx, dy in ((0, -2.5), (0, 2.5), (-2.5, 0), (2.5, 0),
+                       (1.8, -1.8), (-1.8, 1.8), (1.8, 1.8), (-1.8, -1.8)):
+            line(12 + dx * 0.4, 12 + dy * 0.4,
+                 12 + dx, 12 + dy)
+    elif shape == "exploded_view":
+        box(3, 3, 9, 7, 0.6)
+        box(12, 14, 9, 7, 0.6)
+        dash(7.5, 11, 7.5, 14)
+        dash(16.5, 11, 16.5, 14)
+        arrow(12, 12, 12, 9)
+    elif shape == "large_review":
+        box(3, 2, 12, 16, 0.6)
+        line(15, 2, 11, 6)
+        line(11, 6, 15, 6)
+        ring(17, 15, 4)
+        line(20, 18, 22, 21)
+    # --- Drawings -------------------------------------------------------
+    elif shape == "three_view":
+        box(2, 10, 8, 9, 0.5)
+        box(2, 2, 8, 6, 0.5)
+        box(12, 10, 8, 9, 0.5)
+    elif shape == "projected_view":
+        box(2, 8, 9, 9, 0.5)
+        box(14, 3, 7, 10, 0.5)
+        dash(11, 8, 14, 3)
+        dash(11, 17, 14, 13)
+    elif shape == "section_view":
+        box(3, 4, 18, 16, 0.5)
+        dash(1, 10, 23, 10)
+        for x in (5, 8, 11, 14, 17):
+            line(x, 10, x + 2, 16)
+    elif shape == "broken_section":
+        line(3, 4, 21, 4)
+        line(3, 4, 3, 20)
+        line(3, 20, 12, 20)
+        line(12, 20, 15, 17)
+        line(15, 17, 20, 18)
+        line(20, 18, 17, 13)
+        line(17, 13, 21, 11)
+        line(21, 11, 21, 4)
+        line(8, 20, 16, 11)
+        line(12, 20, 18, 13)
+        line(16, 19, 20, 15)
+        line(18, 16, 21, 13)
+    elif shape == "model_items":
+        box(4, 5, 12, 11, 0.5)
+        arrow_both(4, 20, 16, 20)
+        line(4, 16, 4, 21)
+        line(16, 16, 16, 21)
+        line(16, 10, 21, 10)
+        line(19, 7, 21, 10)
+    elif shape == "dimensioning":
+        box(5, 7, 9, 8, 0.5)
+        arrow_both(3, 20, 14, 20)
+        line(3, 15, 3, 21)
+        line(14, 15, 14, 21)
+        arrow_both(18, 5, 18, 15)
+        line(15, 5, 19, 5)
+        line(15, 15, 19, 15)
+    elif shape == "engineering_symbols":
+        line(2, 20, 22, 20)
+        line(9, 20, 9, 12)
+        triangle([(9, 12), (15, 12), (9, 6)])
+        line(15, 12, 20, 12)
+    elif shape == "tables_balloons":
+        box(3, 12, 18, 8, 0.5)
+        line(3, 16, 21, 16)
+        line(9, 12, 9, 20)
+        ring(11, 5, 4)
+        line(13, 8, 15, 12)
+    elif shape == "mbd":
+        box(4, 6, 11, 9, 0.5)
+        line(15, 7, 21, 7)
+        arrow(15, 7, 18, 7)
+        line(15, 10, 15, 13)
+        line(15, 13, 21, 13)
+        line(17, 16, 21, 16)
+    # --- Analysis -------------------------------------------------------
+    elif shape == "mass_measure":
+        line(12, 4, 12, 20)
+        line(4, 7, 20, 7)
+        line(4, 7, 4, 10)
+        line(20, 7, 20, 10)
+        arc(1, 10, 6, 3, 180, 180)
+        arc(17, 10, 6, 3, 180, 180)
+        line(9, 20, 15, 20)
+    elif shape == "curvature":
+        arc(2, 4, 20, 18, 0, 180)
+        line(6, 11.5, 6, 21)
+        line(10, 5, 10, 22)
+        line(14, 5, 14, 22)
+        line(18, 11.5, 18, 21)
+    elif shape == "dfm":
+        box(2, 5, 10, 10, 0.5)
+        triangle([(12, 4), (21, 9), (12, 14)])
+        dot(13.5, 8, 1.2)
+        line(12, 9, 17, 14)
+    elif shape == "configurations":
+        box(2, 3, 20, 16, 0.5)
+        line(2, 8, 22, 8)
+        line(9, 3, 9, 19)
+        line(16, 3, 16, 19)
+        line(3, 12, 5, 14)
+        line(5, 14, 8, 9)
+        line(10, 12, 12, 14)
+        line(12, 14, 15, 9)
+        line(17, 12, 19, 14)
+        line(19, 14, 22, 9)
+    elif shape == "electrical":
+        box(3, 5, 6, 9, 0.5)
+        line(4, 5, 4, 2)
+        line(8, 5, 8, 2)
+        path = QPainterPath()
+        path.moveTo(9 * s, 9 * s)
+        path.cubicTo(14 * s, 9 * s, 12 * s, 19 * s, 20 * s, 17 * s)
+        painter.drawPath(path)
+        ring(20, 17, 2.5)
+    # --- Pictures of the older families, one branch each ----------------
+    elif shape == "analysis":
+        line(3, 21, 21, 21)
+        for x, top in ((5.0, 12.0), (9.5, 8.0), (14.0, 14.0), (18.0, 5.0)):
+            box(x, top, 3.0, 21.0 - top, 0.5)
+    elif shape == "cam":
+        box(4, 4, 16, 16)
+        box(8, 8, 8, 8, 0.6)
+        spot(12, 12, 1.8)
+        line(12, 12, 20, 4)
+    elif shape == "chamfer":
+        line(3, 21, 3, 9)
+        line(3, 9, 9, 3)
+        line(9, 3, 21, 3)
+        line(21, 3, 21, 21)
+        line(21, 21, 3, 21)
+        line(3, 9, 9, 3)
+    elif shape == "extrude":
+        box(4, 12, 10, 8)
+        line(9, 10, 9, 3)
+        triangle([(6.5, 6), (11.5, 6), (9, 2.5)])
+        spot(17, 17, 2.0)
+    elif shape == "file":
+        line(5, 3, 15, 3)
+        line(15, 3, 19, 7)
+        line(19, 7, 19, 21)
+        line(19, 21, 5, 21)
+        line(5, 21, 5, 3)
+        line(15, 3, 15, 7)
+        line(15, 7, 19, 7)
+    elif shape == "fillet":
+        line(3, 21, 3, 10)
+        arc(3, 3, 18, 18, 180, -90)
+        line(12, 3, 21, 3)
+        line(21, 12, 21, 21)
+    elif shape == "mirror":
+        box(3, 5, 7, 14)
+        box(14, 5, 7, 14)
+        line(12, 2.5, 12, 21.5)
+    elif shape == "pdm":
+        line(3, 7, 10, 7)
+        line(3, 7, 3, 19)
+        line(3, 19, 21, 19)
+        line(21, 19, 21, 11)
+        line(10, 7, 10, 11)
+        line(10, 11, 21, 11)
+        painter.drawEllipse(QPointF(16 * s, 8 * s), 3.0 * s, 3.0 * s)
+    elif shape == "shell":
+        box(3, 4, 18, 16)
+        box(7, 8, 10, 8)
+    elif shape == "cursor":
+        triangle([(7, 3), (7, 19), (11, 15), (14, 21), (17, 19), (14, 13), (19, 13)])
+    else:
+        _sw_paint_family(painter, shape, s)
+
+
+def sw_icon(label, side=24, color=None):
+    """The own picture of one tool: its own shape and its colour."""
+    cache_key = ("sw:" + label, side, color)
+    hit = CAD_ICON_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    shape, colour_index = sw_icon_plan().get(label, (None, 0))
+    if shape is None:
+        shape = sw_icon_family(label)
+    colour = color or SW_ICON_COLOUR_SET[colour_index % len(SW_ICON_COLOUR_SET)]
+    size = side * 2
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scale = size / 24.0
+    painter.setPen(QPen(QColor(colour), 1.6 * scale))
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    _sw_paint_shape(painter, shape, scale)
+    painter.end()
+    icon = QIcon(pix)
+    CAD_ICON_CACHE[cache_key] = icon
+    return icon
+
+
 def cad_icon(name, side=24, color="#d4d4d8"):
     """The icon for a 3D toolbar button.
 
     Uses the FreeCAD icon file when there is one, at 1x and 2x for sharp
     screens. Else it draws a simple line icon inside a 20 x 20 box.
     """
+    if isinstance(name, str) and name.startswith("sw:"):
+        # A SolidWorks tool has its own colour, so the grey is not passed on.
+        return sw_icon(name[3:], side)
     cache_key = (name, side, color)
     hit = CAD_ICON_CACHE.get(cache_key)
     if hit is not None:
@@ -10320,10 +13205,123 @@ class ObjectEditor3D(QMainWindow):
             label + " is not in this tab yet. Use Exact Solid for the true "
             "geometry, or Open in FreeCAD to run the full program.")
 
+    def _cad_actions(self):
+        """The FreeCAD buttons that do the work in this tab."""
+        return {
+            "Measure": self.measure_shape,
+            "Mass properties": self.mass_properties,
+            "Align to selection": self.fit_selection,
+            "Validate Sketch": self._show_sketch_info,
+            "Create SubShapeBinder": self.duplicate,
+            "Link": self.duplicate,
+            "Mirrored": lambda: self.pattern_shapes("mirror"),
+            "Linear Pattern": lambda: self.pattern_shapes("linear"),
+            "Polar Pattern": lambda: self.pattern_shapes("circular"),
+            "Circular Pattern": lambda: self.pattern_shapes("circular"),
+            "Point Pattern": lambda: self.pattern_shapes("grid"),
+            "MultiTransform": lambda: self.pattern_shapes("linear"),
+        }
+
+    def _sw_actions(self):
+        """The SolidWorks tools that do the work in this tab."""
+        return {
+            "Hole Wizard": lambda: self.hole_wizard("counterbore"),
+            "Advanced Hole": lambda: self.hole_wizard("countersink"),
+            "Linear Pattern": lambda: self.pattern_shapes("linear"),
+            "MultiTransform": lambda: self.pattern_shapes("linear"),
+            "Circular Pattern": lambda: self.pattern_shapes("circular"),
+            "Polar Pattern": lambda: self.pattern_shapes("circular"),
+            "Mirror": lambda: self.pattern_shapes("mirror"),
+            "Mirrored": lambda: self.pattern_shapes("mirror"),
+            "Point Pattern": lambda: self.pattern_shapes("grid"),
+            "Standard 3 View & Model View":
+                lambda: self.drawing_sheet_view("3view"),
+            "Projected & Auxiliary View":
+                lambda: self.drawing_sheet_view("projected"),
+            "Section & Aligned Section View":
+                lambda: self.drawing_sheet_view("section"),
+            "Detail View": lambda: self.drawing_sheet_view("detail"),
+            "Model Items": lambda: self.drawing_sheet_view("model"),
+            "Base Flange/Tab": self.sheet_metal_base,
+            "Edge Flange": self.sheet_metal_flange,
+            "Flatten": self.sheet_metal_flatten,
+            "Structural Member": self.strut_member,
+            "End Cap": self.strut_end_cap,
+            "Gusset": self.strut_gusset,
+            "Cut List Management": self.strut_cut_list,
+            "Tooling Split": self.mold_tooling_split,
+            "Core": self.mold_core,
+            "Parting Lines": self.mold_parting_line,
+            "SOLIDWORKS Simulation & Motion": self.simulation_static,
+            "SOLIDWORKS Flow Simulation": self.flow_pipe,
+            "SOLIDWORKS CAM, Plastics & Inspection": self.cam_profile,
+            "Visualize, Composer & PDM": self.pdm_check_in_action,
+            "Compare Documents": self.pdm_compare_action,
+            "Planar Surface": self.surface_planar_shape,
+            "Extruded Surface": self.surface_extruded_shape,
+            "Revolved Surface": self.surface_revolved_shape,
+            "Offset Surface": self.surface_offset_picked,
+            "Knit Surface": self.surface_knit_picked,
+            "Thicken": self.surface_thicken_picked,
+            "Scale": self.scale_shape,
+            "Combine": self.combine_shapes,
+            "Move/Copy Bodies": self.move_copy_body,
+            "Delete/Keep Body": self.delete_keep_body,
+            "Bounding Box": self.bounding_box,
+            "Center of Mass": self.center_of_mass,
+            "Centre of Mass": self.center_of_mass,
+            "Mass Properties & Measure": self.mass_properties,
+        }
+
     def _missing_button(self, label, icon):
-        """A FreeCAD button with no tool behind it here."""
-        return self._tool_button(label, lambda name=label: self._not_yet(name),
-                                 label + " (not in this tab yet)", icon=icon)
+        """A FreeCAD button: a real tool here, or the model goes to FreeCAD."""
+        action = self._cad_actions().get(label)
+        if action is not None:
+            return self._tool_button(label, action, label, icon=icon)
+        return self._tool_button(
+            label, lambda name=label: self._sw_handoff(name),
+            label + " (the model goes to FreeCAD)", icon=icon)
+
+    def _sw_handoff(self, label, description=""):
+        """Open the model in FreeCAD, which has the tool this tab lacks."""
+        gui = find_freecad_gui()
+        if not gui:
+            self.info.setText(
+                label + ": " + description + " This tool runs in FreeCAD, and "
+                "FreeCAD is not installed. Get it from freecad.org.")
+            return None
+        solid = build_solid_mesh(self.scene)
+        if solid is None or not len(solid):
+            self.info.setText(label + ": add a solid shape first, then press "
+                                     "it again.")
+            return None
+        folder = tempfile.mkdtemp(prefix="omp_freecad_model_")
+        path = os.path.join(folder, "model.stl")
+        write_stl_triangles(path, solid, label)
+        command = list(gui) if isinstance(gui, (list, tuple)) else [gui]
+        try:
+            subprocess.Popen(command + [path])
+        except Exception as exc:
+            self.info.setText("FreeCAD did not start: %s" % exc)
+            return None
+        self.info.setText(
+            label + ": the model is open in FreeCAD, which has this tool. "
+            "This tab has no engine for it.")
+        return path
+
+    def _sw_tool(self, label, description):
+        """A tool this tab has no engine for: the model goes to FreeCAD."""
+        return self._sw_handoff(label, description)
+
+    def _sw_button(self, label, description):
+        """A SolidWorks tool button: a real tool where this tab has one."""
+        action = self._sw_actions().get(label)
+        if action is not None:
+            return self._tool_button(label, action, description,
+                                     icon="sw:" + label)
+        return self._tool_button(
+            label, lambda: self._sw_tool(label, description),
+            description, icon="sw:" + label)
 
     def _toolbar_separator(self):
         line = QFrame()
@@ -10431,8 +13429,30 @@ class ObjectEditor3D(QMainWindow):
                                     ("Torus", "torus"))]
         return self._menu_button(label, icon, items)
 
+    def _sw_module_bars(self, workbench):
+        """The SolidWorks bars of one module: one bar for each category.
+
+        The lines are made by _pack_toolbars, which fills them as a hand-made
+        layout does.
+        """
+        groups = SOLIDWORKS_BY_WORKBENCH.get(workbench)
+        if groups is None:
+            return []
+        made = []
+        for title, tools in groups:
+            widgets = [self._sw_button(tool, text) for tool, text in tools
+                       if tool not in SOLIDWORKS_HAVE]
+            if widgets:
+                made.append(self._toolbar_group(title, widgets))
+        for bar in made:
+            self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
+        return made
+
     def _build_workbench_toolbars(self, workbench):
         """The tools of one workbench, named as in FreeCAD."""
+        groups = SOLIDWORKS_BY_WORKBENCH.get(workbench)
+        if groups is not None:
+            return self._sw_module_bars(workbench)
         bars = []
 
         if workbench == "Part Design":
@@ -10532,6 +13552,9 @@ class ObjectEditor3D(QMainWindow):
                         [self._tool_button("Close Sketch", self._open_tasks,
                                            "Open the sketch numbers",
                                            icon="close")])]
+            # The SolidWorks sketching tools sit in this workbench too, so one
+            # entry of the box holds both sets of bars.
+            bars.extend(self._sw_module_bars("SW Sketching"))
         else:
             cut = self._tool_button(
                 "Cut", self.combine_shapes,
@@ -10661,6 +13684,58 @@ class ObjectEditor3D(QMainWindow):
         for workbench, bars in self.workbench_toolbars.items():
             for bar in bars:
                 bar.setVisible(workbench == name)
+        self._pack_toolbars()
+
+    def _top_bars(self):
+        """The bars of the top toolbar area, in their order."""
+        area = Qt.ToolBarArea.TopToolBarArea
+        return [bar for bar in self.toolbar_rows
+                if bar.isVisible() and not bar.isFloating()
+                and self.toolBarArea(bar) == area]
+
+    def _pack_toolbars(self):
+        """Fill the toolbar rows the way a layout made by hand does.
+
+        A row holds bars until the next one would not fit, then a new row
+        starts. FreeCAD fills its rows the same way. A row that is filled in
+        this way does not squeeze its bars, so no button hides in the chevron
+        menu at the end of a row.
+        """
+        if getattr(self, "_packing", False):
+            return
+        self._packing = True
+        try:
+            area = Qt.ToolBarArea.TopToolBarArea
+            bars = self._top_bars()
+            if not bars:
+                return
+            # The same bars at the same width need no second pass: a pass that
+            # changes the rows can resize the window and ask for another one.
+            key = (self.current_workbench, self.width(),
+                   tuple((bar.windowTitle(), bar.sizeHint().width())
+                         for bar in bars))
+            if key == getattr(self, "_pack_key", None):
+                return
+            self._pack_key = key
+            room = max(160, self.width() - 24)
+            used = 0
+            for bar in bars:
+                self.removeToolBarBreak(bar)
+                width = bar.sizeHint().width()
+                if used and used + width > room:
+                    # The bar does not fit: it starts a new row.
+                    self.addToolBarBreak(area)
+                    used = width
+                else:
+                    used += width
+                self.addToolBar(area, bar)
+        finally:
+            self._packing = False
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not getattr(self, "_packing", False):
+            QTimer.singleShot(0, self._pack_toolbars)
 
     def _show_tasks(self):
         """Show the Tasks tab, as FreeCAD does when a tool needs it."""
@@ -11009,6 +14084,35 @@ class ObjectEditor3D(QMainWindow):
         feature_row.addWidget(self._tool_button("Rebuild", self._rebuild_feature))
         column.addWidget(feature_box)
 
+        pattern_box = QGroupBox("Pattern")
+        pattern_form = QGridLayout(pattern_box)
+        pattern_form.setSpacing(3)
+        self.sw_copies = QSpinBox()
+        self.sw_copies.setRange(1, 50)
+        self.sw_copies.setValue(3)
+        self.sw_copies.setToolTip("How many copies a pattern makes")
+        self.sw_spacing = QDoubleSpinBox()
+        self.sw_spacing.setRange(0.5, 300.0)
+        self.sw_spacing.setDecimals(1)
+        self.sw_spacing.setValue(5.0)
+        self.sw_spacing.setToolTip("The distance between two copies, in mm")
+        self.sw_angle_step = QDoubleSpinBox()
+        self.sw_angle_step.setRange(1.0, 180.0)
+        self.sw_angle_step.setDecimals(1)
+        self.sw_angle_step.setValue(45.0)
+        self.sw_angle_step.setToolTip("The angle between two copies, in degrees")
+        for spin in (self.sw_spacing, self.sw_angle_step):
+            spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            spin.setMinimumWidth(62)
+        for number, (text, widget) in enumerate((
+                ("Copies", self.sw_copies), ("Spacing", self.sw_spacing),
+                ("Step", self.sw_angle_step))):
+            tag = QLabel(text)
+            tag.setStyleSheet("color: #a1a1aa;")
+            pattern_form.addWidget(tag, number, 0)
+            pattern_form.addWidget(widget, number, 1)
+        column.addWidget(pattern_box)
+
         tasks_box = QGroupBox("Sketch Constraints")
         tasks_column = QVBoxLayout(tasks_box)
         self.sketch_info = QLabel("No sketch yet. Press Create Sketch.")
@@ -11200,6 +14304,789 @@ class ObjectEditor3D(QMainWindow):
                           % (obj.name, self._fmt_mm(obj.size[0]),
                              self._fmt_mm(obj.size[1]),
                              self._fmt_mm(obj.size[2]), len(obj.mesh)))
+
+    # --- the tools that work on this model --------------------------------
+    def _picked_shapes(self):
+        """The picked shapes, or the current one when nothing is picked."""
+        picks = []
+        for kind, value in self.selected_rows():
+            if kind == "object" and 0 <= value < len(self.scene.objects):
+                picks.append(self.scene.objects[value])
+        if not picks:
+            obj = self.scene.current()
+            if obj is not None:
+                picks = [obj]
+        return picks
+
+    def _add_copy(self, obj, pos, rot_z=0.0):
+        """One more copy of a shape, with its own place."""
+        clone = Obj3D.from_dict(obj.to_dict())
+        clone.name = self.scene.next_name(obj.kind.capitalize())
+        clone.pos = [float(pos[0]), float(pos[1]), float(pos[2])]
+        clone.rot = [float(obj.rot[0]), float(obj.rot[1]),
+                     float(obj.rot[2]) + float(rot_z)]
+        self.scene.objects.append(clone)
+        return clone
+
+    def pattern_shapes(self, mode):
+        """Repeat the picked shapes: linear, circular, mirror or grid."""
+        picks = self._picked_shapes()
+        if not picks:
+            self.info.setText("Pick a shape to repeat first.")
+            return
+        copies = max(1, int(self.sw_copies.value()))
+        step = float(self.sw_spacing.value())
+        angle = float(self.sw_angle_step.value())
+        self.scene.begin()
+        made = 0
+        for obj in picks:
+            for number in range(1, copies + 1):
+                if mode == "mirror":
+                    if number > 1:
+                        break
+                    pos = [-obj.pos[0], obj.pos[1], obj.pos[2]]
+                    self._add_copy(obj, pos, -2.0 * obj.rot[2])
+                elif mode == "circular":
+                    turn = np.radians(angle * number)
+                    radius = float(np.hypot(obj.pos[0], obj.pos[1]))
+                    heading = float(np.arctan2(obj.pos[1], obj.pos[0])) + turn
+                    pos = [radius * np.cos(heading), radius * np.sin(heading),
+                           obj.pos[2]]
+                    self._add_copy(obj, pos, angle * number)
+                elif mode == "grid":
+                    corner = [(0, 0), (1, 0), (1, 1), (0, 1)][number % 4]
+                    rows = number // 2
+                    pos = [obj.pos[0] + step * (corner[0] - 0.5) * 2.0,
+                           obj.pos[1] + step * (rows + corner[1] - 0.5) * 2.0,
+                           obj.pos[2]]
+                    self._add_copy(obj, pos)
+                else:
+                    pos = [obj.pos[0] + step * number, obj.pos[1], obj.pos[2]]
+                    self._add_copy(obj, pos)
+                made += 1
+        if not made:
+            return
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("Pattern (%s): %d copies from %d shape(s)."
+                          % (mode, made, len(picks)))
+
+    def scale_shape(self):
+        """Make the picked shape larger or smaller by a factor."""
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick a shape to scale first.")
+            return
+        factor, ok = QInputDialog.getDouble(self, "Scale", "Factor:", 1.5,
+                                            0.05, 20.0, 2)
+        if not ok:
+            return
+        self.scene.begin()
+        obj.size = [max(0.05, float(v) * float(factor)) for v in obj.size]
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("%s scaled by %g: %s x %s x %s."
+                          % (obj.name, factor, self._fmt_mm(obj.size[0]),
+                             self._fmt_mm(obj.size[1]), self._fmt_mm(obj.size[2])))
+
+    def move_copy_body(self):
+        """Copy the picked shape, moved along X."""
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick a shape to move or copy first.")
+            return
+        offset, ok = QInputDialog.getDouble(self, "Move / Copy Bodies",
+                                           "Offset along X (mm):", 20.0,
+                                           -500.0, 500.0, 1)
+        if not ok:
+            return
+        self.scene.begin()
+        clone = self._add_copy(obj, [obj.pos[0] + offset, obj.pos[1], obj.pos[2]])
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("%s copied to X = %s."
+                          % (clone.name, self._fmt_mm(clone.pos[0])))
+
+    def delete_keep_body(self):
+        """Remove the picked shape, as Delete/Keep Body does."""
+        if self.scene.current() is None:
+            self.info.setText("Pick a shape to remove first.")
+            return
+        name = self.scene.current().name
+        self.delete()
+        self.info.setText("%s removed from the tree." % name)
+
+    def hole_wizard(self, kind="counterbore"):
+        """Put a standard hole through the picked shape."""
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick the shape the hole goes into first.")
+            return
+        diameter, ok = QInputDialog.getDouble(self, "Hole Wizard",
+                                              "Hole diameter (mm):", 8.0,
+                                              1.0, 200.0, 1)
+        if not ok:
+            return
+        depth = max(2.0, float(obj.size[2]) * 1.2)
+        self.scene.begin()
+        hole = Obj3D("cylinder", self.scene.next_name(kind.capitalize() + " Hole"))
+        hole.size = [diameter, diameter, depth]
+        hole.pos = [obj.pos[0], obj.pos[1], obj.pos[2]]
+        hole.hole = True
+        self.scene.objects.append(hole)
+        if kind in ("counterbore", "countersink"):
+            head = Obj3D("cylinder" if kind == "counterbore" else "cone",
+                         self.scene.next_name(kind.capitalize() + " Head"))
+            head.size = [diameter * 2.0, diameter * 2.0,
+                         max(1.0, diameter * 0.6)]
+            head.pos = [obj.pos[0], obj.pos[1], obj.pos[2] + depth * 0.5]
+            head.hole = True
+            self.scene.objects.append(head)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("A %s hole of %s is in the tree. Press Boolean to cut "
+                          "it out of the solid."
+                          % (kind, self._fmt_mm(diameter)))
+
+    def measure_shape(self):
+        """Report the size of a shape, or the distance between two."""
+        picks = self._picked_shapes()
+        if not picks:
+            self.info.setText("Pick a shape to measure first.")
+            return
+        if len(picks) >= 2:
+            first, second = picks[0], picks[1]
+            span = np.subtract(second.pos, first.pos)
+            self.info.setText("Distance from %s to %s: %s"
+                              % (first.name, second.name,
+                                 self._fmt_mm(float(np.linalg.norm(span)))))
+            return
+        obj = picks[0]
+        self.info.setText("%s: %s x %s x %s at X %s, Y %s, Z %s"
+                          % (obj.name, self._fmt_mm(obj.size[0]),
+                             self._fmt_mm(obj.size[1]), self._fmt_mm(obj.size[2]),
+                             self._fmt_mm(obj.pos[0]), self._fmt_mm(obj.pos[1]),
+                             self._fmt_mm(obj.pos[2])))
+
+    def mass_properties(self):
+        """Report volume, area, centre and box of the picked shape."""
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick a shape first.")
+            return
+        volume = None
+        area = None
+        if obj.kind == "mesh" and obj.mesh is not None and len(obj.mesh):
+            volume = mesh_volume(obj.mesh)
+            area = mesh_area(obj.mesh)
+        else:
+            try:
+                volume = feature_volume(obj)
+            except Exception:
+                volume = None
+            area = shape_area(obj)
+        low, high = object_bounds(obj)
+        centre = (np.asarray(low) + np.asarray(high)) * 0.5
+        parts = [obj.name]
+        if volume is not None:
+            parts.append("volume %.1f mm3" % volume)
+        if area:
+            parts.append("area %.1f mm2" % area)
+        parts.append("centre (%.1f, %.1f, %.1f)" % tuple(centre))
+        parts.append("box %s x %s x %s" % (self._fmt_mm(high[0] - low[0]),
+                                           self._fmt_mm(high[1] - low[1]),
+                                           self._fmt_mm(high[2] - low[2])))
+        self.info.setText(", ".join(parts))
+
+    def bounding_box(self):
+        """Put a box around the picked shape."""
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick a shape first.")
+            return
+        low, high = object_bounds(obj)
+        self.scene.begin()
+        box = Obj3D("box", self.scene.next_name("Bounding Box"))
+        box.size = [max(0.1, float(high[i] - low[i])) for i in range(3)]
+        box.pos = [float(low[i] + high[i]) * 0.5 for i in range(3)]
+        box.color = "#a3e635"
+        self.scene.objects.append(box)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("%s: box %s x %s x %s."
+                          % (obj.name, self._fmt_mm(box.size[0]),
+                             self._fmt_mm(box.size[1]), self._fmt_mm(box.size[2])))
+
+    def center_of_mass(self):
+        """Put a small marker at the centre of the picked shape."""
+        obj = self.scene.current()
+        if obj is None:
+            self.info.setText("Pick a shape first.")
+            return
+        low, high = object_bounds(obj)
+        centre = (np.asarray(low) + np.asarray(high)) * 0.5
+        self.scene.begin()
+        marker = Obj3D("sphere", self.scene.next_name("Centre of Mass"))
+        marker.size = [2.0, 2.0, 2.0]
+        marker.pos = [float(centre[0]), float(centre[1]), float(centre[2])]
+        marker.color = "#f87171"
+        self.scene.objects.append(marker)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("Centre of %s: (%.1f, %.1f, %.1f)."
+                          % (obj.name, centre[0], centre[1], centre[2]))
+
+    # --- the surface engine ----------------------------------------------
+    def _add_surface(self, label, triangles):
+        """Put one surface body in the scene."""
+        if triangles is None or not len(triangles):
+            self.info.setText(label + " made no surface. Add a shape first.")
+            return None
+        array = np.asarray(triangles, dtype=float).reshape(-1, 3, 3)
+        low = array.reshape(-1, 3).min(axis=0)
+        high = array.reshape(-1, 3).max(axis=0)
+        centre = (low + high) * 0.5
+        self.scene.begin()
+        obj = Obj3D("mesh", self.scene.next_name(label))
+        obj.mesh = array - centre
+        obj.pos = [float(v) for v in centre]
+        obj.size = [max(0.1, float(high[i] - low[i])) for i in range(3)]
+        obj.color = "#7dd3fc"
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("%s: %d triangles, %s x %s x %s."
+                          % (obj.name, len(obj.mesh), self._fmt_mm(obj.size[0]),
+                             self._fmt_mm(obj.size[1]), self._fmt_mm(obj.size[2])))
+        return obj
+
+    def _sketch_numbers(self):
+        """The plane, the outline and the sizes of the Sketch box."""
+        return (self.sketch_plane.currentData(), self.sketch_shape.currentData(),
+                float(self.sketch_w.value()), float(self.sketch_h.value()),
+                float(self.sketch_d.value()))
+
+    def surface_planar_shape(self):
+        """A flat surface body from the Sketch box."""
+        plane, shape, width, height, _depth = self._sketch_numbers()
+        return self._add_surface("Planar Surface",
+                                 surface_planar(shape, width, height, plane))
+
+    def surface_extruded_shape(self):
+        """An open surface wall from the Sketch box."""
+        plane, shape, width, height, depth = self._sketch_numbers()
+        return self._add_surface("Extruded Surface",
+                                 surface_extruded(shape, width, height, depth,
+                                                  plane))
+
+    def surface_revolved_shape(self):
+        """A tube of revolution from the Sketch box."""
+        _plane, _shape, width, height, _depth = self._sketch_numbers()
+        return self._add_surface("Revolved Surface",
+                                 surface_revolved(width, height))
+
+    def _picked_surfaces(self):
+        """The picked surface bodies."""
+        return [obj for obj in self._picked_shapes()
+                if obj.kind == "mesh" and obj.mesh is not None and len(obj.mesh)]
+
+    def _surface_mesh(self, obj):
+        return np.asarray(obj.mesh, dtype=float) + np.asarray(obj.pos, dtype=float)
+
+    def surface_offset_picked(self):
+        """Copy a surface at a distance, along its normals."""
+        picks = self._picked_surfaces()
+        if not picks:
+            self.info.setText("Pick a surface first.")
+            return None
+        distance, ok = QInputDialog.getDouble(self, "Offset Surface",
+                                              "Distance (mm):", 2.0,
+                                              -200.0, 200.0, 1)
+        if not ok:
+            return None
+        return self._add_surface("Offset Surface",
+                                 surface_offset(self._surface_mesh(picks[0]),
+                                                distance))
+
+    def surface_knit_picked(self):
+        """Join two or more surfaces into one body."""
+        picks = self._picked_surfaces()
+        if len(picks) < 2:
+            self.info.setText("Pick two or more surfaces to knit.")
+            return None
+        parts = [self._surface_mesh(obj) for obj in picks]
+        return self._add_surface("Knit Surface", np.concatenate(parts))
+
+    def surface_thicken_picked(self):
+        """Give a surface body a wall, as a solid."""
+        picks = self._picked_surfaces()
+        if not picks:
+            self.info.setText("Pick a surface first.")
+            return None
+        wall, ok = QInputDialog.getDouble(self, "Thicken",
+                                         "Wall thickness (mm):", 2.0,
+                                         0.1, 200.0, 1)
+        if not ok:
+            return None
+        made = self._add_surface("Thickened Body",
+                                 surface_thicken(self._surface_mesh(picks[0]),
+                                                 wall))
+        if made is not None:
+            self.info.setText("Thickened to a solid: %d triangles, volume %.1f "
+                              "mm3."
+                              % (len(made.mesh), mesh_volume(made.mesh)))
+        return made
+
+    # --- the engineering engines -----------------------------------------
+    def _solve_option(self, title, description):
+        """Offer a real solve in FreeCAD, after an estimate."""
+        try:
+            answer = QMessageBox.question(
+                self, title + ": solve too?",
+                "The numbers above are an estimate.\n\n"
+                "Do you want a real solve now? The model opens in FreeCAD, "
+                "which has " + description + ".",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+        except Exception:
+            return None
+        if answer == QMessageBox.StandardButton.Yes:
+            return self._sw_handoff(title, description)
+        return None
+
+    def _engine_message(self, title, text):
+        """Show an engine report and keep a copy on the disk."""
+        self.info.setText("%s: %s" % (title, text.splitlines()[0][:110]))
+        path = engine_file(title, text)
+        try:
+            QMessageBox.information(self, title, text[:2500])
+        except Exception:
+            pass
+        return path
+
+    def _add_box(self, label, size, pos, color="#cbd5e1"):
+        """One more box body in the scene."""
+        self.scene.begin()
+        obj = Obj3D("box", self.scene.next_name(label))
+        obj.size = [max(0.1, float(v)) for v in size]
+        obj.pos = [float(v) for v in pos]
+        obj.color = color
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        return obj
+
+    def _solid_pick(self):
+        """The picked body, or the current one."""
+        picks = self._picked_shapes()
+        return picks[0] if picks else None
+
+    # --- drawings --------------------------------------------------------
+    def drawing_sheet_view(self, mode="3view"):
+        """A sheet with the views of the model."""
+        tris = scene_triangles(self.scene)
+        if not len(tris):
+            self.info.setText("Add a solid body first, then press this button.")
+            return None
+        titles = {"3view": "Standard 3 View", "section": "Section View",
+                  "detail": "Detail View", "projected": "Projected View",
+                  "model": "Model Items"}
+        title = titles.get(mode, "Drawing")
+        path, summary = drawing_sheet(tris, title, mode)
+        self.info.setText("%s: %s, saved to %s" % (title, summary, path))
+        window = self.window()
+        try:
+            # A headless run has no window to show the sheet in.
+            if (QApplication.platformName() != "offscreen"
+                    and hasattr(window, "open_path")):
+                window.open_path(path)
+        except Exception:
+            pass
+        return path
+
+    # --- sheet metal -----------------------------------------------------
+    def sheet_metal_base(self):
+        """A flat plate, as the first sheet metal body."""
+        thickness, ok = QInputDialog.getDouble(self, "Base Flange/Tab",
+                                              "Thickness (mm):", 2.0,
+                                              0.1, 50.0, 1)
+        if not ok:
+            return None
+        _plane, _shape, width, height, _depth = self._sketch_numbers()
+        plate = self._add_box("Base Flange", [width, height, thickness],
+                              [0.0, 0.0, thickness * 0.5], "#e2e8f0")
+        self._engine_message(
+            "Sheet Metal",
+            "Base flange: %.1f x %.1f x %.1f mm.\n\n"
+            "Press Edge Flange to bend a wall up from it, then Flatten to see "
+            "the flat pattern." % (width, height, thickness))
+        return plate
+
+    def sheet_metal_flange(self):
+        """A wall bent up from the plate."""
+        plate = self._solid_pick()
+        if plate is None or plate.kind != "box":
+            self.info.setText("Pick the flat plate first.")
+            return None
+        height, ok = QInputDialog.getDouble(self, "Edge Flange",
+                                           "Flange height (mm):", 20.0,
+                                           0.5, 2000.0, 1)
+        if not ok:
+            return None
+        thickness = float(plate.size[2])
+        wall = self._add_box(
+            "Edge Flange", [float(plate.size[0]), thickness, height],
+            [float(plate.pos[0]),
+             float(plate.pos[1]) + float(plate.size[1]) * 0.5 - thickness * 0.5,
+             float(plate.pos[2]) + height * 0.5], "#e2e8f0")
+        self.info.setText("Edge flange: %s x %.1f mm wall, %.1f mm thick. "
+                          "Press Flatten for the flat pattern."
+                          % (self._fmt_mm(plate.size[0]), height, thickness))
+        return wall
+
+    def sheet_metal_flatten(self):
+        """Unbend the picked sheet metal bodies into one flat plate."""
+        picks = [obj for obj in self._picked_shapes() if obj.kind == "box"]
+        if not picks:
+            self.info.setText("Pick the plate and the flanges first.")
+            return None
+        width = max(float(obj.size[0]) for obj in picks)
+        thickness = min(float(obj.size[2]) for obj in picks)
+        length = sum(float(obj.size[1]) + float(obj.size[2]) for obj in picks)
+        self.scene.begin()
+        for obj in picks:
+            obj.visible = False
+        self.scene.touch()
+        flat = self._add_box("Flat Pattern", [width, length, thickness],
+                             [0.0, 0.0, thickness * 0.5], "#a3e635")
+        self._engine_message(
+            "Flat Pattern",
+            "Flat pattern: %.1f x %.1f x %.1f mm from %d bodies.\n\n"
+            "The bend radius and the bend allowance are not in the number. "
+            "The flat length is the length of each wall and plate face, added "
+            "with no allowance." % (width, length, thickness, len(picks)))
+        return flat
+
+    # --- weldments -------------------------------------------------------
+    def strut_member(self):
+        """A square tube along X, as a structural member."""
+        _plane, _shape, _width, _height, depth = self._sketch_numbers()
+        profile, ok = QInputDialog.getDouble(self, "Structural Member",
+                                            "Profile size (mm):", 40.0,
+                                            2.0, 600.0, 1)
+        if not ok:
+            return None
+        member = self._add_box("Structural Member",
+                               [max(10.0, depth), profile, profile],
+                               [0.0, 0.0, profile * 0.5], "#94a3b8")
+        self._engine_message(
+            "Weldments",
+            "Structural member: %.1f mm long, %.1f x %.1f mm square tube.\n\n"
+            "Press End Cap for the closure plate and Gusset for the "
+            "reinforcement plate." % (max(10.0, depth), profile, profile))
+        return member
+
+    def strut_end_cap(self):
+        """A closure plate on the end of the member."""
+        member = self._solid_pick()
+        if member is None:
+            self.info.setText("Pick the structural member first.")
+            return None
+        plate = self._add_box(
+            "End Cap", [4.0, float(member.size[1]), float(member.size[2])],
+            [float(member.pos[0]) + float(member.size[0]) * 0.5 + 2.0,
+             float(member.pos[1]), float(member.pos[2])], "#64748b")
+        self.info.setText("End cap: 4 mm plate on the end of %s." % member.name)
+        return plate
+
+    def strut_gusset(self):
+        """A triangular reinforcement plate at the joint."""
+        member = self._solid_pick()
+        if member is None:
+            self.info.setText("Pick the structural member first.")
+            return None
+        side = float(member.size[1])
+        self.scene.begin()
+        obj = Obj3D("prism", self.scene.next_name("Gusset"))
+        obj.profile = [(0.0, 0.0), (side * 2.0, 0.0), (0.0, side * 2.0)]
+        obj.size = [side * 2.0, side * 2.0, 6.0]
+        obj.pos = [float(member.pos[0]) , float(member.pos[1]),
+                   float(member.pos[2])]
+        obj.color = "#64748b"
+        self.scene.objects.append(obj)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.selected_group = None
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("Gusset: %.1f mm triangle, 6 mm thick plate."
+                          % (side * 2.0))
+        return obj
+
+    def strut_cut_list(self):
+        """The cut list of the picked members."""
+        picks = [obj for obj in self._picked_shapes() if obj.kind == "box"]
+        if not picks:
+            self.info.setText("Pick the members first.")
+            return None
+        lengths = {}
+        for obj in picks:
+            key = round(float(obj.size[0]), 1)
+            lengths[key] = lengths.get(key, 0) + 1
+        text = ["Cut list (%d members)" % len(picks), ""]
+        for length in sorted(lengths, reverse=True):
+            text.append("%.1f mm  x %d" % (length, lengths[length]))
+        text.append("")
+        text.append("Total length: %.1f mm" % sum(float(obj.size[0])
+                                                  for obj in picks))
+        return self._engine_message("Cut List", "\n".join(text))
+
+    # --- mold ------------------------------------------------------------
+    def mold_tooling_split(self):
+        """A mold block with the part cut out of it."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick the part first.")
+            return None
+        margin = 10.0
+        size = [float(v) + margin * 2.0 for v in part.size]
+        block = self._add_box("Mold Block", size,
+                              [float(v) for v in part.pos], "#fca5a5")
+        self.scene.begin()
+        cavity = Obj3D.from_dict(part.to_dict())
+        cavity.name = self.scene.next_name("Cavity")
+        cavity.hole = True
+        cavity.color = "#f87171"
+        self.scene.objects.append(cavity)
+        self.scene.touch()
+        self.after_scene_change(True)
+        self._engine_message(
+            "Tooling Split",
+            "Mold block: %.1f x %.1f x %.1f mm, with the part as a cavity."
+            "\n\nPress Boolean to cut the cavity out of the block. The block "
+            "has no draft angle and no parting surface."
+            % tuple(size))
+        return block
+
+    def mold_core(self):
+        """A shrunk copy of the part, as the core body."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick the part first.")
+            return None
+        shrink = 0.98
+        self.scene.begin()
+        core = Obj3D.from_dict(part.to_dict())
+        core.name = self.scene.next_name("Core")
+        core.size = [max(0.1, float(v) * shrink) for v in part.size]
+        core.color = "#fb923c"
+        core.hole = False
+        self.scene.objects.append(core)
+        self.scene.selected = len(self.scene.objects) - 1
+        self.scene.touch()
+        self.after_scene_change(True)
+        self.info.setText("Core: %s at 98 %%, %.1f x %.1f x %.1f mm."
+                          % (part.name, core.size[0], core.size[1],
+                             core.size[2]))
+        return core
+
+    def mold_parting_line(self):
+        """The parting plane at the middle of the part."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick the part first.")
+            return None
+        plane = self._add_box(
+            "Parting Surface",
+            [float(part.size[0]) + 20.0, float(part.size[1]) + 20.0, 0.5],
+            [float(part.pos[0]), float(part.pos[1]), float(part.pos[2])],
+            "#fbbf24")
+        self.info.setText("Parting surface at the mid height: %.1f x %.1f mm."
+                          % (plane.size[0], plane.size[1]))
+        return plane
+
+    # --- simulation and flow ---------------------------------------------
+    def simulation_static(self):
+        """A cantilever static check of the picked body."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick a body first.")
+            return None
+        load, ok = QInputDialog.getDouble(self, "Static Study",
+                                          "Load at the free end (N):", 500.0,
+                                          0.1, 1000000.0, 1)
+        if not ok:
+            return None
+        result = beam_check(part.size, load)
+        text = ["Estimate, not a solve. These are beam numbers, not FEA.",
+                "Static study of %s" % part.name, "",
+                "The body is a cantilever of %.1f mm, fixed at one end." % result["length"],
+                "Load: %.1f N" % float(load),
+                "Bending stress: %.1f N/mm2 (yield %.0f N/mm2)" %
+                (result["stress"], result["limit"]),
+                "Tip deflection: %.3f mm" % result["deflection"],
+                "Mass at 7.85 kg/dm3: %.2f kg" % result["mass"], "",
+                "Result: %s" % ("PASS" if result["stress"] <= result["limit"]
+                                else "FAIL"), "",
+                "This is a beam formula on the bounding box, not a finite "
+                "element study. A body that is short and thick gives an "
+                "approximate number."]
+        self._engine_message("Static Study (estimate, not a solve)",
+                             "\n".join(text))
+        return self._solve_option("Simulation",
+                                  "the FEM workbench and the CalculiX solver",)
+
+    def simulation_modal(self):
+        """The first bending frequency of the picked body."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick a body first.")
+            return None
+        frequency = beam_frequency(part.size)
+        text = ["Estimate, not a solve. This is a beam formula, not FEA.",
+                "Frequency study of %s" % part.name, "",
+                "First bending mode: %.2f Hz" % frequency,
+                "Period: %.3f ms" % (1000.0 / max(1e-9, frequency)), "",
+                "The body is a steel cantilever of %.1f mm, by beam formula."
+                % float(part.size[0])]
+        self._engine_message("Frequency Study (estimate, not a solve)",
+                             "\n".join(text))
+        return self._solve_option("Simulation",
+                                  "the FEM workbench and the CalculiX solver",)
+
+    def flow_pipe(self):
+        """The pressure drop of water in the picked round body."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick a round body or a pipe first.")
+            return None
+        litres, ok = QInputDialog.getDouble(self, "Flow Simulation",
+                                            "Flow rate (L/min):", 40.0,
+                                            0.01, 100000.0, 2)
+        if not ok:
+            return None
+        diameter = min(float(part.size[0]), float(part.size[1]))
+        result = pipe_flow(diameter, float(part.size[2]), litres)
+        text = ["Estimate, not a solve. This is one hand formula, not CFD.",
+                "Flow study of %s" % part.name, "",
+                "Fluid: water. Pipe %.1f mm round, %.1f mm long." %
+                (result["diameter"], result["length"]),
+                "Flow rate: %.1f L/min" % float(litres),
+                "Speed: %.2f m/s" % result["speed"],
+                "Reynolds number: %.0f (%s)" %
+                (result["reynolds"],
+                 "laminar" if result["reynolds"] < 2300.0 else "turbulent"),
+                "Friction factor: %.4f" % result["friction"],
+                "Pressure drop: %.2f kPa" % result["drop"], "",
+                "This is the Darcy-Weisbach formula for a straight pipe. It "
+                "does not model bends, valves or a free stream."]
+        self._engine_message("Flow Study (estimate, not a solve)",
+                             "\n".join(text))
+        return self._solve_option("Flow",
+                                  "its CFD workbench for air and liquid flow",)
+
+    def flow_drag(self):
+        """The air drag of the picked body, as a box in a stream."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick a body first.")
+            return None
+        speed, ok = QInputDialog.getDouble(self, "Flow Simulation",
+                                           "Air speed (m/s):", 10.0,
+                                           0.1, 300.0, 1)
+        if not ok:
+            return None
+        result = box_drag(part.size, speed)
+        text = ["Estimate, not a solve. This is one hand formula, not CFD.",
+                "Drag of %s in air" % part.name, "",
+                "Frontal area: %.4f m2" % result["area"],
+                "Air speed: %.1f m/s" % result["speed"],
+                "Drag force: %.4f N" % result["drag"], "",
+                "Drag coefficient 1.05, air density 1.2 kg/m3. The shape is "
+                "treated as a flat box that faces the flow."]
+        self._engine_message("Flow Study (estimate, not a solve)",
+                             "\n".join(text))
+        return self._solve_option("Flow",
+                                  "its CFD workbench for air and liquid flow",)
+
+    # --- CAM -------------------------------------------------------------
+    def cam_profile(self):
+        """A 2.5D profile cut of the picked body, as a G-code file."""
+        part = self._solid_pick()
+        if part is None:
+            self.info.setText("Pick a body first.")
+            return None
+        code = cam_profile_gcode(part.size)
+        path = os.path.join(engine_folder(),
+                            safe_file_name(part.name) + ".nc")
+        with open(path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(code)
+        lines = len(code.splitlines())
+        text = ["Estimate, not a solve. This path is for a simple box.",
+                "CAM profile of %s" % part.name, "",
+                "Tool: 3 mm end mill, 2 mm step down, 300 mm/min feed.",
+                "Depth: %.1f mm. Outline: %.1f x %.1f mm." %
+                (float(part.size[2]), float(part.size[0]),
+                 float(part.size[1])),
+                "G-code: %d lines" % lines, "File: %s" % path, "",
+                "The path is a profile around the bounding box. It is not a "
+                "pocket routine and it does not avoid the clamps."]
+        self._engine_message("CAM (estimate, not a solve)", "\n".join(text))
+        return self._solve_option("CAM",
+                                  "its Path workbench for toolpaths",)
+
+    # --- PDM -------------------------------------------------------------
+    def pdm_check_in_action(self):
+        """Save this scene as the next revision in the vault."""
+        history = pdm_check_in(self.scene, "3D scene")
+        last = history[-1] if history else {}
+        text = ["Checked in revision %s" % last.get("rev", "?"), "",
+                "Time: %s" % last.get("time", "-"),
+                "Objects: %s" % last.get("objects", "-"),
+                "Vault: %s" % pdm_vault()]
+        return self._engine_message("PDM Check In", "\n".join(text))
+
+    def pdm_history_action(self):
+        """The list of revisions in the vault."""
+        history = pdm_history()
+        if not history:
+            self.info.setText("The vault is empty. Press Check In first.")
+            return None
+        text = ["Vault history (%d revisions)" % len(history), ""]
+        for item in history[-20:]:
+            text.append("rev %03d  %s  %s objects" %
+                        (int(item.get("rev", 0)), item.get("time", "-"),
+                         item.get("objects", "-")))
+        return self._engine_message("PDM History", "\n".join(text))
+
+    def pdm_compare_action(self):
+        """What the scene adds and loses against the latest revision."""
+        history = pdm_history()
+        if not history:
+            self.info.setText("The vault is empty. Press Check In first.")
+            return None
+        result = pdm_compare(self.scene, history)
+        text = ["Compare with revision %03d" % int(history[-1].get("rev", 0)),
+                "", "New in the scene: %d" % len(result["new"]),
+                "Gone from the scene: %d" % len(result["old"]), ""]
+        for name in result["new"][:20]:
+            text.append("+ %s" % name)
+        for name in result["old"][:20]:
+            text.append("- %s" % name)
+        return self._engine_message("Compare Documents", "\n".join(text))
 
     def set_scene(self, scene):
         self.scene = scene if scene is not None else Scene3D()
@@ -15462,8 +19349,10 @@ class OmniPixelApp(QMainWindow):
 
         # Options that belong to one kind of tool. They hide for other tools.
         self.brush_option_widgets = [
-            self.lbl_brush_size, self.slider_brush, self.lbl_hardness,
-            self.slider_hardness, self.lbl_flow, self.slider_flow, brush_group]
+            self.lbl_brush_size, self.slider_brush,
+            self.lbl_flow, self.slider_flow, brush_group]
+        # Hardness only matters for tools that paint with a brush tip.
+        self.hardness_option_widgets = [self.lbl_hardness, self.slider_hardness]
         self.pen_option_widgets = [pen_group]
 
         self.combo_crop_ratio = QComboBox()
@@ -16230,6 +20119,12 @@ class OmniPixelApp(QMainWindow):
             add_3d(m_view, "Right", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(-90.0, 0.0)))
 
         m_help = bar.addMenu("&Help")
+        m_help.setToolTipsVisible(True)
+        discord = self._action(m_help, "Discord", self.open_discord)
+        discord.setIcon(discord_icon())
+        discord.setToolTip(DISCORD_URL)
+        discord.setStatusTip(DISCORD_URL)
+        m_help.addSeparator()
         self._action(m_help, "Shortcuts & Tool Guide", self._show_help)
         self._action(m_help, "About OmniPixel", self._show_about)
         m_help.addSeparator()
@@ -18476,12 +22371,18 @@ class OmniPixelApp(QMainWindow):
     # ---------- tool / color ----------
     BRUSH_TOOLS = {"brush", "eraser", "magic_eraser", "clone", "heal", "smudge",
                    "blur", "sharpen", "dodge", "burn", "sponge"}
+    # These tools paint through _paint_dab and read brush_hardness. The magic
+    # eraser is in BRUSH_TOOLS but erases a color area without a brush tip.
+    HARDNESS_TOOLS = {"brush", "eraser", "clone", "heal", "smudge", "blur",
+                      "sharpen", "dodge", "burn", "sponge"}
     PEN_TOOLS = {"pen", "freeform_pen", "path_select"}
 
     def _update_tool_options(self, key):
-        """Show the brush or the pen options only for tools that use them."""
+        """Show each tool option only for the tools that use it."""
         for widget in getattr(self, "brush_option_widgets", []):
             widget.setVisible(key in self.BRUSH_TOOLS)
+        for widget in getattr(self, "hardness_option_widgets", []):
+            widget.setVisible(key in self.HARDNESS_TOOLS)
         for widget in getattr(self, "pen_option_widgets", []):
             widget.setVisible(key in self.PEN_TOOLS)
         for widget in getattr(self, "crop_option_widgets", []):
@@ -20292,6 +24193,14 @@ class OmniPixelApp(QMainWindow):
             QMessageBox.information(self, "Height Map Exported", f"Height map saved to:\n{path}")
 
     # ---------- help ----------
+    def open_discord(self):
+        """Open the community Discord invite in the browser."""
+        if QDesktopServices.openUrl(QUrl(DISCORD_URL)):
+            self.status_label.setText("Opening the Discord invite: " + DISCORD_URL)
+        else:
+            self.status_label.setText("Could not open the browser. The invite is "
+                                      + DISCORD_URL)
+
     def _show_help(self):
         HelpGuideDialog(self).exec()
 
