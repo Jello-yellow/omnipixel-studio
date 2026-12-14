@@ -9,7 +9,7 @@ The three editors share one window, and each open project has its own tab.
   and an exact solid from FreeCAD.
 - **Audio editor:** a wave view, edits, effects and export.
 
-This is version **1.2.1**, for 64-bit Windows.
+This is version **1.3.0**, for 64-bit Windows.
 
 ![The image editor with a photo open](docs/screenshot.png)
 
@@ -18,7 +18,7 @@ them, and the layers and colour controls are on the right.*
 
 ## Contents
 
-1. [What is new in 1.2.1](#what-is-new-in-121)
+1. [What is new in 1.3.0](#what-is-new-in-130)
 2. [The image editor](#the-image-editor)
 3. [The 3D tab](#the-3d-tab)
 4. [The audio editor](#the-audio-editor)
@@ -33,22 +33,26 @@ them, and the layers and colour controls are on the right.*
 13. [Tests](#tests)
 14. [Where the app keeps its files](#where-the-app-keeps-its-files)
 
-## What is new in 1.2.1
+## What is new in 1.3.0
 
-- **Two brush fixes.** The Hardness slider shows only for the tools that use
-  it. The Sharpen Opacity slider ramps gently at low values.
-- **SolidWorks tool rows.** Nine workbench entries hold 185 SolidWorks tools as
-  buttons, each with its own line picture and tooltip. Fifty tools do the work
-  in the tab. The other buttons send the model to FreeCAD.
-- **Engineering engines.** Drawings, sheet metal, weldments, mold, simulation,
-  flow, CAM and PDM each write a result or a report file.
-- **Surface bodies.** Flat, pulled, revolved, offset and knitted skins, and
-  `Thicken` to turn a skin into a closed solid.
-- **FreeCAD toolbars.** The 3D toolbars move, float and dock as in FreeCAD. The
-  model tree and the property tables draw the FreeCAD way.
-- **Discord.** **Help > Discord** opens the community server.
+- **Adjustment layers.** Curves, Levels and Hue / Saturation sit above the
+  picture as live layers. They change the layers under them and add no pixels
+  of their own. Double-click one in the list to change it.
+- **Curves.** A master curve and one curve for each colour, drawn in a graph
+  you drag points on, with four presets.
+- **Keyframe timeline.** **Mode > Animation > Keyframe Timeline** puts keys on
+  the position, scale, rotation and opacity of a layer, with a playhead,
+  playback and **Make Frames** for export.
+- **One timeline for each tab.** Keys stay with the project that made them, and
+  a new tab or a new canvas starts with an empty timeline.
+- **Microphone recording.** **Record...** in the audio editor takes sound from
+  the microphone and puts it at the playhead. The builds carry the
+  `sounddevice` package.
+- **The tabs.** **File > New Canvas** opens the picture in its own tab, every
+  tab has a name of its own, and the tab style is applied, because the tabs
+  were easy to miss before.
 
-The full notes are in [docs/release-1.2.1.md](docs/release-1.2.1.md).
+The full notes are in [docs/release-1.3.0.md](docs/release-1.3.0.md).
 
 ## The image editor
 
@@ -250,22 +254,22 @@ The **&Audio** menu holds the same commands while an audio tab is open.
 
 ## Download for Windows
 
-Get a file from the v1.2.1 release:
+Get a file from the v1.3.0 release:
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.2.1
+https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.3.0
 
 All builds carry PyTorch, so the files are large. The folder build is about
 2.9 GB on disk.
 
 | File | Size | Use it for |
 | --- | --- | --- |
-| `OmniPixelStudio-Setup-1.2.1.exe` | 627 MB | The installer. It holds the FreeCAD engine. |
-| `OmniPixelStudio-v1.2.1-win64.zip` | 979 MB | The folder build, as a zip. |
-| `OmniPixelStudio.exe` | 348 MB | One file, no install. |
+| `OmniPixelStudio-Setup-1.3.0.exe` | 629 MB | The installer. It holds the FreeCAD engine. |
+| `OmniPixelStudio-v1.3.0-win64.zip` | 1000 MB | The folder build, as a zip. |
+| `OmniPixelStudio.exe` | 349 MB | One file, no install. |
 
 ### Easiest: the installer
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio-Setup-1.2.1.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.3.0/OmniPixelStudio-Setup-1.3.0.exe
 
 1. Download the Setup file.
 2. Run it. It installs for your user account, so it needs no admin rights.
@@ -277,7 +281,7 @@ Keep about 3 GB free.
 
 ### One file, no install
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.3.0/OmniPixelStudio.exe
 
 1. Download the single exe.
 2. Double-click it.
@@ -287,7 +291,7 @@ Solid** in this file needs FreeCAD installed on the PC.
 
 ### Folder build
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio-v1.2.1-win64.zip
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.3.0/OmniPixelStudio-v1.3.0-win64.zip
 
 1. Unpack the zip.
 2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
