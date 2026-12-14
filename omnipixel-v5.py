@@ -441,6 +441,94 @@ def layer_has_effects(layer):
     return any(bool(v.get("on")) for v in eff.values() if isinstance(v, dict))
 
 
+# ---------------- adjustment layers ----------------
+ADJUSTMENT_KINDS = {"curves": "Curves", "levels": "Levels", "hue_sat": "Hue/Saturation"}
+
+
+def default_curves():
+    """A straight tone curve for each channel."""
+    line = [[0, 0], [255, 255]]
+    return {"master": [list(p) for p in line], "r": [list(p) for p in line],
+            "g": [list(p) for p in line], "b": [list(p) for p in line]}
+
+
+def default_adjustment(kind="curves"):
+    """A new adjustment of one kind, with neutral values."""
+    if kind == "levels":
+        return {"kind": "levels", "black": 0.0, "white": 1.0, "gamma": 1.0}
+    if kind == "hue_sat":
+        return {"kind": "hue_sat", "hue": 0.0, "saturation": 0.0, "lightness": 0.0}
+    return {"kind": "curves", "curves": default_curves()}
+
+
+def adjustment_label(adj):
+    """The name of an adjustment layer."""
+    return ADJUSTMENT_KINDS.get((adj or {}).get("kind"), "Adjustment")
+
+
+def is_adjustment(layer):
+    """True when a layer changes the layers under it instead of adding pixels."""
+    return bool(getattr(layer, "adjust", None))
+
+
+def curve_lut(points):
+    """A 256-entry curve from control points, as floats in [0, 1]."""
+    pts = sorted({(int(round(max(0.0, min(255.0, float(x))))),
+                   int(round(max(0.0, min(255.0, float(y))))))
+                  for x, y in (points or [])})
+    if len(pts) < 2:
+        pts = [(0, 0), (255, 255)]
+    xs = np.array([p[0] for p in pts], np.float32)
+    ys = np.array([p[1] for p in pts], np.float32)
+    grid = np.arange(256, dtype=np.float32)
+    return np.interp(grid, xs, ys).astype(np.float32) / 255.0
+
+
+def apply_curves(rgb, curves):
+    """Bend the tone of a picture with a master curve and three channel curves."""
+    img = np.clip(rgb, 0.0, 1.0).astype(np.float32)
+    index = np.clip(img * 255.0, 0.0, 255.0).astype(np.uint8)
+    out = curve_lut((curves or {}).get("master") or [[0, 0], [255, 255]])[index]
+    for channel, key in enumerate(("r", "g", "b")):
+        lut = curve_lut((curves or {}).get(key) or [[0, 0], [255, 255]])
+        if np.allclose(lut, np.linspace(0.0, 1.0, 256, dtype=np.float32), atol=1e-6):
+            continue
+        out[..., channel] = lut[np.clip(out[..., channel] * 255.0, 0.0,
+                                        255.0).astype(np.uint8)]
+    return np.clip(out, 0.0, 1.0).astype(np.float32)
+
+
+def apply_adjustment(rgb, adj):
+    """Apply one adjustment layer to straight colour. Returns float32 RGB."""
+    if not adj:
+        return rgb
+    kind = adj.get("kind", "curves")
+    img = np.clip(rgb, 0.0, 1.0).astype(np.float32)
+    if kind == "levels":
+        black = float(adj.get("black", 0.0))
+        white = float(adj.get("white", 1.0))
+        if white - black < 1e-3:
+            white = black + 1e-3
+        img = np.clip((img - black) / (white - black), 0.0, 1.0)
+        gamma = max(0.05, float(adj.get("gamma", 1.0)))
+        if abs(gamma - 1.0) > 1e-4:
+            img = np.power(img, 1.0 / gamma)
+        return img.astype(np.float32)
+    if kind == "hue_sat":
+        sat = float(adj.get("saturation", 0.0))
+        hue = float(adj.get("hue", 0.0))
+        if abs(sat) > 1e-4 or abs(hue) > 1e-4:
+            hsv = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)
+            hsv[..., 0] = (hsv[..., 0] + hue) % 360.0
+            hsv[..., 1] = np.clip(hsv[..., 1] * max(0.0, 1.0 + sat), 0.0, 1.0)
+            img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        light = float(adj.get("lightness", 0.0))
+        if abs(light) > 1e-4:
+            img = np.clip(img + light * 0.3, 0.0, 1.0)
+        return img.astype(np.float32)
+    return apply_curves(img, adj.get("curves") or default_curves())
+
+
 def render_layer_effects(l_rgba, effects):
     """Build one RGBA plate with the drop shadow, outer glow and stroke of a layer."""
     h, w = l_rgba.shape[:2]
@@ -488,7 +576,8 @@ class Layer:
     """A Photoshop-style RGBA layer with blend mode, opacity and an optional mask."""
 
     def __init__(self, name, rgba_float, visible=True, opacity=1.0,
-                 blend_mode="Normal", mask=None, locked=False, effects=None):
+                 blend_mode="Normal", mask=None, locked=False, effects=None,
+                 adjust=None):
         self.name = name
         # Stored as float32 RGBA in [0.0, 1.0], shape (H, W, 4)
         self.rgba = rgba_float
@@ -498,6 +587,7 @@ class Layer:
         self.mask = mask       # float32 (H, W) in [0, 1] or None
         self.locked = locked
         self.effects = effects  # dict from default_effects(), or None
+        self.adjust = adjust    # dict for an adjustment layer, or None
         self.group = None      # group name, or None
         self.clipped = False   # clip to the layer below
         self.text_info = None  # dict for editable text layers
@@ -511,7 +601,8 @@ class Layer:
                     (None if self.mask is None else self.mask.copy())
                     if share_mask is None else share_mask,
                     self.locked,
-                    None if self.effects is None else copy.deepcopy(self.effects))
+                    None if self.effects is None else copy.deepcopy(self.effects),
+                    None if self.adjust is None else copy.deepcopy(self.adjust))
         new.group = self.group
         new.clipped = self.clipped
         new.text_info = None if self.text_info is None else copy.deepcopy(self.text_info)
@@ -532,7 +623,7 @@ PSD_BLEND_KEYS = {
 
 PSD_KEY_TO_BLEND = {v.strip(): k for k, v in PSD_BLEND_KEYS.items()}
 
-PROJECT_VERSION = 3
+PROJECT_VERSION = 4
 
 
 def _unpack_bits(raw):
@@ -813,6 +904,7 @@ class PhotoshopEngine:
         self.groups = []         # [{"name": str, "visible": bool, "opacity": float}]
         self.version = 0         # bumps on every document change
         self.last_scene = None   # 3D scene read from a project file
+        self.last_timeline = None  # keyframe timeline read from a project file
 
     # ---------------- file input ----------------
     def _read_file_to_rgba(self, path):
@@ -901,6 +993,25 @@ class PhotoshopEngine:
         layer_name = name or f"Layer {len(self.layers)}"
         self.layers.append(Layer(layer_name, blank))
         self.active_layer_idx = len(self.layers) - 1
+
+    def add_adjustment_layer(self, kind="curves", params=None):
+        """Add a live adjustment layer above the active layer."""
+        if self.canvas_size is None:
+            self.add_blank_layer()
+        adj = default_adjustment(kind)
+        if params:
+            adj.update(params)
+        name = adjustment_label(adj)
+        base, n = name, 1
+        while any(l.name == name for l in self.layers):
+            n += 1
+            name = f"{base} {n}"
+        layer = Layer(name, np.zeros((1, 1, 4), dtype=np.float32))
+        layer.adjust = adj
+        index = min(len(self.layers), self.active_layer_idx + 1) if self.layers else 0
+        self.layers.insert(index, layer)
+        self.active_layer_idx = index
+        return layer
 
     def add_solid_layer(self, color, name="Solid Color"):
         if self.canvas_size is None:
@@ -1042,6 +1153,20 @@ class PhotoshopEngine:
                 prev_alpha = None
                 continue
 
+            if is_adjustment(layer):
+                # A live adjustment: bend the layers under it, keep their alpha.
+                straight = np.clip(rgb / np.maximum(acc, 1e-4), 0.0, 1.0)
+                adjusted = apply_adjustment(straight, layer.adjust)
+                amount = np.float32(max(0.0, min(1.0, float(layer.opacity))))
+                if layer.mask is not None:
+                    m = layer.mask
+                    if m.shape[:2] != (th, tw):
+                        m = cv2.resize(m, (tw, th), interpolation=cv2.INTER_LINEAR)
+                    amount = m[:, :, None] * amount
+                rgb = (adjusted * acc) * amount + rgb * (1.0 - amount)
+                prev_alpha = None
+                continue
+
             l_rgba = layer.rgba
             l_mask = layer.mask
             if (tw, th) != (cw, ch):
@@ -1133,7 +1258,8 @@ class PhotoshopEngine:
                           id(layer.mask), _small_signature(layer.mask),
                           layer.visible, round(layer.opacity, 3), layer.blend_mode,
                           bool(layer.clipped), layer.group,
-                          bool(layer_has_effects(layer))))
+                          bool(layer_has_effects(layer)),
+                          json.dumps(layer.adjust, sort_keys=True) if layer.adjust else ""))
         for g in self.groups:
             parts.append(("group", g.get("name"), bool(g.get("visible", True)),
                           round(float(g.get("opacity", 1.0)), 3), g.get("blend")))
@@ -2047,17 +2173,19 @@ class PhotoshopEngine:
         return True
 
     # ---------------- project files ----------------
-    def save_project(self, path, scene=None):
+    def save_project(self, path, scene=None, timeline=None):
         meta = {
             "version": PROJECT_VERSION,
             "scene3d": scene,
+            "timeline": timeline,
             "canvas": list(self.canvas_size) if self.canvas_size else None,
             "groups": self.groups,
             "layers": [
                 {"name": l.name, "visible": bool(l.visible), "opacity": float(l.opacity),
                  "blend": l.blend_mode, "locked": bool(l.locked),
                  "mask": l.mask is not None, "effects": l.effects,
-                 "group": l.group, "clipped": bool(l.clipped), "text": l.text_info}
+                 "group": l.group, "clipped": bool(l.clipped), "text": l.text_info,
+                 "adjust": l.adjust}
                 for l in self.layers
             ],
             "params": self.params,
@@ -2074,6 +2202,7 @@ class PhotoshopEngine:
         meta = json.loads(str(data["__meta__"]))
         version = int(meta.get("version", 1))
         self.last_scene = meta.get("scene3d")
+        self.last_timeline = meta.get("timeline")
         self.canvas_size = tuple(meta["canvas"]) if meta.get("canvas") else None
         self.groups = []
         for grp in meta.get("groups", []) or []:
@@ -2098,6 +2227,7 @@ class PhotoshopEngine:
                 layer.group = gname if self.group_info(gname) is not None else None
                 layer.clipped = bool(lm.get("clipped", False))
                 layer.text_info = lm.get("text")
+                layer.adjust = lm.get("adjust")
             self.layers.append(layer)
         for layer in self.layers:
             if layer.effects:
@@ -3924,6 +4054,264 @@ def _unique_path(path):
     return f"{base}_{i}{ext}"
 
 
+class CurveEditor(QWidget):
+    """A 256 x 256 box for one tone curve. Drag a point to bend it."""
+
+    changed = pyqtSignal()
+
+    def __init__(self, points=None, parent=None):
+        super().__init__(parent)
+        self.points = sorted([list(p) for p in (points or [[0, 0], [255, 255]])],
+                             key=lambda p: p[0])
+        self.drag = -1
+        self.setMinimumSize(250, 210)
+        self.setMouseTracking(True)
+        self.setToolTip("Drag a point to bend the curve. Click to add a point. "
+                        "Double-click a point to remove it.")
+
+    def set_points(self, points):
+        pts = sorted([list(p) for p in (points or [[0, 0], [255, 255]])],
+                     key=lambda p: p[0])
+        self.points = pts if len(pts) >= 2 else [[0, 0], [255, 255]]
+        self.update()
+
+    def value_points(self):
+        return [list(p) for p in self.points]
+
+    def _plot(self):
+        return QRectF(10.0, 10.0, max(20.0, self.width() - 20.0),
+                      max(20.0, self.height() - 20.0))
+
+    def _to_px(self, x, y):
+        r = self._plot()
+        return QPointF(r.left() + (float(x) / 255.0) * r.width(),
+                       r.bottom() - (float(y) / 255.0) * r.height())
+
+    def _to_value(self, pos):
+        r = self._plot()
+        x = (pos.x() - r.left()) / max(1.0, r.width()) * 255.0
+        y = (r.bottom() - pos.y()) / max(1.0, r.height()) * 255.0
+        return [int(round(max(0.0, min(255.0, x)))),
+                int(round(max(0.0, min(255.0, y))))]
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        r = self._plot()
+        painter.fillRect(r, QColor("#161618"))
+        painter.setPen(QPen(QColor("#2c2c30"), 1))
+        for i in range(1, 4):
+            x = r.left() + r.width() * i / 4.0
+            y = r.top() + r.height() * i / 4.0
+            painter.drawLine(QPointF(x, r.top()), QPointF(x, r.bottom()))
+            painter.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
+        painter.setPen(QPen(QColor("#3f3f46"), 1))
+        painter.drawRect(r)
+        painter.setPen(QPen(QColor("#52525b"), 1, Qt.PenStyle.DashLine))
+        painter.drawLine(self._to_px(0, 0), self._to_px(255, 255))
+        lut = curve_lut(self.points)
+        curve = QPolygonF([self._to_px(i, float(lut[i]) * 255.0) for i in range(256)])
+        painter.setPen(QPen(QColor("#f4f4f5"), 2))
+        painter.drawPolyline(curve)
+        painter.setBrush(QBrush(QColor("#3b82f6")))
+        painter.setPen(QPen(QColor("#e4e4e7"), 1))
+        for x, y in self.points:
+            painter.drawEllipse(self._to_px(x, y), 4.0, 4.0)
+
+    def _point_under(self, pos):
+        best, index = 10.0, -1
+        for i, (x, y) in enumerate(self.points):
+            p = self._to_px(x, y)
+            away = ((p.x() - pos.x()) ** 2 + (p.y() - pos.y()) ** 2) ** 0.5
+            if away < best:
+                best, index = away, i
+        return index
+
+    def mousePressEvent(self, event):
+        pos = event.position()
+        if not self._plot().contains(pos):
+            return
+        index = self._point_under(pos)
+        if index < 0:
+            self.points.append(self._to_value(pos))
+            self.points.sort(key=lambda p: p[0])
+            index = self._point_under(pos)
+        self.drag = index
+        self.update()
+        self.changed.emit()
+
+    def mouseMoveEvent(self, event):
+        if self.drag < 0 or self.drag >= len(self.points):
+            return
+        value = self._to_value(event.position())
+        last = len(self.points) - 1
+        if self.drag == 0:
+            value[0] = 0
+        elif self.drag == last:
+            value[0] = 255
+        else:
+            low = self.points[self.drag - 1][0] + 1
+            high = self.points[self.drag + 1][0] - 1
+            value[0] = max(low, min(high, value[0]))
+        self.points[self.drag] = value
+        self.update()
+        self.changed.emit()
+
+    def mouseReleaseEvent(self, event):
+        self.drag = -1
+
+    def mouseDoubleClickEvent(self, event):
+        index = self._point_under(event.position())
+        if 0 < index < len(self.points) - 1:
+            self.points.pop(index)
+            self.update()
+            self.changed.emit()
+
+
+CURVE_PRESETS = (("Linear", [[0, 0], [255, 255]]),
+                 ("Medium", [[0, 0], [64, 50], [192, 205], [255, 255]]),
+                 ("Strong", [[0, 0], [64, 40], [192, 220], [255, 255]]),
+                 ("Fade", [[0, 0], [48, 70], [200, 215], [255, 255]]))
+
+
+class AdjustmentLayerDialog(QDialog):
+    """The settings of one adjustment layer: curves, levels or hue/saturation."""
+
+    def __init__(self, adjust=None, name="", parent=None):
+        super().__init__(parent)
+        self.adjust = default_adjustment()
+        for key, value in (adjust or {}).items():
+            self.adjust[key] = copy.deepcopy(value)
+        self.kind = self.adjust.get("kind", "curves")
+        self.setWindowTitle(f"{ADJUSTMENT_KINDS.get(self.kind, 'Adjustment')} Adjustment")
+        self.setMinimumWidth(360)
+        self._shown_key = None
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.edit_name = QLineEdit(str(name or adjustment_label(self.adjust)))
+        form.addRow("Layer name:", self.edit_name)
+        layout.addLayout(form)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._curves_page())
+        self.stack.addWidget(self._levels_page())
+        self.stack.addWidget(self._hue_page())
+        self.stack.setCurrentIndex({"curves": 0, "levels": 1, "hue_sat": 2}.get(self.kind, 0))
+        layout.addWidget(self.stack)
+
+        note = QLabel("This layer changes the layers under it. "
+                      "The pixels below stay as they are.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._load_channel()
+
+    def _curves_page(self):
+        page = QWidget()
+        column = QVBoxLayout(page)
+        row = QHBoxLayout()
+        self.channel = QComboBox()
+        self.channel.addItem("Master", "master")
+        self.channel.addItem("Red", "r")
+        self.channel.addItem("Green", "g")
+        self.channel.addItem("Blue", "b")
+        self.channel.setToolTip("The master curve first, then the three colours")
+        self.channel.currentIndexChanged.connect(self._load_channel)
+        row.addWidget(QLabel("Channel:"))
+        row.addWidget(self.channel, 1)
+        column.addLayout(row)
+        self.curve = CurveEditor()
+        self.curve.changed.connect(self._store_curve)
+        column.addWidget(self.curve)
+        presets = QHBoxLayout()
+        for label, points in CURVE_PRESETS:
+            button = QPushButton(label)
+            button.setToolTip(f"Load the {label.lower()} curve")
+            button.clicked.connect(
+                lambda checked=False, pts=points: self._preset(pts))
+            presets.addWidget(button)
+        column.addLayout(presets)
+        return page
+
+    def _levels_page(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.spin_black = QSpinBox()
+        self.spin_black.setRange(0, 254)
+        self.spin_black.setValue(int(round(float(self.adjust.get("black", 0.0)) * 255.0)))
+        self.spin_white = QSpinBox()
+        self.spin_white.setRange(1, 255)
+        self.spin_white.setValue(int(round(float(self.adjust.get("white", 1.0)) * 255.0)))
+        self.spin_levels_gamma = QDoubleSpinBox()
+        self.spin_levels_gamma.setRange(0.05, 10.0)
+        self.spin_levels_gamma.setSingleStep(0.05)
+        self.spin_levels_gamma.setDecimals(2)
+        self.spin_levels_gamma.setValue(float(self.adjust.get("gamma", 1.0)))
+        form.addRow("Black point:", self.spin_black)
+        form.addRow("White point:", self.spin_white)
+        form.addRow("Gamma:", self.spin_levels_gamma)
+        return page
+
+    def _hue_page(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.spin_hue = QDoubleSpinBox()
+        self.spin_hue.setRange(-180.0, 180.0)
+        self.spin_hue.setValue(float(self.adjust.get("hue", 0.0)))
+        self.spin_sat = QDoubleSpinBox()
+        self.spin_sat.setRange(-1.0, 1.0)
+        self.spin_sat.setSingleStep(0.05)
+        self.spin_sat.setDecimals(2)
+        self.spin_sat.setValue(float(self.adjust.get("saturation", 0.0)))
+        self.spin_light = QDoubleSpinBox()
+        self.spin_light.setRange(-1.0, 1.0)
+        self.spin_light.setSingleStep(0.05)
+        self.spin_light.setDecimals(2)
+        self.spin_light.setValue(float(self.adjust.get("lightness", 0.0)))
+        form.addRow("Hue:", self.spin_hue)
+        form.addRow("Saturation:", self.spin_sat)
+        form.addRow("Lightness:", self.spin_light)
+        return page
+
+    def _store_curve(self):
+        curves = self.adjust.setdefault("curves", default_curves())
+        if self._shown_key is not None:
+            curves[self._shown_key] = self.curve.value_points()
+
+    def _load_channel(self, *_):
+        self._store_curve()
+        key = self.channel.currentData() or "master"
+        self._shown_key = key
+        curves = self.adjust.setdefault("curves", default_curves())
+        self.curve.set_points(curves.get(key) or [[0, 0], [255, 255]])
+
+    def _preset(self, points):
+        self.curve.set_points(points)
+        self._store_curve()
+
+    def result_adjustment(self):
+        self._store_curve()
+        if self.kind == "levels":
+            self.adjust["black"] = self.spin_black.value() / 255.0
+            self.adjust["white"] = max(self.spin_black.value() + 1,
+                                       self.spin_white.value()) / 255.0
+            self.adjust["gamma"] = float(self.spin_levels_gamma.value())
+        elif self.kind == "hue_sat":
+            self.adjust["hue"] = float(self.spin_hue.value())
+            self.adjust["saturation"] = float(self.spin_sat.value())
+            self.adjust["lightness"] = float(self.spin_light.value())
+        return self.adjust
+
+    def result_name(self, fallback=""):
+        return (self.edit_name.text().strip() or fallback
+                or adjustment_label(self.adjust))
+
+
 class TextLayerDialog(QDialog):
     """Edit the words, size, colour and place of a text layer."""
 
@@ -4807,6 +5195,544 @@ def convert_image_file(src, out_dir, fmt, ext, quality=92, max_w=0, max_h=0):
         kwargs["optimize"] = True
     im.save(out, format=fmt, **kwargs)
     return out
+
+
+TIMELINE_PROPERTIES = (("pos", "Position"), ("scale", "Scale"),
+                       ("rot", "Rotation"), ("opacity", "Opacity"))
+
+
+def timeline_default(prop):
+    """The value a property has when it has no key."""
+    return {"pos": [0.0, 0.0], "scale": 1.0, "rot": 0.0, "opacity": 1.0}.get(prop)
+
+
+class AnimationTimeline:
+    """Keys on the layers of a picture, with a frame number for each key.
+
+    A key holds one value of one property. Between two keys the value glides
+    in a straight line; after the last key it stays as it is.
+    """
+
+    def __init__(self, fps=12.0, length=24):
+        self.fps = float(fps) if fps else 12.0
+        self.length = max(2, int(length))
+        self.tracks = {}   # layer name -> {property: {frame: value}}
+
+    def _track(self, layer):
+        return self.tracks.setdefault(str(layer), {})
+
+    def set_key(self, layer, prop, frame, value):
+        """Write one key. Pos takes two numbers, the others one."""
+        if prop not in dict(TIMELINE_PROPERTIES):
+            raise ValueError(f"Unknown timeline property: {prop}")
+        frame = int(frame)
+        if prop == "pos":
+            value = [float(value[0]), float(value[1])]
+        else:
+            value = float(value)
+        self._track(layer).setdefault(prop, {})[frame] = value
+        self.length = max(self.length, frame + 1)
+
+    def set_pose(self, layer, frame, pos=None, scale=None, rot=None, opacity=None):
+        """Write the values you give as keys at this frame."""
+        if pos is not None:
+            self.set_key(layer, "pos", frame, pos)
+        if scale is not None:
+            self.set_key(layer, "scale", frame, scale)
+        if rot is not None:
+            self.set_key(layer, "rot", frame, rot)
+        if opacity is not None:
+            self.set_key(layer, "opacity", frame, opacity)
+
+    def keys(self, layer, prop):
+        return sorted(self.tracks.get(str(layer), {}).get(prop, {}).items())
+
+    def key_frames(self, layer):
+        frames = set()
+        for keys in self.tracks.get(str(layer), {}).values():
+            frames.update(keys)
+        return sorted(frames)
+
+    def has_key(self, layer, prop, frame):
+        return int(frame) in self.tracks.get(str(layer), {}).get(prop, {})
+
+    def remove_key(self, layer, prop, frame):
+        keys = self.tracks.get(str(layer), {}).get(prop, {})
+        if int(frame) not in keys:
+            return False
+        keys.pop(int(frame))
+        return True
+
+    def remove_pose(self, layer, frame):
+        """Remove every key of one layer at this frame."""
+        removed = False
+        for prop, _label in TIMELINE_PROPERTIES:
+            removed = self.remove_key(layer, prop, frame) or removed
+        return removed
+
+    def value(self, layer, prop, frame):
+        keys = self.keys(layer, prop)
+        if not keys:
+            return timeline_default(prop)
+        frame = float(frame)
+        if frame <= keys[0][0]:
+            first = keys[0][1]
+            return list(first) if prop == "pos" else float(first)
+        if frame >= keys[-1][0]:
+            last = keys[-1][1]
+            return list(last) if prop == "pos" else float(last)
+        for (f0, v0), (f1, v1) in zip(keys, keys[1:]):
+            if f0 <= frame <= f1:
+                where = 0.0 if f1 == f0 else (frame - f0) / float(f1 - f0)
+                if prop == "pos":
+                    return [float(v0[0]) + (float(v1[0]) - float(v0[0])) * where,
+                            float(v0[1]) + (float(v1[1]) - float(v0[1])) * where]
+                return float(v0) + (float(v1) - float(v0)) * where
+        return timeline_default(prop)
+
+    def values(self, layer, frame):
+        return {prop: self.value(layer, prop, frame)
+                for prop, _label in TIMELINE_PROPERTIES}
+
+    def values_map(self, frame):
+        return {name: self.values(name, frame) for name in self.tracks}
+
+    def animated_layers(self):
+        return [name for name, props in self.tracks.items()
+                if any(keys for keys in props.values())]
+
+    def to_dict(self):
+        return {"fps": self.fps, "length": self.length,
+                "tracks": copy.deepcopy(self.tracks)}
+
+    @classmethod
+    def from_dict(cls, data):
+        data = data or {}
+        line = cls(float(data.get("fps", 12.0) or 12.0),
+                   int(data.get("length", 24) or 24))
+        for name, props in (data.get("tracks") or {}).items():
+            for prop, keys in (props or {}).items():
+                if prop not in dict(TIMELINE_PROPERTIES):
+                    continue
+                for frame, value in (keys or {}).items():
+                    line.set_key(name, prop, int(frame), value)
+        return line
+
+
+def transform_layer_for_values(layer, values, size_scale=1.0):
+    """A copy of a layer moved, turned, scaled and faded by a timeline pose."""
+    if not values:
+        return layer
+    pos = values.get("pos") or [0.0, 0.0]
+    scale = float(values.get("scale", 1.0) or 1.0)
+    rot = float(values.get("rot", 0.0) or 0.0)
+    opacity = float(values.get("opacity", 1.0))
+    dx = float(pos[0]) * float(size_scale)
+    dy = float(pos[1]) * float(size_scale)
+    if (abs(dx) < 1e-6 and abs(dy) < 1e-6 and abs(scale - 1.0) < 1e-6
+            and abs(rot) < 1e-6 and abs(opacity - 1.0) < 1e-6):
+        return layer
+    h, w = layer.rgba.shape[:2]
+    if h < 2 or w < 2:
+        return layer
+    matrix = cv2.getRotationMatrix2D((w / 2.0, h / 2.0), rot, max(0.01, scale))
+    matrix[0, 2] += dx
+    matrix[1, 2] += dy
+    new = layer.clone()
+    new.rgba = cv2.warpAffine(layer.rgba, matrix, (w, h),
+                              flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT,
+                              borderValue=(0.0, 0.0, 0.0, 0.0))
+    if layer.mask is not None:
+        new.mask = cv2.warpAffine(layer.mask, matrix, (w, h),
+                                  flags=cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+    new.opacity = float(np.clip(layer.opacity * opacity, 0.0, 1.0))
+    new._paint_version = getattr(layer, "_paint_version", 0) + 1
+    return new
+
+
+def timeline_frame_image(engine, timeline, frame, scale=1.0):
+    """The picture at one frame of the timeline, as uint8 RGB, or None."""
+    if engine is None or not getattr(engine, "layers", None):
+        return None
+    if engine.canvas_size is None:
+        return None
+    snap = preview_snapshot(engine, scale)
+    small = build_preview_engine(snap)
+    poses = timeline.values_map(frame) if timeline is not None else {}
+    layers = []
+    for layer in small.layers:
+        values = None if is_adjustment(layer) else poses.get(layer.name)
+        layers.append(transform_layer_for_values(layer, values, scale) if values else layer)
+    small.layers = layers
+    small._cached_composite = None
+    return small.render(1.0)
+
+
+class TimelineView(QWidget):
+    """The keyframe strip: a frame ruler, one row for each value, a playhead."""
+
+    frame_changed = pyqtSignal(int)
+    add_keyed = pyqtSignal(int)
+    ROW_HEIGHT = 22
+    RULER_HEIGHT = 24
+    LEFT = 88
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.timeline = None
+        self.layer_name = ""
+        self.frame = 0
+        self.length = 24
+        self.setMinimumHeight(self.RULER_HEIGHT + self.ROW_HEIGHT * 4 + 6)
+        self.setMinimumWidth(330)
+        self.setToolTip("Click a frame to move the playhead. "
+                        "Double-click to write a key at that frame.")
+
+    def set_timeline(self, timeline, layer_name, frame):
+        self.timeline = timeline
+        self.layer_name = str(layer_name or "")
+        self.length = int(getattr(timeline, "length", 24) or 24)
+        self.frame = int(frame)
+        self.update()
+
+    def set_frame(self, frame):
+        self.frame = int(frame)
+        self.update()
+
+    def _strip(self):
+        return QRectF(self.LEFT, 0.0, max(40.0, self.width() - self.LEFT - 10.0),
+                      float(self.height()))
+
+    def frame_at(self, x):
+        strip = self._strip()
+        if self.length <= 1:
+            return 0
+        part = (x - strip.left()) / max(1.0, strip.width())
+        return int(round(max(0.0, min(1.0, part)) * (self.length - 1)))
+
+    def x_of_frame(self, frame):
+        strip = self._strip()
+        if self.length <= 1:
+            return strip.left()
+        return strip.left() + (float(frame) / (self.length - 1)) * strip.width()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), QColor("#141417"))
+        painter.setFont(QFont("Segoe UI", 8))
+        step = max(1, int(round(self.length / 12.0)))
+        for frame in range(0, self.length, step):
+            x = self.x_of_frame(frame)
+            painter.setPen(QPen(QColor("#33333a"), 1))
+            painter.drawLine(QPointF(x, self.RULER_HEIGHT), QPointF(x, self.height()))
+            painter.setPen(QColor("#a1a1aa"))
+            painter.drawText(QPointF(x - 5.0, 14.0), str(frame))
+        for row, (prop, label) in enumerate(TIMELINE_PROPERTIES):
+            y = self.RULER_HEIGHT + row * self.ROW_HEIGHT
+            painter.setPen(QPen(QColor("#2c2c30"), 1))
+            painter.drawLine(QPointF(0, y), QPointF(self.width(), y))
+            painter.setPen(QColor("#d4d4d8"))
+            painter.drawText(QPointF(6.0, y + 15.0), label)
+            if self.timeline is None:
+                continue
+            for frame, _value in self.timeline.keys(self.layer_name, prop):
+                cx = self.x_of_frame(frame)
+                cy = y + self.ROW_HEIGHT / 2.0
+                painter.setBrush(QBrush(QColor("#f59e0b")))
+                painter.setPen(QPen(QColor("#fef3c7"), 1))
+                painter.drawPolygon(QPolygonF([QPointF(cx, cy - 5.0),
+                                               QPointF(cx + 5.0, cy),
+                                               QPointF(cx, cy + 5.0),
+                                               QPointF(cx - 5.0, cy)]))
+        x = self.x_of_frame(self.frame)
+        painter.setPen(QPen(QColor("#ef4444"), 1.5))
+        painter.drawLine(QPointF(x, 0.0), QPointF(x, self.height()))
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self.set_frame(self.frame_at(event.position().x()))
+        self.frame_changed.emit(self.frame)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self.set_frame(self.frame_at(event.position().x()))
+            self.frame_changed.emit(self.frame)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self.add_keyed.emit(self.frame_at(event.position().x()))
+
+
+class TimelineDialog(QDialog):
+    """Keys on the layers of the picture: a frame strip, values and a preview."""
+
+    def __init__(self, app_ref, parent=None):
+        super().__init__(parent if parent is not None else app_ref)
+        self.app = app_ref
+        self.setWindowTitle("Keyframe Timeline")
+        self.setMinimumSize(660, 520)
+        self.frame = 0
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(83)
+        self._play_timer.timeout.connect(self._next_frame)
+
+        layout = QVBoxLayout(self)
+        top = QHBoxLayout()
+        self.combo_layer = QComboBox()
+        self.combo_layer.setMinimumWidth(170)
+        self.combo_layer.currentIndexChanged.connect(self._layer_changed)
+        top.addWidget(QLabel("Layer:"))
+        top.addWidget(self.combo_layer, 1)
+        top.addWidget(QLabel("FPS:"))
+        self.spin_fps = QDoubleSpinBox()
+        self.spin_fps.setRange(1.0, 60.0)
+        self.spin_fps.setDecimals(1)
+        self.spin_fps.setValue(12.0)
+        self.spin_fps.valueChanged.connect(self._fps_changed)
+        top.addWidget(self.spin_fps)
+        top.addWidget(QLabel("Frames:"))
+        self.spin_length = QSpinBox()
+        self.spin_length.setRange(2, 600)
+        self.spin_length.setValue(24)
+        self.spin_length.valueChanged.connect(self._length_changed)
+        top.addWidget(self.spin_length)
+        layout.addLayout(top)
+
+        middle = QHBoxLayout()
+        self.view = TimelineView()
+        self.view.frame_changed.connect(self.show_frame)
+        self.view.add_keyed.connect(self.write_key)
+        middle.addWidget(self.view, 1)
+        self.preview = QLabel("Open a picture first")
+        self.preview.setMinimumSize(200, 150)
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setStyleSheet("background-color: #141417; border: 1px solid "
+                                   "#2c2c30; color: #71717a;")
+        middle.addWidget(self.preview)
+        layout.addLayout(middle, 1)
+
+        values = QHBoxLayout()
+        self.spin_x = QSpinBox()
+        self.spin_x.setRange(-8000, 8000)
+        self.spin_y = QSpinBox()
+        self.spin_y.setRange(-8000, 8000)
+        self.spin_scale = QDoubleSpinBox()
+        self.spin_scale.setRange(0.01, 20.0)
+        self.spin_scale.setSingleStep(0.1)
+        self.spin_scale.setValue(1.0)
+        self.spin_rot = QDoubleSpinBox()
+        self.spin_rot.setRange(-720.0, 720.0)
+        self.spin_rot.setSingleStep(5.0)
+        self.spin_opacity = QSpinBox()
+        self.spin_opacity.setRange(0, 100)
+        self.spin_opacity.setValue(100)
+        for label, widget in (("X:", self.spin_x), ("Y:", self.spin_y),
+                              ("Scale:", self.spin_scale), ("Rotate:", self.spin_rot),
+                              ("Opacity %:", self.spin_opacity)):
+            values.addWidget(QLabel(label))
+            values.addWidget(widget)
+        layout.addLayout(values)
+
+        buttons = QHBoxLayout()
+        self.btn_key = QPushButton("Add Key")
+        self.btn_key.setToolTip("Write these values as keys at the playhead")
+        self.btn_key.clicked.connect(lambda: self.write_key(self.frame))
+        self.btn_delete = QPushButton("Delete Key")
+        self.btn_delete.clicked.connect(self.delete_key)
+        self.btn_play = QPushButton("Play")
+        self.btn_play.setCheckable(True)
+        self.btn_play.toggled.connect(self._toggle_play)
+        self.btn_render = QPushButton("Make Frames")
+        self.btn_render.setToolTip("Build every frame and open it in a new Animation tab")
+        self.btn_render.clicked.connect(self.make_frames)
+        for widget in (self.btn_key, self.btn_delete, self.btn_play, self.btn_render):
+            buttons.addWidget(widget)
+        buttons.addStretch(1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.status)
+        self.refresh_state()
+
+    # --- state -----------------------------------------------------------
+    def timeline(self):
+        line = getattr(self.app, "timeline", None)
+        if line is None:
+            line = AnimationTimeline()
+            self.app.timeline = line
+        return line
+
+    def refresh_state(self):
+        """Fill the layer list and the strip from the open picture."""
+        line = self.timeline()
+        names = [layer.name for layer in getattr(self.app.engine, "layers", [])]
+        current = self.combo_layer.currentText()
+        self.combo_layer.blockSignals(True)
+        self.combo_layer.clear()
+        self.combo_layer.addItems(names)
+        active = self.app.engine.active_layer()
+        if current in names:
+            self.combo_layer.setCurrentText(current)
+        elif active is not None and active.name in names:
+            self.combo_layer.setCurrentText(active.name)
+        self.combo_layer.blockSignals(False)
+        for spin, value in ((self.spin_fps, float(line.fps)),
+                            (self.spin_length, int(line.length))):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+        self._play_timer.setInterval(max(16, int(round(1000.0 / max(1.0, line.fps)))))
+        self.view.set_timeline(line, self.combo_layer.currentText(), self.frame)
+        self.load_values()
+        self.refresh_preview()
+
+    def load_values(self):
+        line = self.timeline()
+        shown = line.values(self.combo_layer.currentText(), self.frame)
+        self.spin_x.blockSignals(True)
+        self.spin_y.blockSignals(True)
+        self.spin_scale.blockSignals(True)
+        self.spin_rot.blockSignals(True)
+        self.spin_opacity.blockSignals(True)
+        self.spin_x.setValue(int(round(shown["pos"][0])))
+        self.spin_y.setValue(int(round(shown["pos"][1])))
+        self.spin_scale.setValue(float(shown["scale"]))
+        self.spin_rot.setValue(float(shown["rot"]))
+        self.spin_opacity.setValue(int(round(float(shown["opacity"]) * 100.0)))
+        for spin in (self.spin_y, self.spin_scale, self.spin_rot, self.spin_opacity):
+            spin.blockSignals(False)
+        self.spin_x.blockSignals(False)
+
+    # --- actions ---------------------------------------------------------
+    def show_frame(self, frame):
+        self.frame = max(0, min(int(self.timeline().length) - 1, int(frame)))
+        self.view.set_frame(self.frame)
+        self.load_values()
+        self.refresh_preview()
+
+    def _next_frame(self):
+        self.show_frame((self.frame + 1) % int(self.timeline().length))
+
+    def _toggle_play(self, on):
+        self.btn_play.setText("Stop" if on else "Play")
+        if on:
+            self._play_timer.start()
+        else:
+            self._play_timer.stop()
+
+    def _fps_changed(self, value):
+        line = self.timeline()
+        line.fps = max(1.0, float(value))
+        self.app._mark_timeline_dirty()
+        self._play_timer.setInterval(max(16, int(round(1000.0 / line.fps))))
+        self.status.setText(f"{line.fps:.1f} frames a second.")
+
+    def _length_changed(self, value):
+        self.timeline().length = max(2, int(value))
+        self.app._mark_timeline_dirty()
+        self.view.set_timeline(self.timeline(), self.combo_layer.currentText(), self.frame)
+        self.status.setText(f"The animation is {int(value)} frames long.")
+
+    def _layer_changed(self, *_):
+        self.view.set_timeline(self.timeline(), self.combo_layer.currentText(), self.frame)
+        self.load_values()
+        self.refresh_preview()
+
+    def write_key(self, frame):
+        layer = self.combo_layer.currentText()
+        if not layer:
+            self.status.setText("There is no layer to animate.")
+            return
+        line = self.timeline()
+        line.set_pose(layer, frame,
+                      pos=[self.spin_x.value(), self.spin_y.value()],
+                      scale=float(self.spin_scale.value()),
+                      rot=float(self.spin_rot.value()),
+                      opacity=self.spin_opacity.value() / 100.0)
+        self.app._mark_timeline_dirty()
+        self.frame = max(0, min(int(line.length) - 1, int(frame)))
+        self.spin_length.blockSignals(True)
+        self.spin_length.setValue(int(line.length))
+        self.spin_length.blockSignals(False)
+        self.view.set_timeline(line, layer, self.frame)
+        self.refresh_preview()
+        self.status.setText(f"Key at frame {self.frame} on '{layer}'. "
+                            f"{len(line.key_frames(layer))} key(s) on this layer.")
+
+    def delete_key(self):
+        layer = self.combo_layer.currentText()
+        if self.timeline().remove_pose(layer, self.frame):
+            self.app._mark_timeline_dirty()
+            self.view.set_timeline(self.timeline(), layer, self.frame)
+            self.load_values()
+            self.refresh_preview()
+            self.status.setText(f"Key at frame {self.frame} removed from '{layer}'.")
+        else:
+            self.status.setText(f"There is no key at frame {self.frame} on '{layer}'.")
+
+    def refresh_preview(self):
+        engine = getattr(self.app, "engine", None)
+        if engine is None or not getattr(engine, "layers", None) or engine.canvas_size is None:
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("Open a picture first")
+            return
+        cw, ch = engine.canvas_size
+        scale = min(1.0, 320.0 / max(1, cw), 210.0 / max(1, ch))
+        try:
+            rgb = timeline_frame_image(engine, self.timeline(), self.frame, scale)
+        except Exception as exc:
+            self.status.setText(f"The frame did not draw: {exc}")
+            return
+        if rgb is None:
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("No picture yet")
+            return
+        rgb = np.ascontiguousarray(rgb)
+        h, w = rgb.shape[:2]
+        image = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+        self.preview.setText("")
+        self.preview.setPixmap(QPixmap.fromImage(image))
+
+    def make_frames(self):
+        """Build every frame and hand them to a new Animation tab."""
+        engine = getattr(self.app, "engine", None)
+        if engine is None or not engine.layers:
+            self.status.setText("Open or make a picture first.")
+            return 0
+        line = self.timeline()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            frames = []
+            for frame in range(int(line.length)):
+                rgb = timeline_frame_image(engine, line, frame, 1.0)
+                if rgb is None:
+                    continue
+                rgba = np.ones(rgb.shape[:2] + (4,), np.float32)
+                rgba[:, :, :3] = np.asarray(rgb, np.float32) / 255.0
+                frames.append(rgba)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not frames:
+            self.status.setText("No frames were made.")
+            return 0
+        src = AnimationSource.blank(frames[0].shape[1], frames[0].shape[0],
+                                    len(frames), line.fps)
+        src.frames = frames
+        src.count = len(frames)
+        src.delays = [max(10, int(round(1000.0 / max(1.0, line.fps))))] * len(frames)
+        self.app.show_generated_animation(src, "Timeline")
+        self.status.setText(f"{len(frames)} frames made. They are in a new tab; "
+                            "use File > Export As there to save them.")
+        return len(frames)
 
 
 class ConverterDialog(QDialog):
@@ -6865,6 +7791,7 @@ def build_preview_engine(snap):
                     mask, layer.locked, effects)
         new.group = layer.group
         new.clipped = layer.clipped
+        new.adjust = copy.deepcopy(layer.adjust) if layer.adjust else None
         eng.layers.append(new)
     eng.active_layer_idx = min(snap.get("active", 0), max(0, len(eng.layers) - 1))
     return eng
@@ -17279,6 +18206,7 @@ class DocumentState:
         self.kind = "image"
         self.scene = None
         self.audio = None
+        self.timeline = AnimationTimeline()
 
     def title(self):
         name = self.doc_name or "Untitled"
@@ -17806,6 +18734,265 @@ class AudioSpectrum(QWidget):
                                     height * float(value)))
 
 
+RECORD_RATES = (44100, 48000, 22050, 96000)
+
+
+def audio_input_backend():
+    """The microphone library that is installed: 'sounddevice', 'pyaudio' or None."""
+    for name in ("sounddevice", "pyaudio"):
+        try:
+            __import__(name)
+            return name
+        except Exception:
+            continue
+    return None
+
+
+def wav_bytes(samples, rate):
+    """Mono float32 samples as the bytes of a 16-bit PCM WAV file."""
+    import wave
+    pcm = (np.clip(np.asarray(samples, np.float32), -1.0, 1.0) * 32767.0).astype("<i2")
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(max(1, int(rate)))
+        handle.writeframes(pcm.tobytes())
+    return buffer.getvalue()
+
+
+class AudioRecorder:
+    """Take sound from the default microphone.
+
+    It uses the `sounddevice` package, or `pyaudio` when that is the one that is
+    installed. Pass `module` in a test to give it a stand-in library.
+    """
+
+    MAX_SECONDS = 600.0
+
+    def __init__(self, rate=44100, channels=1, module=None):
+        self.rate = max(1000, int(rate))
+        self.channels = max(1, int(channels))
+        self.module = module
+        self.backend = None
+        self.chunks = []
+        self.frames = 0
+        self.level = 0.0
+        self.recording = False
+        self.error = None
+        self._stream = None
+
+    def available(self):
+        return self.module is not None or audio_input_backend() is not None
+
+    def start(self):
+        """Open the microphone. Returns True when the take has started."""
+        if self.recording:
+            return True
+        self.chunks = []
+        self.frames = 0
+        self.level = 0.0
+        self.error = None
+        module = self.module
+        if module is None:
+            self.backend = audio_input_backend()
+            if self.backend is None:
+                self.error = ("No microphone library is installed. "
+                              "Run: pip install sounddevice")
+                return False
+            module = __import__(self.backend)
+        else:
+            self.backend = getattr(module, "__name__", "test")
+        try:
+            if self.backend == "sounddevice":
+                stream = module.InputStream(samplerate=self.rate,
+                                            channels=self.channels,
+                                            dtype="float32",
+                                            callback=self._on_block)
+                stream.start()
+                self._stream = ("sounddevice", stream)
+            else:
+                audio = module.PyAudio()
+                stream = audio.open(format=module.paFloat32, channels=self.channels,
+                                    rate=self.rate, input=True,
+                                    frames_per_buffer=1024,
+                                    stream_callback=self._on_pyaudio)
+                stream.start_stream()
+                self._stream = ("pyaudio", audio, stream)
+        except Exception as exc:
+            self.error = str(exc)
+            self._stream = None
+            self.recording = False
+            return False
+        self.recording = True
+        return True
+
+    def stop(self):
+        """Close the microphone and return the take as mono float32 samples."""
+        if self.recording and self._stream is not None:
+            try:
+                if self._stream[0] == "sounddevice":
+                    self._stream[1].stop()
+                    self._stream[1].close()
+                else:
+                    self._stream[2].stop_stream()
+                    self._stream[2].close()
+                    self._stream[1].terminate()
+            except Exception:
+                pass
+        self._stream = None
+        self.recording = False
+        self.level = 0.0
+        return self.samples()
+
+    def samples(self):
+        """The take so far as one mono float32 array."""
+        if not self.chunks:
+            return np.zeros(0, dtype=np.float32)
+        data = np.concatenate(self.chunks, axis=0)
+        mono = data.mean(axis=1) if data.ndim == 2 else data
+        return np.ascontiguousarray(np.clip(mono, -1.0, 1.0), dtype=np.float32)
+
+    def seconds(self):
+        return float(self.frames) / float(self.rate)
+
+    def _push(self, block):
+        block = np.asarray(block, np.float32)
+        if block.ndim == 1:
+            block = block.reshape(-1, 1)
+        if not block.size:
+            return
+        if self.frames > self.rate * self.MAX_SECONDS:
+            return
+        self.chunks.append(block)
+        self.frames += int(block.shape[0])
+        self.level = float(np.clip(np.abs(block).max(), 0.0, 1.0))
+
+    def _on_block(self, indata, frames, time_info, status):
+        self._push(np.array(indata, dtype=np.float32, copy=True))
+
+    def _on_pyaudio(self, in_data, frame_count, time_info, status):
+        block = np.frombuffer(in_data, np.float32)
+        self._push(block.reshape(-1, self.channels).copy())
+        return (None, 0)
+
+
+class RecordDialog(QDialog):
+    """Record a take from the microphone and hand it to the audio editor."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Record from the Microphone")
+        self.setMinimumWidth(420)
+        self.take = None
+        self.recorder = None
+        layout = QVBoxLayout(self)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Rate:"))
+        self.combo_rate = QComboBox()
+        for rate in RECORD_RATES:
+            self.combo_rate.addItem(f"{rate:,} Hz", rate)
+        row.addWidget(self.combo_rate)
+        row.addWidget(QLabel("Channels:"))
+        self.combo_channels = QComboBox()
+        self.combo_channels.addItem("Mono", 1)
+        self.combo_channels.addItem("Stereo", 2)
+        row.addWidget(self.combo_channels)
+        layout.addLayout(row)
+
+        self.btn_record = QPushButton("Start Recording")
+        self.btn_record.setCheckable(True)
+        self.btn_record.clicked.connect(self._toggle)
+        layout.addWidget(self.btn_record)
+
+        self.meter = QProgressBar()
+        self.meter.setRange(0, 100)
+        self.meter.setValue(0)
+        self.meter.setFormat("Level %p%")
+        layout.addWidget(self.meter)
+
+        self.clock = QLabel("0:00.00 recorded")
+        self.clock.setStyleSheet("color: #a1a1aa; font-family: Consolas;")
+        layout.addWidget(self.clock)
+
+        backend = audio_input_backend()
+        if backend is None:
+            self.message = QLabel("No microphone library is installed, so this window "
+                                  "cannot record yet. Run: pip install sounddevice")
+        else:
+            self.message = QLabel(f"Microphone library: {backend}. The app records "
+                                  "from the default input device.")
+        self.message.setWordWrap(True)
+        self.message.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.message)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        self.btn_ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.btn_ok.setText("Use This Take")
+        self.btn_ok.setEnabled(False)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(80)
+        self.timer.timeout.connect(self._tick)
+
+    def _toggle(self, on):
+        if on:
+            self._begin()
+        else:
+            self._finish()
+
+    def _begin(self):
+        rate = int(self.combo_rate.currentData() or 44100)
+        channels = int(self.combo_channels.currentData() or 1)
+        self.recorder = AudioRecorder(rate, channels)
+        if not self.recorder.start():
+            self.btn_record.blockSignals(True)
+            self.btn_record.setChecked(False)
+            self.btn_record.blockSignals(False)
+            self.btn_record.setText("Start Recording")
+            self.message.setText(self.recorder.error or "The microphone did not open.")
+            self.recorder = None
+            return
+        self.btn_record.setText("Stop Recording")
+        self.btn_ok.setEnabled(False)
+        self.timer.start()
+
+    def _finish(self):
+        self.timer.stop()
+        self.btn_record.blockSignals(True)
+        self.btn_record.setChecked(False)
+        self.btn_record.blockSignals(False)
+        self.btn_record.setText("Start Recording")
+        self.meter.setValue(0)
+        if self.recorder is None:
+            return
+        samples = self.recorder.stop()
+        if samples.size:
+            self.take = (samples, self.recorder.rate)
+            self.btn_ok.setEnabled(True)
+            self.clock.setText(f"{fmt_clock(self.recorder.seconds())} ready to use")
+            self.message.setText("Press Use This Take to put it in the audio editor.")
+        else:
+            self.message.setText("Nothing was recorded. Check the microphone and try again.")
+
+    def _tick(self):
+        if self.recorder is None:
+            return
+        self.meter.setValue(int(round(self.recorder.level * 100.0)))
+        self.clock.setText(f"{fmt_clock(self.recorder.seconds())} recorded")
+
+    def reject(self):
+        if self.recorder is not None and self.recorder.recording:
+            self.recorder.stop()
+        self.timer.stop()
+        super().reject()
+
+
 class AudioEditor(QWidget):
     """A whole sound studio in one tab: wave view, transport, tools and effects."""
 
@@ -17853,6 +19040,9 @@ class AudioEditor(QWidget):
         self.btn_open = QPushButton("Open Sound...")
         self.btn_open.setToolTip("Open a sound file, or a video file to take its sound")
         self.btn_open.clicked.connect(lambda: self.open_file())
+        self.btn_record = QPushButton("Record...")
+        self.btn_record.setToolTip("Record from the microphone and put the take in this sound")
+        self.btn_record.clicked.connect(self.open_record_dialog)
         self.btn_save = QPushButton("Save As...")
         self.btn_save.setToolTip("Write the whole sound to a file")
         self.btn_save.clicked.connect(self.save_as)
@@ -17890,7 +19080,7 @@ class AudioEditor(QWidget):
         self.btn_redo = QPushButton("Redo")
         self.btn_redo.setToolTip("Redo the last undone change")
         self.btn_redo.clicked.connect(self.redo)
-        for widget in (self.btn_open, self.btn_save, self.btn_export):
+        for widget in (self.btn_open, self.btn_record, self.btn_save, self.btn_export):
             top.addWidget(widget)
         top.addSpacing(8)
         for widget in (self.btn_play, self.btn_stop, self.chk_loop, self.combo_rate):
@@ -18417,6 +19607,47 @@ class AudioEditor(QWidget):
             return False
         self.load_data(data, rate, path, os.path.basename(path))
         return True
+
+    def open_record_dialog(self):
+        """Record a take and put it in this sound."""
+        dialog = RecordDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.take is None:
+            return
+        samples, rate = dialog.take
+        self.insert_recording(samples, rate)
+
+    def insert_recording(self, samples, rate, name="Recording"):
+        """Put a recorded take into this sound at the playhead.
+
+        A take with another sample rate is stretched to this sound's rate. A
+        selection is replaced, as a paste does.
+        """
+        data = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if not data.size:
+            self._say("Nothing was recorded.")
+            return 0
+        rate = max(1000, int(rate))
+        if self.data is None:
+            self.load_data(data.reshape(-1, 1), rate, None, name)
+            self.mark_dirty(True)
+            self.undo_stack = []
+            self.redo_stack = []
+            self._sync_buttons()
+            self._say(f"{name} in this tab: {fmt_clock(len(data) / rate)} at {rate:,} Hz.")
+            return len(data)
+        if rate != self.rate:
+            count = max(1, int(round(len(data) * self.rate / float(rate))))
+            source = np.arange(len(data), dtype=np.float64)
+            target = np.linspace(0.0, float(len(data) - 1), count)
+            data = np.interp(target, source, data).astype(np.float32)
+        data = data.reshape(-1, 1)
+        begin, end = self._target()
+        self._begin_change()
+        merged = np.concatenate([self.data[:begin], data, self.data[end:]], axis=0)
+        self.sel = (begin, begin + len(data))
+        self._commit(merged, f"Put {fmt_clock(len(data) / self.rate)} of recorded sound "
+                             f"at {fmt_clock(begin / self.rate)}.")
+        return len(data)
 
     def load_data(self, data, rate, path=None, name=None):
         self.stop()
@@ -19474,6 +20705,10 @@ class OmniPixelApp(QMainWindow):
                      "QTabBar::tab:selected { background: #3a3a42;"
                      " color: #ffffff; }")
 
+        self.tab_bar.setStyleSheet(tab_style)
+        self.start_tab_bar.setStyleSheet(tab_style)
+
+        # FreeCAD puts the document tabs under the view, with a Start tab first.
         tab_row = QHBoxLayout()
         tab_row.setSpacing(2)
         tab_row.addWidget(self.start_tab_bar)
@@ -19634,6 +20869,7 @@ class OmniPixelApp(QMainWindow):
             "Click the eye at the start of a row to show or hide that layer")
         self.layer_list.currentRowChanged.connect(self._on_layer_selected)
         self.layer_list.eye_clicked.connect(self._toggle_layer_from_eye)
+        self.layer_list.itemDoubleClicked.connect(self._on_layer_double_clicked)
         layer_layout.addWidget(self.layer_list)
 
         blend_row = QHBoxLayout()
@@ -19908,6 +21144,14 @@ class OmniPixelApp(QMainWindow):
         self._action(m_layer, "New Layer", self._create_blank_layer, "Ctrl+Shift+N")
         self._action(m_layer, "New Solid Color Layer", self._solid_layer)
         self._action(m_layer, "Layer Style (Effects)...", self.layer_style)
+        m_adjust = m_layer.addMenu("New Adjustment Layer")
+        self._action(m_adjust, "Curves...",
+                     lambda: self._new_adjustment_layer("curves"))
+        self._action(m_adjust, "Levels...",
+                     lambda: self._new_adjustment_layer("levels"))
+        self._action(m_adjust, "Hue / Saturation...",
+                     lambda: self._new_adjustment_layer("hue_sat"))
+        self._action(m_layer, "Edit Adjustment...", self._edit_active_adjustment)
         self._action(m_layer, "Edit Text...", self.edit_text_layer)
         self._action(m_layer, "New Group...", self._new_group)
         self._action(m_layer, "Duplicate Layer", self._duplicate_layer, "Ctrl+J")
@@ -20052,18 +21296,21 @@ class OmniPixelApp(QMainWindow):
         m_anim = m_mode.addMenu("Animation")
         self._action(m_anim, "Open Animation...", self.open_animation)
         self._action(m_anim, "New Animation...", self.new_animation)
+        self._action(m_anim, "Keyframe Timeline...", self.open_timeline, "Ctrl+Alt+T")
         self._action(m_mode, "Video Mode...", self.open_video_frames)
         m_mode.addSeparator()
         self._action(m_mode, "3D Object Editor", self.open_object_editor)
         m_mode.addSeparator()
         self._action(m_mode, "Audio Editor", self.open_audio_editor, "Ctrl+Alt+E")
         self._action(m_mode, "Open Audio File...", self.open_audio_file)
+        self._action(m_mode, "Record from Microphone...", self.record_audio)
 
         # Menu bar of the audio tab. It shows only while a sound tab is open.
         self.m_audio = bar.addMenu("&Audio")
         self._audio_actions = []
         for label, slot in (
                 ("Open Sound...", self.open_audio_file),
+                ("Record from Microphone...", self.record_audio),
                 ("Save As...", lambda: self.audio_editor.save_as()),
                 ("Export Selection...", lambda: self.audio_editor.export_selection()),
                 ("Play / Pause", lambda: self.audio_editor.toggle_play()),
@@ -21050,7 +22297,9 @@ class OmniPixelApp(QMainWindow):
             try:
                 scene = (doc.scene.to_dict()
                          if getattr(doc, "kind", "image") == "3d" and doc.scene else None)
-                doc.engine.save_project(path, scene)
+                doc.engine.save_project(
+                    path, scene,
+                    doc.timeline.to_dict() if getattr(doc, "timeline", None) else None)
                 doc.autosaved_version = version
                 if index == self.current_doc:
                     self._autosaved_version = version
@@ -21478,6 +22727,38 @@ class OmniPixelApp(QMainWindow):
         self.status_label.setText(
             f"Video mode: {os.path.basename(path)} — {src.count} frames at {src.fps:.0f} fps."
             " Edit the frame, then press Next.")
+
+    def open_timeline(self):
+        """Open the keyframe timeline window."""
+        if not self.engine.layers:
+            QMessageBox.information(self, "Keyframe Timeline",
+                                    "Open or make a picture first.")
+            return
+        dialog = getattr(self, "timeline_dialog", None)
+        if dialog is None:
+            self.timeline_dialog = TimelineDialog(self)
+            dialog = self.timeline_dialog
+        dialog.refresh_state()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def show_generated_animation(self, source, name="Timeline"):
+        """Open frames that the timeline made in a new Animation tab."""
+        self.add_tab()
+        self._close_video()
+        self.anim = source
+        self.anim_export_type = "gif"
+        self.frame_mode = "animation"
+        self.frame_items = [("src", i) for i in range(max(1, source.count))]
+        self.video_fps.setValue(min(60.0, max(1.0, source.fps)))
+        self.video_slider.setRange(0, max(0, source.count - 1))
+        self.video_panel.setVisible(True)
+        self._video_show_frame(0)
+        self.status_label.setText(
+            f"{name}: {source.count} frames at {source.fps:.1f} fps in a new tab. "
+            "Use the export button in the frame bar to save it.")
+        self._sync_tab_name()
 
     def open_animation(self):
         """Open an animated picture or a video and edit it one frame at a time."""
@@ -22554,6 +23835,16 @@ class OmniPixelApp(QMainWindow):
         self.after_selection_change()
         self.update_preview()
 
+    def _mark_timeline_dirty(self):
+        """A timeline key is unsaved work in this project."""
+        self._dirty = True
+        if self.docs and 0 <= self.current_doc < len(self.docs):
+            doc = self.docs[self.current_doc]
+            doc.dirty = True
+            doc.timeline = getattr(self, "timeline", None)
+            doc.autosaved_version = -1
+        self._update_title()
+
     def _mark_3d_dirty(self):
         """A change in the 3D tab means the tab has unsaved work."""
         self._dirty = True
@@ -22718,6 +24009,58 @@ class OmniPixelApp(QMainWindow):
         self.engine.add_blank_layer()
         self.refresh_layer_list()
         self.update_preview()
+
+    def record_audio(self):
+        """Show the audio editor and record a take into it."""
+        if getattr(self, "_doc_kind", "image") != "audio":
+            self.open_audio_editor()
+        self.audio_editor.open_record_dialog()
+
+    def _new_adjustment_layer(self, kind):
+        """Add a live adjustment layer and open its settings."""
+        if self.engine.canvas_size is None:
+            self.engine.canvas_size = (1280, 800)
+            self.engine.add_blank_layer()
+        self._push_history()
+        layer = self.engine.add_adjustment_layer(kind)
+        self.refresh_layer_list()
+        self._edit_adjustment(layer)
+        self.update_preview()
+        self.status_label.setText(
+            f"Added a {layer.name} adjustment layer. It changes the layers under it.")
+
+    def _edit_active_adjustment(self):
+        layer = self.engine.active_layer()
+        if layer is None or not is_adjustment(layer):
+            self.status_label.setText("Pick an adjustment layer in the list first.")
+            return
+        self._edit_adjustment(layer)
+
+    def _edit_adjustment(self, layer):
+        """Open the settings of an adjustment layer and keep the result."""
+        dialog = AdjustmentLayerDialog(layer.adjust, layer.name, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        self._push_history()
+        layer.adjust = dialog.result_adjustment()
+        layer.name = dialog.result_name(layer.name)
+        self.engine._cached_composite = None
+        self.engine.version = getattr(self.engine, "version", 0) + 1
+        self.refresh_layer_list()
+        self.update_preview()
+        self.status_label.setText(f"The {layer.name} layer changed. The pixels below are safe.")
+        return True
+
+    def _on_layer_double_clicked(self, item):
+        index = item.data(Qt.ItemDataRole.UserRole)
+        if index is None or index >= len(self.engine.layers):
+            return
+        self.engine.active_layer_idx = int(index)
+        layer = self.engine.layers[int(index)]
+        if is_adjustment(layer):
+            self._edit_adjustment(layer)
+        elif layer.text_info:
+            self.edit_text_layer()
 
     def _solid_layer(self):
         color = QColorDialog.getColor(QColor(*self.canvas.brush_color), self, "Solid Color Layer")
@@ -23411,6 +24754,8 @@ class OmniPixelApp(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         width, height = dlg.size()
+        # A new picture gets its own tab, so the open picture stays as it is.
+        self.add_tab()
         self._make_new_document(width, height)
 
     # ---------- project tabs ----------
@@ -23418,6 +24763,7 @@ class OmniPixelApp(QMainWindow):
         """Take a copy of the state of the project on screen."""
         doc = DocumentState()
         doc.engine = self.engine
+        doc.timeline = getattr(self, "timeline", None) or AnimationTimeline()
         doc.history = self.history
         doc.redo_stack = self.redo_stack
         doc.doc_name = self._doc_name
@@ -23474,6 +24820,10 @@ class OmniPixelApp(QMainWindow):
             if widget is not None:
                 widget.setVisible(show)
         self.engine = doc.engine
+        self.timeline = getattr(doc, "timeline", None) or AnimationTimeline()
+        dialog = getattr(self, "timeline_dialog", None)
+        if dialog is not None and dialog.isVisible():
+            dialog.refresh_state()
         self.history = doc.history
         self.redo_stack = doc.redo_stack
         self._doc_name = doc.doc_name
@@ -23539,6 +24889,7 @@ class OmniPixelApp(QMainWindow):
         engine.params = dict(DEFAULT_PARAMS)
         engine.selection = None
         doc.engine = engine
+        doc.timeline = AnimationTimeline()
         return doc
 
     def menu_3d(self, workbench, command):
@@ -23680,19 +25031,38 @@ class OmniPixelApp(QMainWindow):
             + note)
         return True
 
+    def _next_untitled_name(self, keep_current_name=False):
+        """A name for a new project that no other tab has.
+
+        `keep_current_name` counts the open project too, so a new tab never
+        takes the name of the tab that is open.
+        """
+        docs = getattr(self, "docs", []) or []
+        here = getattr(self, "current_doc", -1)
+        used = {doc.doc_name for i, doc in enumerate(docs)
+                if keep_current_name or i != here}
+        number = 1
+        while f"Untitled {number}" in used:
+            number += 1
+        return f"Untitled {number}"
+
     def add_tab(self):
         """Open another project in a new tab."""
         if getattr(self, "tab_bar", None) is None or not self.docs:
             return
         self.docs[self.current_doc] = self._capture_doc()
-        self.docs.append(self._blank_doc())
+        doc = self._blank_doc()
+        doc.doc_name = self._next_untitled_name(keep_current_name=True)
+        self.docs.append(doc)
         index = len(self.docs) - 1
         self.tab_bar.blockSignals(True)
-        self.tab_bar.addTab(self.docs[index].title())
+        self.tab_bar.addTab(doc.title())
         self.tab_bar.blockSignals(False)
         self.tab_bar.setCurrentIndex(index)
+        self._doc_name = doc.doc_name
+        self._sync_tab_name()
         self.status_label.setText(
-            "New project tab. Copy and paste work in every tab.")
+            f"New tab: {doc.doc_name}. Copy and paste work in every tab.")
 
     def _tab_changed(self, index):
         if self._syncing_tabs or index < 0 or index >= len(self.docs):
@@ -23787,7 +25157,7 @@ class OmniPixelApp(QMainWindow):
         mark = " • unsaved" if getattr(self, "_dirty", False) else ""
         self.setWindowTitle(f"{name}{mark} — OmniPixel Studio")
 
-    def _make_new_document(self, width, height):
+    def _make_new_document(self, width, height, name=None):
         if width * height > 120_000_000:
             QMessageBox.warning(self, "New Canvas",
                                 "That canvas is too large. Use 12000 x 10000 or less.")
@@ -23801,7 +25171,14 @@ class OmniPixelApp(QMainWindow):
         self.engine.active_layer_idx = 0
         self.engine.groups = []
         self.engine.version = getattr(self.engine, "version", 0) + 1
-        self._doc_name = "Untitled"
+        self._doc_name = name or self._next_untitled_name()
+        self.timeline = AnimationTimeline()
+        if getattr(self, "docs", None) and 0 <= self.current_doc < len(self.docs):
+            self.docs[self.current_doc].timeline = self.timeline
+        self._doc_kind = "image"
+        center = getattr(self, "center_stack", None)
+        if center is not None:
+            center.setCurrentWidget(self.canvas)
         self.selection_outline = []
         self.history = []
         self.redo_stack = []
@@ -23811,6 +25188,7 @@ class OmniPixelApp(QMainWindow):
         self.refresh_layer_list()
         self.canvas.fit_to_window()
         self.update_preview()
+        self._sync_tab_name()
         self.status_label.setText(f"New canvas: {int(width)} x {int(height)} px")
 
     def open_image(self):
@@ -23870,7 +25248,9 @@ class OmniPixelApp(QMainWindow):
         try:
             scene = (self.view3d.scene.to_dict()
                      if getattr(self, "_doc_kind", "image") == "3d" else None)
-            self.engine.save_project(path, scene)
+            self.engine.save_project(
+                path, scene,
+                self.timeline.to_dict() if getattr(self, "timeline", None) else None)
             self._doc_name = os.path.basename(path)
             self._dirty = False
             self.docs[self.current_doc] = self._capture_doc()
@@ -23892,6 +25272,14 @@ class OmniPixelApp(QMainWindow):
     def _load_project_file(self, path, quiet=False, doc_name=None):
         try:
             self.engine.load_project(path)
+            self.timeline = (AnimationTimeline.from_dict(self.engine.last_timeline)
+                             if getattr(self.engine, "last_timeline", None)
+                             else AnimationTimeline())
+            if getattr(self, "docs", None) and 0 <= self.current_doc < len(self.docs):
+                self.docs[self.current_doc].timeline = self.timeline
+            dialog = getattr(self, "timeline_dialog", None)
+            if dialog is not None and dialog.isVisible():
+                dialog.refresh_state()
             self._show_loaded_scene()
             self._doc_name = doc_name or os.path.basename(path)
             self.history = []
@@ -23941,7 +25329,8 @@ class OmniPixelApp(QMainWindow):
                           layer.blend_mode, bool(layer.clipped), layer.group,
                           _small_signature(layer.rgba), _small_signature(layer.mask),
                           getattr(layer, "_paint_version", 0),
-                          bool(layer_has_effects(layer))))
+                          bool(layer_has_effects(layer)),
+                          json.dumps(layer.adjust, sort_keys=True) if layer.adjust else ""))
         for g in self.engine.groups:
             parts.append(("group", g.get("name"), bool(g.get("visible", True)),
                           round(float(g.get("opacity", 1.0)), 3), g.get("blend")))

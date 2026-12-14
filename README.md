@@ -88,6 +88,9 @@ Each layer has its own opacity, visibility eye and lock. You can also:
 - Add a layer mask from a selection, apply it or remove it.
 - Clip one layer to the layer below.
 - Add a solid colour layer, a text layer, or layer effects.
+- Add a live **adjustment layer**: Curves, Levels or Hue / Saturation. It
+  changes the layers under it and the pixels stay as they are. Double-click
+  it in the list to change it, or use **Layer > Edit Adjustment**.
 - Duplicate, move, merge down and flatten.
 - Export every layer to a PSD file with **File > Export Layers as PSD**.
 
@@ -102,6 +105,7 @@ tabs. The **Image > Adjustments** menu adds:
 
 - Auto Tone, Auto Contrast, Auto Color
 - Brightness / Contrast, Hue / Saturation, Color Balance, Levels
+- Curves, with a master curve and one curve for each colour, and four presets
 - Posterize, Threshold
 - Desaturate, Invert, Sepia
 
@@ -128,6 +132,9 @@ Magic Cutout** and **Image > Remove Background** cut the background away.
 
 ### Canvas and files
 
+- **File > New Canvas** opens a new picture in its own tab, so the open
+  picture stays as it is. The project tabs sit under the picture, and the **+**
+  button starts another one.
 - **Image > Image Size** and **Canvas Size** change the picture size.
 - **Image Rotation** turns the canvas by 90, 180 or 270 degrees. The flip
   commands mirror the canvas or one layer.
@@ -214,6 +221,9 @@ left, effects on the right, and the wave in the middle.*
   reverse and invert phase. **Select the time** picks a length in seconds.
 - **Effects:** apply gain, fade in, fade out, low-pass, high-pass, bass,
   treble, noise gate, compressor, echo, reverb and change speed.
+- **Record:** press **Record...** to take sound from the microphone. The take
+  goes in at the playhead and replaces the selection. The builds carry the
+  `sounddevice` package, which brings the PortAudio library with it.
 - **More:** insert one second of silence, duplicate to mono, make stereo, undo
   and redo.
 - **Files:** open MP3, WAV, FLAC, OGG, Opus, M4A, AAC, AIFF, WMA and the sound
@@ -230,6 +240,11 @@ The **&Audio** menu holds the same commands while an audio tab is open.
   animated GIF, an animated WebP, or a video file: MP4, MOV, AVI, MKV, WebM,
   M4V or MPG.
 - **Convert > Video Style Converter** gives a video a new look.
+- **Mode > Animation > Keyframe Timeline** (Ctrl+Alt+T) keys a layer's
+  position, scale, rotation and opacity. Move the playhead to see the frame,
+  press **Add Key**, and **Make Frames** builds every frame in a new Animation
+  tab. Each tab keeps its own timeline, and the keys are saved in the `.omp`
+  project. A new canvas starts with an empty timeline.
 - **Convert > Image to 3D Object** builds an STL or OBJ relief from the light
   or the clear shape of a picture.
 
@@ -309,7 +324,13 @@ the keys and what each tool does. **Help > About OmniPixel** shows the version.
 2. Install the packages:
 
    ```bash
-   pip install PyQt6 numpy opencv-python pillow imageio-ffmpeg
+   pip install -r requirements.txt
+   ```
+
+   Or name the packages yourself:
+
+   ```bash
+   pip install PyQt6 numpy opencv-python pillow imageio-ffmpeg sounddevice
    ```
 
 3. Start the app:
@@ -318,7 +339,8 @@ the keys and what each tool does. **Help > About OmniPixel** shows the version.
    python omnipixel-v5.py
    ```
 
-`imageio-ffmpeg` gives the audio editor its video and sound support. `rawpy`
+`imageio-ffmpeg` gives the audio editor its video and sound support.
+`sounddevice` gives it the microphone. `rawpy`
 is optional. Install it to open camera RAW files:
 
 ```bash
@@ -443,7 +465,7 @@ maths runs on every CPU core.
 ## Tests
 
 The test suite covers the image editor, the 3D tab, the engines and the audio
-editor. The last run passed **184 of 184 checks**.
+editor. The last run passed **213 of 213 checks**.
 
 Run the tests without a screen:
 

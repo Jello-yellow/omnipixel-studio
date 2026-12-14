@@ -1,0 +1,12 @@
+# Packages that OmniPixel Studio needs.
+# Run:  pip install -r requirements.txt
+
+PyQt6
+numpy
+opencv-python
+pillow
+imageio-ffmpeg
+
+# The audio editor takes sound from the microphone with sounddevice.
+# It brings PortAudio with it, so no other install is needed.
+sounddevice

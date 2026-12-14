@@ -2300,6 +2300,246 @@ def main():
           not clipped, clipped[:4])
 
     win.close()
+    # --- curves and adjustment layers -------------------------------------
+    check("Curves: a straight line leaves the tone alone",
+          np.allclose(omp.curve_lut([[0, 0], [255, 255]]),
+                      np.linspace(0, 1, 256), atol=0.01))
+    pulled = omp.curve_lut([[0, 0], [128, 160], [255, 255]])
+    check("Curves: a pulled point lifts the midtones",
+          float(pulled[128]) > 0.6 and float(pulled[0]) == 0.0
+          and abs(float(pulled[255]) - 1.0) < 1e-6, round(float(pulled[128]), 3))
+    flat = np.full((8, 8, 3), 0.5, np.float32)
+    lift_curve = omp.default_adjustment("curves")
+    lift_curve["curves"]["master"] = [[0, 0], [128, 190], [255, 255]]
+    lifted_mean = float(omp.apply_adjustment(flat, lift_curve).mean())
+    check("Curves: the adjustment lifts a flat grey", lifted_mean > 0.6,
+          round(lifted_mean, 3))
+
+    win._make_new_document(64, 48)
+    win.engine.layers[0].rgba[:, :, :3] = 0.25
+    win.engine.layers[0].rgba[:, :, 3] = 1.0
+    plain = float(win.engine.render(1.0).astype(np.float32).mean())
+    win._push_history()
+    live = win.engine.add_adjustment_layer("curves")
+    live.adjust["curves"]["master"] = [[0, 0], [128, 190], [255, 255]]
+    bright = float(win.engine.render(1.0).astype(np.float32).mean())
+    check("Adjustment layer: it brightens the picture under it",
+          bright > plain + 5, (round(plain, 1), round(bright, 1)))
+    check("Adjustment layer: it has no pixels of its own",
+          omp.is_adjustment(live) and live.rgba.shape[0] == 1)
+    live.adjust["curves"]["master"] = [[0, 0], [255, 255]]
+    back = float(win.engine.render(1.0).astype(np.float32).mean())
+    check("Adjustment layer: a new curve shows at once", abs(back - plain) < 1.0,
+          round(back, 1))
+    win.undo()
+    check("Adjustment layer: undo takes it back",
+          not any(omp.is_adjustment(l) for l in win.engine.layers))
+    win.redo()
+    check("Adjustment layer: redo brings it back",
+          any(omp.is_adjustment(l) for l in win.engine.layers))
+    small_engine = omp.build_preview_engine(omp.preview_snapshot(win.engine, 0.5))
+    check("Preview: the small copy keeps the adjustment layer",
+          any(omp.is_adjustment(l) for l in small_engine.layers))
+
+    line = omp.AnimationTimeline(12.0, 24)
+    line.set_pose("Box", 0, pos=[0, 0], scale=1.0, rot=0.0, opacity=1.0)
+    project_path = os.path.join(TMP, "adjust_layers.omp")
+    win.engine.save_project(project_path, None, line.to_dict())
+    reader = omp.PhotoshopEngine()
+    reader.load_project(project_path)
+    check("Project: an adjustment layer keeps its curve",
+          any(omp.is_adjustment(l) and "curves" in l.adjust for l in reader.layers))
+    check("Project: the keyframe timeline is saved",
+          reader.last_timeline is not None
+          and omp.AnimationTimeline.from_dict(reader.last_timeline).length == 24)
+
+    # --- keyframe timeline -------------------------------------------------
+    line = omp.AnimationTimeline(12.0, 24)
+    line.set_pose("Sky", 0, pos=[0, 0], scale=1.0, rot=0.0, opacity=1.0)
+    line.set_pose("Sky", 10, pos=[100, 0], scale=2.0, rot=90.0, opacity=0.5)
+    middle = line.values("Sky", 5)
+    check("Timeline: a pose writes four keys",
+          len(line.keys("Sky", "pos")) == 2 and len(line.key_frames("Sky")) == 2)
+    check("Timeline: the values glide between two keys",
+          abs(middle["pos"][0] - 50.0) < 1e-6 and abs(middle["scale"] - 1.5) < 1e-6
+          and abs(middle["rot"] - 45.0) < 1e-6
+          and abs(middle["opacity"] - 0.75) < 1e-6, middle)
+    check("Timeline: after the last key the value stays",
+          line.values("Sky", 20)["opacity"] == 0.5)
+    check("Timeline: a value with no keys is normal",
+          line.values("Other", 3)["scale"] == 1.0)
+    check("Timeline: it saves and loads",
+          abs(omp.AnimationTimeline.from_dict(line.to_dict())
+              .values("Sky", 5)["scale"] - 1.5) < 1e-6)
+    check("Timeline: it deletes a key",
+          line.remove_pose("Sky", 10) and len(line.keys("Sky", "rot")) == 1,
+          line.keys("Sky", "rot"))
+
+    win._make_new_document(64, 48)
+    win.engine.layers[0].rgba[:] = 1.0
+    box = omp.Layer("Box", np.zeros((48, 64, 4), np.float32))
+    box.rgba[10:20, 5:15, :3] = 0.0
+    box.rgba[10:20, 5:15, 3] = 1.0
+    win.engine.layers.append(box)
+    slide = omp.AnimationTimeline(12.0, 24)
+    slide.set_pose("Box", 0, pos=[0, 0])
+    slide.set_pose("Box", 10, pos=[30, 0])
+    first = omp.timeline_frame_image(win.engine, slide, 0, 1.0)
+    moved = omp.timeline_frame_image(win.engine, slide, 10, 1.0)
+    check("Timeline: a frame moves the layer it keys",
+          first is not None and moved is not None
+          and int(first[15, 8].mean()) < 60 and int(moved[15, 38].mean()) < 60
+          and int(moved[15, 8].mean()) > 200,
+          (int(first[15, 8].mean()), int(moved[15, 38].mean())))
+
+    win.timeline = omp.AnimationTimeline(12.0, 12)
+    timeline_window = omp.TimelineDialog(win)
+    timeline_window.write_key(0)
+    timeline_window.write_key(6)
+    check("Timeline window: Add Key writes on the open layer",
+          len(timeline_window.timeline().key_frames("Background")) == 2,
+          timeline_window.timeline().key_frames("Background"))
+    timeline_window.show_frame(6)
+    check("Timeline window: the playhead draws the frame",
+          timeline_window.frame == 6
+          and not timeline_window.preview.pixmap().isNull())
+    timeline_window.close()
+
+    # --- microphone recording ---------------------------------------------
+    class FakeMic:
+        opened = []
+
+        @staticmethod
+        def InputStream(**options):
+            FakeMic.opened.append(options)
+
+            class FakeStream:
+                def start(self):
+                    pass
+
+                def stop(self):
+                    pass
+
+                def close(self):
+                    pass
+
+            return FakeStream()
+
+    FakeMic.__name__ = "sounddevice"
+    recorder = omp.AudioRecorder(22050, 1, module=FakeMic)
+    started = recorder.start()
+    recorder._push(np.full((120, 1), 0.5, np.float32))
+    recorder._push(np.full((80, 1), -0.25, np.float32))
+    take = recorder.stop()
+    check("Recorder: it opens the microphone library and keeps the sound",
+          started and len(take) == 200 and abs(float(take[0]) - 0.5) < 1e-6
+          and bool(FakeMic.opened), (len(take), FakeMic.opened[:1]))
+    raw = omp.wav_bytes(take, 22050)
+    check("Recorder: a take becomes a 16-bit WAV",
+          raw[:4] == b"RIFF" and len(raw) > 200, len(raw))
+    record_window = omp.RecordDialog()
+    wanted = ("pip install sounddevice" if omp.audio_input_backend() is None
+              else "Microphone library")
+    check("Recorder: the window tells the user what is needed",
+          wanted in record_window.message.text(), record_window.message.text()[:40])
+    record_window.close()
+
+    win.audio_editor.clear_all()
+    win.audio_editor.insert_recording(take, 22050)
+    check("Audio: a take fills an empty sound",
+          win.audio_editor.data is not None and len(win.audio_editor.data) == 200)
+    win.audio_editor.clear_all()
+    win.audio_editor.load_data(np.zeros((400, 1), np.float32), 22050, None, "Take test")
+    win.audio_editor.sel = (100, 200)
+    made = win.audio_editor.insert_recording(take, 22050)
+    check("Audio: a take replaces the selection",
+          made == 200 and len(win.audio_editor.data) == 500
+          and win.audio_editor.sel == (100, 300),
+          (made, len(win.audio_editor.data), win.audio_editor.sel))
+    win.audio_editor.clear_all()
+    check("Audio: the editor has a Record button",
+          hasattr(win.audio_editor, "btn_record"))
+
+    bar_menus = {a.text(): a.menu() for a in win.menuBar().actions()
+                 if a.menu() is not None}
+    layer_labels = [a.text() for a in all_actions(bar_menus["&Layer"])]
+    check("Menu: the Layer menu offers adjustment layers",
+          "Curves..." in layer_labels and "Edit Adjustment..." in layer_labels)
+    mode_labels = [a.text() for a in all_actions(bar_menus["&Mode"])]
+    check("Menu: Mode offers the keyframe timeline",
+          "Keyframe Timeline..." in mode_labels)
+    audio_labels = [a.text() for a in all_actions(bar_menus["&Audio"])]
+    check("Menu: the Audio menu offers recording",
+          "Record from Microphone..." in audio_labels)
+
+    # --- one keyframe timeline for each tab --------------------------------
+    win._make_new_document(64, 48)
+    win.timeline.set_pose("Background", 0, pos=[0, 0])
+    first_tab = win.current_doc
+    win.add_tab()
+    check("Timeline: a new tab starts with no keys", not win.timeline.tracks,
+          win.timeline.tracks)
+    win.timeline.set_pose("Background", 3, pos=[10, 0])
+    second_tab = win.current_doc
+    win.tab_bar.setCurrentIndex(first_tab)
+    check("Timeline: each tab keeps its own keys",
+          win.current_doc == first_tab
+          and win.timeline.key_frames("Background") == [0],
+          (win.current_doc, win.timeline.key_frames("Background")))
+    win.tab_bar.setCurrentIndex(second_tab)
+    check("Timeline: the keys stay in the tab that made them",
+          win.timeline.key_frames("Background") == [3],
+          win.timeline.key_frames("Background"))
+    win._make_new_document(64, 48)
+    check("Timeline: a new canvas starts with an empty timeline",
+          not win.timeline.tracks, win.timeline.tracks)
+    window = omp.TimelineDialog(win)
+    window.show()
+    app.processEvents()
+    win.add_tab()
+    check("Timeline window: it follows the tab that is open",
+          window.timeline() is win.timeline)
+    window.close()
+
+    # --- New Canvas opens its own tab --------------------------------------
+    class FakeSizeDialog:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def exec(self):
+            return omp.QDialog.DialogCode.Accepted
+
+        def size(self):
+            return (300, 200)
+
+    real_size_dialog = omp.CanvasSizeDialog
+    omp.CanvasSizeDialog = FakeSizeDialog
+    try:
+        tabs_before = win.tab_bar.count()
+        names_before = {win.tab_bar.tabText(i) for i in range(tabs_before)}
+        win.new_blank_canvas()
+    finally:
+        omp.CanvasSizeDialog = real_size_dialog
+    check("New Canvas: the picture opens in its own tab",
+          win.tab_bar.count() == tabs_before + 1
+          and win.engine.canvas_size == (300, 200)
+          and win.tab_bar.currentIndex() == tabs_before
+          and win.center_stack.currentWidget() is win.canvas,
+          (win.tab_bar.count(), win.engine.canvas_size))
+    check("New Canvas: the tab has a name of its own",
+          win.tab_bar.tabText(win.current_doc) not in names_before,
+          win.tab_bar.tabText(win.current_doc))
+    win.add_tab()
+    check("New tab: the tab bar shows it with its own name",
+          win.tab_bar.count() == tabs_before + 2
+          and win.tab_bar.tabText(win.current_doc) == win._doc_name
+          and win.tab_bar.isVisible(),
+          (win.tab_bar.count(), win.tab_bar.tabText(win.current_doc)))
+    check("New tab: its name is not used by another tab",
+          [win.tab_bar.tabText(i) for i in range(win.tab_bar.count())].count(
+              win.tab_bar.tabText(win.current_doc)) == 1,
+          [win.tab_bar.tabText(i) for i in range(win.tab_bar.count())])
+
     failed = [name for name, ok in RESULTS if not ok]
     print()
     print(f"{len(RESULTS) - len(failed)} of {len(RESULTS)} checks passed.")

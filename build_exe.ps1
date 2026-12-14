@@ -11,6 +11,9 @@
 
 param([string]$FreeCAD = "")
 
+# The microphone recorder needs the sounddevice package. Install it first:
+#   pip install sounddevice
+
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -53,11 +56,24 @@ if (Test-Path $engineFolder) {
     Write-Host "To carry it, install FreeCAD and run: build_exe.ps1 -FreeCAD ""C:\Program Files\FreeCAD 1.0"""
 }
 
+$micVersion = ""
+try {
+    $micVersion = (python -c "import sounddevice; print(sounddevice.__version__)" 2>$null)
+} catch {
+    $micVersion = ""
+}
+if ($micVersion) {
+    Write-Host "Microphone recording: sounddevice $micVersion goes into the build."
+} else {
+    Write-Host "Microphone recording: sounddevice is not installed, so this build cannot record."
+    Write-Host "Install it and build again: pip install sounddevice"
+}
+
 Write-Host "Building the folder version..."
 python -m PyInstaller --noconfirm --onedir --windowed `
     --name OmniPixelStudio --icon omnipixel.ico `
     --add-data "assets/freecad-icons;assets/freecad-icons" `
-    --collect-all imageio_ffmpeg --collect-all torch omnipixel-v5.py
+    --collect-all imageio_ffmpeg --collect-all torch --collect-all sounddevice omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the folder build." }
 
 Write-Host "Copying the source next to the app..."
@@ -89,7 +105,7 @@ Write-Host "Building the one-file version..."
 python -m PyInstaller --noconfirm --onefile --windowed `
     --name OmniPixelStudioOneFile --icon omnipixel.ico `
     --add-data "assets/freecad-icons;assets/freecad-icons" `
-    --collect-all imageio_ffmpeg --collect-all torch omnipixel-v5.py
+    --collect-all imageio_ffmpeg --collect-all torch --collect-all sounddevice omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the one-file build." }
 
 Write-Host "The one-file exe has no freecad folder beside it, so Exact Solid there needs an installed FreeCAD."
