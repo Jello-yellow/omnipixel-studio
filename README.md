@@ -1,98 +1,254 @@
 # OmniPixel Studio
 
-![OmniPixel Studio](docs/screenshot.png)
+OmniPixel Studio is an open-source editor for pictures, 3D objects and sound.
+The three editors share one window, and each open project has its own tab.
 
-A  image editor, with a 3D object editor and an audio
-editor, each in its own tab.
+- **Image editor:** layers, masks, selections, brushes, filters and colour
+  tools.
+- **3D tab:** a window laid out after FreeCAD, with nine SolidWorks tool rows
+  and an exact solid from FreeCAD.
+- **Audio editor:** a wave view, edits, effects and export.
+
+This is version **1.2.1**, for 64-bit Windows.
+
+![The image editor with a photo open](docs/screenshot.png)
+
+*The image editor. The tools are on the left, the brush settings sit below
+them, and the layers and colour controls are on the right.*
+
+## Contents
+
+1. [What is new in 1.2.1](#what-is-new-in-121)
+2. [The image editor](#the-image-editor)
+3. [The 3D tab](#the-3d-tab)
+4. [The audio editor](#the-audio-editor)
+5. [Video and animation](#video-and-animation)
+6. [Download for Windows](#download-for-windows)
+7. [Updates](#updates)
+8. [Community](#community)
+9. [Run from source](#run-from-source)
+10. [Graphics card](#graphics-card)
+11. [Build for Windows](#build-for-windows)
+12. [Speed](#speed)
+13. [Tests](#tests)
+14. [Where the app keeps its files](#where-the-app-keeps-its-files)
 
 ## What is new in 1.2.1
 
-- **The image editor has two brush fixes.** Hardness shows only for the tools
-  that use it, and the Sharpen Opacity slider ramps gently at low values.
-- **The 3D toolbars move, float and dock, as in FreeCAD.** The 3D tab is now a
-  main window with real `QToolBar` strips. Drag a grip to move a toolbar to
-  another place in a row. Drag it off the window to float it in its own small
-  window. Drop it on any side to dock it there. Change the workbench and every
-  toolbar keeps its place.
-- **The model tree and the property tables draw their own rows, the FreeCAD
-  way.** The tree has no header, 16 px FreeCAD icons, a bold body row, and the
-  FreeCAD `TreeActiveColor` block on the picked name. The property tables put
-  a thin line at the right and at the bottom of each cell, and group the rows
-  under bold bands: `Base`, `Dimensions`, `Placement`, `Angle` and `Shape`.
-- The status bar is a real `QStatusBar`, with the `Start` button, the message,
-  the engine line and the `CAD` and `Dimension` boxes.
+- **Two brush fixes.** The Hardness slider shows only for the tools that use
+  it. The Sharpen Opacity slider ramps gently at low values.
+- **SolidWorks tool rows.** Nine workbench entries hold 185 SolidWorks tools as
+  buttons, each with its own line picture and tooltip. Fifty tools do the work
+  in the tab. The other buttons send the model to FreeCAD.
+- **Engineering engines.** Drawings, sheet metal, weldments, mold, simulation,
+  flow, CAM and PDM each write a result or a report file.
+- **Surface bodies.** Flat, pulled, revolved, offset and knitted skins, and
+  `Thicken` to turn a skin into a closed solid.
+- **FreeCAD toolbars.** The 3D toolbars move, float and dock as in FreeCAD. The
+  model tree and the property tables draw the FreeCAD way.
+- **Discord.** **Help > Discord** opens the community server.
 
-### SolidWorks tool rows in the 3D tab
+The full notes are in [docs/release-1.2.1.md](docs/release-1.2.1.md).
 
-The workbench box has nine more entries: `SW Solid`,
-`SW Reference`, `SW Surface`, `SW Sheet Metal`, `SW Weldments`, `SW Mold`,
-`SW Assembly`, `SW Drawings` and `SW Analysis`. They carry every tool of the
-SolidWorks tool list as a button: 185 buttons, on one row or two, with the
-tool name and the list text as the tooltip. No button has a dead press.
-Fifty tools do the work in the tab: the hole, pattern, scale, move,
-delete, combine, bounding box, centre of mass, measure and mass property tools,
-the six tools of the surface engine (`Planar Surface`, `Extruded Surface`,
-`Revolved Surface`, `Offset Surface`, `Knit Surface`, `Thicken`), and the
-engines below. Every other button writes the model to an STL file and starts
-FreeCAD on it, because that tool needs an engine this tab does not have.
+## The image editor
 
-### Engineering engines in the 3D tab
+The image editor opens a new 1280 x 800 canvas at start, or a photo from
+**File > Open Image / RAW**. It keeps full-resolution layers and shows a fast
+preview while you work. The window size sets the preview size; **View >
+Speed and Memory** changes it.
 
-- **Drawings:** three views, isometric, section, detail and model items on a
-  white sheet, opened as an image, with a title block.
-- **Sheet metal:** base flange, edge flange and a flat pattern.
-- **Weldments:** a structural member, an end cap, a gusset and a cut list.
-- **Mold:** a tooling split with the part as a cavity, a core body and a
-  parting surface.
-- **Simulation:** a static beam check and the first bending frequency, by
-  formula on the picked body.
-- **Flow:** pipe pressure drop with Darcy-Weisbach, and the air drag of a box.
-- **CAM:** a 2.5D profile cut as a `.nc` G-code file.
-- **PDM:** a vault with revisions, a history list and a document compare. The
-  vault is at `%LOCALAPPDATA%\OmniPixel Studio\PDM vault`, not in the temp
-  folder.
+### Tools
 
-The simulation, flow and CAM windows say **estimate, not a solve**. Each one
-asks if you want a real solve: Yes sends the model to FreeCAD and its FEM, CFD
-or Path workbench. Every SolidWorks button has its own line picture, drawn from
-the full tool name, so no button shows letters. The catalogue has 196 tools and
-196 pictures, one for each: the 185 buttons use 185 of them, and the other 11
-are tools the tab already has. No two tools share a shape. A bend marks a
-flange, a wave marks flow and a curve marks a parting line. The buttons of one
-bar share a colour, so the shape alone tells the neighbours apart.
+There are 28 tools. A key in brackets is a shortcut.
 
-Each engine writes a report file in `%TEMP%\omnipixel-engines`. A formula is
-not a solver: the simulation and flow numbers are estimates for simple shapes.
+| Group | Tools |
+| --- | --- |
+| Select | Move (V), Rectangular Marquee (M), Elliptical Marquee (Shift+M), Lasso (L), Magic Wand (W) |
+| Path | Pen (P), Freeform Pen (Shift+P), Path Select (A) |
+| Crop | Crop (C) |
+| Paint | Brush (B), Eraser (E), Magic Eraser (Shift+E), Paint Bucket (G), Gradient (Shift+G), Line (N), Rectangle (U), Text (T) |
+| Retouch | Clone Stamp (S), Healing Brush (J), Smudge, Blur, Sharpen, Dodge (O), Burn (Shift+O), Sponge |
+| Colour | Eyedropper (I) |
+| View | Zoom (Z), Hand (H) |
 
-### Surface bodies in the 3D tab
+The brush has 11 presets, from Pencil 3 to Watercolor 90. Set the size, feather,
+hardness, opacity, spacing, scatter and roundness, and pick a paint mode. The
+Hardness slider shows only for the tools that use it: brush, eraser, clone,
+heal, smudge, blur, sharpen, dodge, burn and sponge.
 
-The `SW Surface` workbench builds thin skins: flat, pulled, revolved, offset,
-knitted. `Thicken` turns a skin into a closed solid, so the surface tools work
-with `Boolean`, `Measure` and the STL export. Surface bodies are light blue and
-save with the project. The other surface tools (Swept, Lofted, Boundary, Filled,
-Ruled, Trim, Extend, Untrim, Delete Hole, Mid Surface) still go to FreeCAD.
+A brush stroke, a filter and an adjustment all go into the undo history. Use
+**Ctrl+Z** and **Ctrl+Shift+Z**.
 
-### 1.1.0
+### Layers
 
-- **Audio editor** in its own tab: Mode > Audio Editor. Wave view with a time
-  ruler, drag selection and a playhead. Play, pause, stop, loop the selection,
-  volume and speed. Cut, copy, paste, delete, trim, silence and undo. Effects:
-  gain, fades, low-pass, high-pass, bass, treble, noise gate, compressor,
-  echo, reverb and speed. Opens any file that ffmpeg reads, including the
-  sound of a video. Saves WAV, MP3, FLAC, OGG and M4A.
-- **3D object editor** in its own tab, laid out after FreeCAD: shapes,
-  sketches, pads, pockets, booleans, assemblies and STL/OBJ export.
-- A **`&Audio` menu** and an audio-only toolbar while an audio tab is open.
+The layer list has **26 blend modes**, from Normal and Multiply to Luminosity.
+Each layer has its own opacity, visibility eye and lock. You can also:
+
+- Put layers in groups, with a group opacity and a group blend mode.
+- Add a layer mask from a selection, apply it or remove it.
+- Clip one layer to the layer below.
+- Add a solid colour layer, a text layer, or layer effects.
+- Duplicate, move, merge down and flatten.
+- Export every layer to a PSD file with **File > Export Layers as PSD**.
+
+**Layer > Edit Text** changes the words of a text layer. **Edit > Free
+Transform** scales, turns and skews the layer.
+
+### Colour and tone
+
+The right panel has sliders for exposure, contrast, highlights, shadows,
+whites, blacks, gamma and clarity, with more on the **Color** and **Effects**
+tabs. The **Image > Adjustments** menu adds:
+
+- Auto Tone, Auto Contrast, Auto Color
+- Brightness / Contrast, Hue / Saturation, Color Balance, Levels
+- Posterize, Threshold
+- Desaturate, Invert, Sepia
+
+### Filters
+
+| Group | Filters |
+| --- | --- |
+| Blur | Gaussian Blur, Box Blur, Motion Blur, Radial / Zoom Blur |
+| Sharpen | Unsharp Mask, Sharpen, High Pass, Edge Enhance |
+| Noise | Add Noise, Median, Reduce Noise, Film Grain |
+| Distort | Ripple, Twirl, Pixelate / Mosaic |
+| Stylize | Oil Paint, Cartoon, Pencil Sketch, Emboss, Find Edges, Soft Glow |
+| Light | Vignette |
+
+Most filters ask for an amount first. The filter works on the active layer, and **Ctrl+Z** takes it back.
+
+### Selections
+
+Make a selection with the marquee, the ellipse, the lasso or the magic wand.
+Then feather it, grow it, fill it, stroke it, or cut it to a new layer with
+**Ctrl+X**. **Select > Select Subject** finds the main subject. **Select >
+Magic Cutout** and **Image > Remove Background** cut the background away.
+**Edit > Content-Aware Fill** fills a hole with the pixels around it.
+
+### Canvas and files
+
+- **Image > Image Size** and **Canvas Size** change the picture size.
+- **Image Rotation** turns the canvas by 90, 180 or 270 degrees. The flip
+  commands mirror the canvas or one layer.
+- **Trim Transparent Edges** and **Crop to Selection** cut the canvas down.
+- **View > Before / After Split** shows the original and the edited picture
+  side by side.
+- **Open Recent** lists the last files.
+- **File > Save Project** writes an `.omp` project with every layer. **Open
+  Project** reads it back.
+- **Export As** writes PNG, JPEG, WebP, TIFF, BMP, PDF or ICO. A picture with
+  clear pixels keeps them in PNG, WebP and TIFF.
+- **Export Normal Map** and **Export Height Map** write a map for 3D work.
+- **File > Image Converter** changes the file type of one picture.
+- **File > Batch Process** runs one resize, filter, colour change and file
+  type on many pictures at once.
+- **Edit > Actions** records a set of edits and plays it again on another
+  picture.
+
+The app reads JPEG, PNG, WebP, TIFF, BMP, GIF and PSD. With the optional
+`rawpy` package it also reads camera RAW files: CR2, CR3, NEF, ARW, DNG, RAF,
+ORF and RW2.
+
+## The 3D tab
+
+**Mode > 3D Object Editor** opens the 3D tab. The tab copies the FreeCAD
+window: its menu bar, its toolbars in named groups, the model tree on the left,
+the property tables below it, and a start page on an empty tab.
+
+![The 3D tab after a click on XZ_Plane](docs/frame-3d.png)
+
+*The 3D tab on a 3D document: FreeCAD menu bar, FreeCAD toolbar groups, and
+`XZ_Plane` picked in the tree.*
+
+![The start page of a new 3D tab](docs/start-page-3d.png)
+
+*An empty 3D tab shows the start page, with a new file, recent files and six
+examples.*
+
+What the tab does:
+
+- **Sketcher:** points, lines, circles and five constraints (fixed point,
+  horizontal, vertical, distance, radius). A least-squares solver reports the
+  degrees of freedom. **Pad** and **Pocket** extrude a closed sketch on the XY,
+  XZ or YZ plane.
+- **Shapes:** primitives, booleans, groups and assemblies. **Import STL / OBJ**
+  and **Export STL / OBJ** move a mesh in and out.
+- **Exact Solid:** sends the pads and pockets to FreeCAD, takes the exact STL
+  back, and saves a STEP file.
+- **Open in FreeCAD:** saves a real `.FCStd` document and starts FreeCAD on it.
+- **SolidWorks rows:** nine workbenches with 185 tool buttons and one picture
+  for each tool. Fifty tools work in the tab. The others hand the model to
+  FreeCAD.
+- **Engineering engines:** a drawing sheet with three views and a title block,
+  sheet metal flanges and a flat pattern, weldment members and a cut list, a
+  mold split with a core, a beam check and its first bending frequency, a pipe
+  pressure drop and a box drag number, a 2.5D profile cut as G-code, and a PDM
+  vault with revisions.
+- **Surface bodies:** flat, extruded, revolved, offset and knitted surfaces,
+  and `Thicken` to make a solid.
+
+The simulation, flow and CAM windows print **estimate, not a solve**. Each one
+offers a real FreeCAD solve as the next step. The engines write a report file
+in `%TEMP%\omnipixel-engines`.
+
+The tab copies the FreeCAD frame and its common tools. It is not a copy of the
+FreeCAD program. [docs/3d-freecad-layout.md](docs/3d-freecad-layout.md) lists
+what is the same, what is missing, and how each engine works.
+
+## The audio editor
+
+**Mode > Audio Editor** opens an audio tab. Open a sound, or the sound track of
+a video file, and edit it on the wave.
+
+![The audio editor with a tune open](docs/audio-editor.png)
+
+*The audio editor: transport and edits at the top, selection tools on the
+left, effects on the right, and the wave in the middle.*
+
+- **View:** time ruler, drag selection, playhead, wheel zoom, a level meter and
+  a clip warning.
+- **Transport:** play, pause, stop, loop the selection, volume and speed from
+  0.5x to 2x.
+- **Edit:** cut, copy, paste, delete, trim to selection, silence, normalize,
+  reverse and invert phase. **Select the time** picks a length in seconds.
+- **Effects:** apply gain, fade in, fade out, low-pass, high-pass, bass,
+  treble, noise gate, compressor, echo, reverb and change speed.
+- **More:** insert one second of silence, duplicate to mono, make stereo, undo
+  and redo.
+- **Files:** open MP3, WAV, FLAC, OGG, Opus, M4A, AAC, AIFF, WMA and the sound
+  of MP4, MOV, MKV and WebM files with ffmpeg. Save WAV, MP3, FLAC, OGG or
+  M4A. **Export Selection** writes only the selected part.
+
+The **&Audio** menu holds the same commands while an audio tab is open.
+
+## Video and animation
+
+- **Mode > Video Mode** opens a video as frames. You can step through the
+  frames and edit each one.
+- **Mode > Animation** opens or makes a frame animation. Export it as an
+  animated GIF, an animated WebP, or a video file: MP4, MOV, AVI, MKV, WebM,
+  M4V or MPG.
+- **Convert > Video Style Converter** gives a video a new look.
+- **Convert > Image to 3D Object** builds an STL or OBJ relief from the light
+  or the clear shape of a picture.
 
 ## Download for Windows
 
-Get any of these from the v1.2.1 release:
+Get a file from the v1.2.1 release:
+
 https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.2.1
 
-All builds carry PyTorch, so the card speed-up works and the files are big:
-the folder build is about 2.8 GB on disk, and its zip is about 1.3 GB.
+All builds carry PyTorch, so the files are large. The folder build is about
+2.9 GB on disk.
 
-### Easiest: the installer (about 625 MB)
+| File | Size | Use it for |
+| --- | --- | --- |
+| `OmniPixelStudio-Setup-1.2.1.exe` | 627 MB | The installer. It holds the FreeCAD engine. |
+| `OmniPixelStudio-v1.2.1-win64.zip` | 979 MB | The folder build, as a zip. |
+| `OmniPixelStudio.exe` | 348 MB | One file, no install. |
+
+### Easiest: the installer
 
 https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio-Setup-1.2.1.exe
 
@@ -100,18 +256,21 @@ https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPi
 2. Run it. It installs for your user account, so it needs no admin rights.
 3. Start the app from the desktop shortcut or the Start menu.
 
-The installer also adds an uninstaller to the Start menu. It holds the FreeCAD
-engine, so Exact Solid works with no other install.
+The installer adds an uninstaller to the Start menu. It holds the FreeCAD
+engine, so **Exact Solid** and **Open in FreeCAD** work with no other install.
+Keep about 3 GB free.
 
-### One file, no install (about 346 MB)
+### One file, no install
 
 https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio.exe
 
-Download the single exe and double-click it. It unpacks itself at each start,
-so the window takes about 5 seconds to show. Exact Solid in this file needs
-FreeCAD installed on the PC.
+1. Download the single exe.
+2. Double-click it.
 
-### Folder build (about 1.3 GB zip)
+It unpacks itself at each start, so the window takes longer to show. **Exact
+Solid** in this file needs FreeCAD installed on the PC.
+
+### Folder build
 
 https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio-v1.2.1-win64.zip
 
@@ -119,109 +278,132 @@ https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPi
 2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
 
 Keep the `_internal` folder beside the exe. The app needs it. The `freecad`
-folder gives the 3D tab its Exact Solid and Open in FreeCAD buttons.
-
-## Community
-
-**Help > Discord** opens the community Discord server:
-https://discord.gg/jbq9EU5cDc
-
-The menu item has the Discord picture.
+folder gives the 3D tab its **Exact Solid** and **Open in FreeCAD** buttons.
 
 ## Updates
 
-The app asks GitHub for a newer release 6 seconds after it opens. Help >
-Check for Updates does the same on demand.
+The app asks GitHub for a newer release 6 seconds after it opens. **Help >
+Check for Updates** does the same on demand. **Help > Check for Updates at
+Start** turns the start-up check on and off.
 
-Every file it downloads must match the `sha256` checksum that GitHub reports
-for the release. A file that does not match is refused and deleted, and
-nothing is installed.
+Every file the updater downloads must match the `sha256` checksum that GitHub
+reports for the release. A file that does not match is refused and deleted,
+and nothing is installed.
 
 Set `OMNIPIXEL_NO_UPDATE=1` to stop the start-up check.
 
 All releases: https://github.com/Jello-yellow/omnipixel-studio/releases
 
+## Community
+
+**Help > Discord** opens the community Discord server:
+
+https://discord.gg/jbq9EU5cDc
+
+The menu item has the Discord picture. **Help > Shortcuts & Tool Guide** lists
+the keys and what each tool does. **Help > About OmniPixel** shows the version.
+
 ## Run from source
 
-1. Install Python 3.10 or newer. Use 64-bit Python on Windows.
+1. Install Python 3.10 or newer. Use 64-bit Python.
 2. Install the packages:
 
-   ```
+   ```bash
    pip install PyQt6 numpy opencv-python pillow imageio-ffmpeg
    ```
 
 3. Start the app:
 
-   ```
+   ```bash
    python omnipixel-v5.py
    ```
 
-`rawpy` is optional. Install it to open camera RAW files:
+`imageio-ffmpeg` gives the audio editor its video and sound support. `rawpy`
+is optional. Install it to open camera RAW files:
 
-```
+```bash
 pip install rawpy
 ```
 
-### Graphics card (optional)
+PyTorch is optional too. See [Graphics card](#graphics-card).
 
-The app uses every CPU core and one thread per core by itself. PyTorch is
-optional. With it, a supported graphics card does the tone and colour steps of
-the preview:
+## Graphics card
 
-```
+The app uses every CPU core by itself. It also uses OpenCL when the graphics
+driver has it. **View > Speed and Memory** shows what it found.
+
+For more speed, install PyTorch:
+
+```bash
 pip install torch
 ```
 
-The same is in `requirements-gpu.txt`.
+The same line is in `requirements-gpu.txt`. With PyTorch, a supported graphics
+card does the tone and colour steps of the preview.
 
 - Supported by PyTorch: NVIDIA cards on Windows and Linux, and Apple Silicon
   on macOS.
-- Not supported by PyTorch: AMD and Intel cards on Windows. The app stays on the
-  CPU there.
-- Without PyTorch the app runs on the CPU as before.
-- View > Speed and Memory shows the card it found and has a switch for it.
-- The card is used only on pictures of 2 million pixels or more. Smaller
+- Not supported by PyTorch: AMD and Intel cards on Windows. The app stays on
+  the CPU there.
+- The card works only on pictures of 2 million pixels or more. Smaller
   pictures are quicker on the CPU.
+- **View > Speed and Memory** has a switch for the card.
 
-Both exe builds in `dist\` carry PyTorch, so the card speed-up works there too.
-This makes them much bigger: the folder build is about 925 MB. The one-file exe
-unpacks that folder at every start, so it needs longer to show its window.
-
-If you build with the CUDA copy of PyTorch, for NVIDIA cards, the builds grow
-much bigger again.
+The Windows builds in `dist\` carry PyTorch, so the card speed-up works there
+too. That is why the files are large. A build with the CUDA copy of PyTorch,
+for NVIDIA cards, grows much bigger again.
 
 ## Build for Windows
 
-You need Windows and PyInstaller.
+You need Windows, Python and PyInstaller.
 
 1. Install PyInstaller:
 
-   ```
+   ```bash
    pip install pyinstaller
    ```
 
 2. Run the build script from the repo folder:
 
-   ```
+   ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File build_exe.ps1
    ```
 
 3. Find the results in `dist\`:
-   - `OmniPixelStudio\OmniPixelStudio.exe`: folder build
-   - `OmniPixelStudioOneFile.exe`: one-file build
-   - `OmniPixelStudio-Setup-<version>.exe`: installer
+   - `OmniPixelStudio\OmniPixelStudio.exe`: the folder build
+   - `OmniPixelStudioOneFile.exe`: the one-file build
+   - `OmniPixelStudio-Setup-<version>.exe`: the installer
 
-The script makes `omnipixel.ico` first if the file is missing.
+The script makes `omnipixel.ico` first if the file is missing. It reads the
+version from `APP_VERSION` in `omnipixel-v5.py`.
 
-The installer needs Inno Setup 6. Get it from https://jrsoftware.org/isdl.php.
-Without it the script still makes the two exe builds and says so.
+The installer needs Inno Setup 6. Get it from
+https://jrsoftware.org/isdl.php. Without it the script still makes the two exe
+builds and says so.
+
+The build also copies the app source to `dist\OmniPixelStudio\source\`, next to
+the exe. The installer puts it in `{app}\source`, so users can read and rebuild
+the program.
+
+With FreeCAD on Windows 11, the 1.2.1 build made:
+
+| File | Size |
+| --- | --- |
+| `dist\OmniPixelStudio-Setup-1.2.1.exe` | 627 MB |
+| `dist\OmniPixelStudio\` (folder build with source and engine) | 2.9 GB |
+| `dist\OmniPixelStudioOneFile.exe` | 348 MB |
+
+The one-file exe has no folder for the engine. **Exact Solid** in that file
+needs FreeCAD installed on the PC. The Setup and the folder build have the
+engine inside them.
 
 ### Check the built app
 
 Run the exe with a self check. It opens a 3D tab in a hidden window, reads the
-menu bar, clicks `XZ_Plane`, runs `Exact Solid`, writes a JSON report and exits.
+menu bar, clicks `XZ_Plane`, runs **Exact Solid**, writes a JSON report and
+exits.
 
-```
+```bash
 dist\OmniPixelStudio\OmniPixelStudio.exe --selfcheck report.json
 ```
 
@@ -232,48 +414,57 @@ A good report has nine menus from `&File` to `&Help` in FreeCAD's order,
 
 Run the build with the engine folder:
 
-```
+```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File build_exe.ps1 -FreeCAD "C:\Program Files\FreeCAD 1.1"
 ```
 
 The script copies FreeCAD into the build and the installer, so the 3D tab has
 **Exact Solid** and **Open in FreeCAD** with no other install. Without the
 parameter the buttons ask the user to install FreeCAD from
-https://www.freecad.org. The engine is 2.2 GB on disk, so the build and the
-setup file grow by that amount.
-
-The build also copies the app source to `dist\OmniPixelStudio\source\`, next to
-the exe, and the installer puts it in `{app}\source`. The program is open
-source, so users can read and rebuild it.
-
-With FreeCAD, the last build on Windows 11 made:
-
-| File | Size |
-| --- | --- |
-| `dist\OmniPixelStudio-Setup-1.2.1.exe` | 625 MB |
-| `dist\OmniPixelStudio\` (folder build with source and engine) | 2.8 GB |
-| `dist\OmniPixelStudioOneFile.exe` | 318 MB |
-
-The one-file exe has no folder for the engine. `Exact Solid` in that file needs
-FreeCAD installed on the PC. The Setup and the folder build have the engine
-inside them.
+https://www.freecad.org.
 
 ## Speed
 
-View > Speed and Memory has three preview sizes: Fast, Balanced and Best
-quality. The app picks one for the computer on first start: Fast on a small
+**View > Speed and Memory** has three preview sizes: Fast, Balanced and Best
+quality.
+
+| Size | Use it for |
+| --- | --- |
+| Fast | A big picture or a small computer. It uses less memory. |
+| Balanced | The normal choice. |
+| Best quality | A sharper preview on a roomy computer. It uses more memory. |
+
+The app picks a size for the computer on first start: Fast on a small
 computer, Balanced otherwise. Your choice is kept.
+
+Big pictures get a smaller preview and a full-resolution export. The picture
+maths runs on every CPU core.
 
 ## Tests
 
-The tests run without a screen:
+The test suite covers the image editor, the 3D tab, the engines and the audio
+editor. The last run passed **184 of 184 checks**.
 
-```
+Run the tests without a screen:
+
+```bash
 QT_QPA_PLATFORM=offscreen python tests/test_editor.py < /dev/null
 ```
 
 In PowerShell:
 
-```
+```powershell
 $env:QT_QPA_PLATFORM="offscreen"; python tests/test_editor.py
 ```
+
+## Where the app keeps its files
+
+| File or folder | What it holds |
+| --- | --- |
+| `~/.omnipixel_recent.json` | The list in **Open Recent** |
+| `~/.omnipixel_tools.json` | The tool order, hidden tools and tool panel place |
+| `~/.omnipixel_autosave.omp` | The autosave copy. The app offers it after a crash. |
+| `%TEMP%\omnipixel-engines\` | The reports of the 3D engines |
+| `%LOCALAPPDATA%\OmniPixel Studio\PDM vault\` | The PDM revisions and history |
+
+Your own projects, pictures, sounds and videos go where you save them.
