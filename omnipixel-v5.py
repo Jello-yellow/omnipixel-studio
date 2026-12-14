@@ -7011,7 +7011,7 @@ class ToolOrderDialog(QDialog):
 
 
 # ---------------------------------------------------------------- updater ----
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_REPO = "Jello-yellow/omnipixel-studio"
 GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
 GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"

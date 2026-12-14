@@ -107,7 +107,7 @@ if ($cmd) {
 }
 
 $versionLine = Select-String -Path "omnipixel-v5.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
-$appVersion = "1.2.0"
+$appVersion = "1.2.1"
 if ($versionLine) { $appVersion = $versionLine.Matches[0].Groups[1].Value }
 
 if ($isccPath -ne "") {

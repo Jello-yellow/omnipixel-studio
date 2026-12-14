@@ -4,7 +4,7 @@
 
 #define MyAppName "OmniPixel Studio"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 #define MyAppPublisher "Jello-yellow"
 #define MyAppURL "https://github.com/Jello-yellow/omnipixel-studio"

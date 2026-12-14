@@ -5,8 +5,10 @@
 A  image editor, with a 3D object editor and an audio
 editor, each in its own tab.
 
-## What is new in 1.2.0
+## What is new in 1.2.1
 
+- **The image editor has two brush fixes.** Hardness shows only for the tools
+  that use it, and the Sharpen Opacity slider ramps gently at low values.
 - **The 3D toolbars move, float and dock, as in FreeCAD.** The 3D tab is now a
   main window with real `QToolBar` strips. Drag a grip to move a toolbar to
   another place in a row. Drag it off the window to float it in its own small
@@ -84,15 +86,15 @@ Ruled, Trim, Extend, Untrim, Delete Hole, Mid Surface) still go to FreeCAD.
 
 ## Download for Windows
 
-Get any of these from the v1.2.0 release:
-https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.2.0
+Get any of these from the v1.2.1 release:
+https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.2.1
 
 All builds carry PyTorch, so the card speed-up works and the files are big:
 the folder build is about 2.8 GB on disk, and its zip is about 1.3 GB.
 
 ### Easiest: the installer (about 625 MB)
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.0/OmniPixelStudio-Setup-1.2.0.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio-Setup-1.2.1.exe
 
 1. Download the Setup file.
 2. Run it. It installs for your user account, so it needs no admin rights.
@@ -103,7 +105,7 @@ engine, so Exact Solid works with no other install.
 
 ### One file, no install (about 346 MB)
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.0/OmniPixelStudio.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio.exe
 
 Download the single exe and double-click it. It unpacks itself at each start,
 so the window takes about 5 seconds to show. Exact Solid in this file needs
@@ -111,7 +113,7 @@ FreeCAD installed on the PC.
 
 ### Folder build (about 1.3 GB zip)
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.0/OmniPixelStudio-v1.2.0-win64.zip
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.2.1/OmniPixelStudio-v1.2.1-win64.zip
 
 1. Unpack the zip.
 2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
@@ -248,7 +250,7 @@ With FreeCAD, the last build on Windows 11 made:
 
 | File | Size |
 | --- | --- |
-| `dist\OmniPixelStudio-Setup-1.2.0.exe` | 625 MB |
+| `dist\OmniPixelStudio-Setup-1.2.1.exe` | 625 MB |
 | `dist\OmniPixelStudio\` (folder build with source and engine) | 2.8 GB |
 | `dist\OmniPixelStudioOneFile.exe` | 318 MB |
 
