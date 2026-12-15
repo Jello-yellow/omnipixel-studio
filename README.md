@@ -1124,7 +1124,11 @@ cannot use, because it needs PyTorch, a ready graphics card or FreeCAD, shows
 as SKIP and still counts. So the number of checks stays the same from run to
 run, and a check that never runs is printed, not lost.
 
-Run the tests without a screen:
+The tests open real windows, so they need a display. On a machine with no
+screen, or over a remote shell, run the suite from the repository folder with
+an offscreen Qt display. `QT_QPA_PLATFORM=offscreen` gives Qt a virtual screen,
+and `< /dev/null` stops the test runner from waiting for typed input. This is
+the command that gives the check count above:
 
 ```bash
 QT_QPA_PLATFORM=offscreen python tests/test_editor.py < /dev/null

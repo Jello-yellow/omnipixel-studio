@@ -176,10 +176,22 @@ caption editor was already in 1.4.0.
 The suite passed **549 of 552 checks** on the last run, with 3 skipped (they
 need PyTorch or the FreeCAD engine). The tests run on a 1920 x 1080 offscreen
 screen, and two checks confirm that size and that the program window opens
-in fullscreen on it:
+in fullscreen on it.
+
+To repeat the run, start `tests/test_editor.py` from the repository folder.
+The tests open real windows, so they need a display. On a machine with no
+screen, the command below gives Qt an offscreen display
+(`QT_QPA_PLATFORM=offscreen`) and stops the runner from waiting for typed
+input (`< /dev/null`):
 
 ```bash
 QT_QPA_PLATFORM=offscreen python tests/test_editor.py < /dev/null
+```
+
+In PowerShell, run:
+
+```powershell
+$env:QT_QPA_PLATFORM="offscreen"; python tests/test_editor.py
 ```
 
 The new checks cover each studio's output, the SVG, HTML, TTF, JSON, MIDI and
