@@ -10,3 +10,14 @@ imageio-ffmpeg
 # The audio editor takes sound from the microphone with sounddevice.
 # It brings PortAudio with it, so no other install is needed.
 sounddevice
+
+# The picture work on a graphics card. On Windows this one package reaches AMD,
+# Intel and NVIDIA cards through DirectML. Elsewhere it is the plain package,
+# which runs on the CPU; Apple cards use PyTorch from requirements-gpu.txt.
+# The app runs without either, on the CPU.
+onnxruntime-directml; sys_platform == "win32"
+onnxruntime; sys_platform != "win32"
+
+# Optional: a compiled kernel for the layer blend. It makes big pictures
+# faster. The app runs without it, on the NumPy path.
+# numba

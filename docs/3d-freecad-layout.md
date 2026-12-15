@@ -210,8 +210,8 @@ On a 3D tab the menu bar takes FreeCAD's names and order, from the source
 - The image menus (`Image`, `Layer`, `Select`, `Filter`, `Convert`, `Mode`,
   `Workstation`) hide on a 3D tab and come back on an image tab.
 - `Macro` has the FreeCAD engine commands. `Windows` has the 3D editor and the
-  speed dialog. `Help` has `Discord` (it opens https://discord.gg/jbq9EU5cDc),
-  `FreeCAD Website` and `About FreeCAD`.
+  speed dialog. `Help` has `Search Tools...`, `Discord` (it opens
+  https://discord.gg/jbq9EU5cDc), `FreeCAD Website` and `About FreeCAD`.
 - A Body's `Origin` has `XY_Plane`, `XZ_Plane` and `YZ_Plane` as picks. A pick
   sets the sketch plane, and the status line says what to press next.
 - Toolbar groups use FreeCAD's names from
@@ -360,7 +360,7 @@ still handed to FreeCAD.
 ## The engineering engines
 
 Each button below runs a small engine inside the tab. A press writes a report
-file in `%TEMP%\omnipixel-engines` and shows the numbers in a window.
+file in `%USERPROFILE%\OmniPixel\engine reports` and shows the numbers in a window.
 
 The simulation, flow and CAM reports say **estimate, not a solve** in the title
 and in the first line. Those numbers are one formula each, not a solver. After
@@ -399,9 +399,9 @@ press No, the estimate is all you get.
   folder, with a history list and the object count. `Compare Documents` lists
   the bodies that are new or gone against the last revision. `pdm_history_action`
   shows the list. The vault is at
-  `%LOCALAPPDATA%\OmniPixel Studio\PDM vault`. It is not in the temp folder, so
-  Windows does not clean it up. A vault that is still in the old temp place moves
-  across on the first press.
+  `%USERPROFILE%\OmniPixel\PDM vault`. It is not in the temp folder, so Windows
+  does not clean it up. A vault that is still in the old temp or LOCALAPPDATA
+  place moves across on the first press.
 
 The code is in the `engine_*` helpers and the methods from `drawing_sheet_view`
 to `pdm_compare_action` in `omnipixel-v5.py`.

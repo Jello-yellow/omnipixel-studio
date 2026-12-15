@@ -1,15 +1,20 @@
 # OmniPixel Studio
 
-OmniPixel Studio is an open-source editor for pictures, 3D objects and sound.
-The three editors share one window, and each open project has its own tab.
+OmniPixel Studio is an open-source studio for pictures, video, 3D objects and
+sound. The editors share one window, and each open project has its own tab.
 
 - **Image editor:** layers, masks, selections, brushes, filters and colour
   tools.
+- **Create tools:** a layout studio with SVG and text frames, screen mockups,
+  comics, pixel art, sprite sheets, tile sets, craft charts, pattern rules
+  and a font maker.
+- **Video studio:** a clip timeline, captions, transitions and platform
+  export.
 - **3D tab:** a window laid out after FreeCAD, with nine SolidWorks tool rows
   and an exact solid from FreeCAD.
 - **Audio editor:** a wave view, edits, effects and export.
 
-This is version **1.3.0**, for 64-bit Windows.
+This is version **1.5.0**, for 64-bit Windows.
 
 ![The image editor with a photo open](docs/screenshot.png)
 
@@ -18,23 +23,112 @@ them, and the layers and colour controls are on the right.*
 
 ## Contents
 
-1. [What is new in 1.3.0](#what-is-new-in-130)
-2. [The image editor](#the-image-editor)
-3. [The 3D tab](#the-3d-tab)
-4. [The audio editor](#the-audio-editor)
-5. [Video and animation](#video-and-animation)
-6. [Download for Windows](#download-for-windows)
-7. [Updates](#updates)
-8. [Community](#community)
-9. [Run from source](#run-from-source)
-10. [Graphics card](#graphics-card)
-11. [Build for Windows](#build-for-windows)
-12. [Speed](#speed)
-13. [Tests](#tests)
-14. [Where the app keeps its files](#where-the-app-keeps-its-files)
+1. [What is new in 1.5.0](#what-is-new-in-150)
+2. [Create: the studios](#create-the-studios)
+3. [The image editor](#the-image-editor)
+4. [The video studio](#the-video-studio)
+5. [The 3D tab](#the-3d-tab)
+6. [3D creation tools](#3d-creation-tools)
+7. [The audio editor](#the-audio-editor)
+8. [Music studio](#music-studio)
+9. [Sessions and publishing](#sessions-and-publishing)
+10. [Animation and keyframes](#animation-and-keyframes)
+11. [Templates, brand and social pack](#templates-brand-and-social-pack)
+12. [Media bin, versions and plugins](#media-bin-versions-and-plugins)
+13. [Download for Windows](#download-for-windows)
+14. [Updates](#updates)
+15. [Community](#community)
+16. [Run from source](#run-from-source)
+17. [Graphics card](#graphics-card)
+18. [Build for Windows](#build-for-windows)
+19. [Speed](#speed)
+20. [Tests](#tests)
+21. [Where the app keeps its files](#where-the-app-keeps-its-files)
 
-## What is new in 1.3.0
+## What is new in 1.5.0
 
+- **File > Create.** Ten tools now make a new thing: a layout page with real
+  SVG text, a screen mockup with an HTML page, a comic page, pixel art with a
+  grid, a sprite sheet, a tile set with a JSON manifest, a counted craft
+  chart, a pattern from a rule, a TrueType font, and SVG pen paths.
+- **3D creation.** **Texture Painter** bakes colour, normal and height maps.
+  **Print Prep** slices a model to G-code with supports. **World Builder**
+  puts objects on a ground plane and renders a picture.
+- **Music Studio.** Up to eight tracks, 119 sounds in 12 families and 13
+  drum kits, with a step grid, chords, swing, reverb and delay. Make the mix
+  in a sound tab, and save it as WAV or MIDI.
+- **Pixel grid.** **View > Pixel Grid** shows a line for every picture pixel
+  when the view is big enough.
+- **Bigger windows.** The program opens in fullscreen and fills the whole
+  screen. **View > Full Screen** or **F11** leaves fullscreen and returns to
+  a normal window. After you leave fullscreen, the window is up to
+  1920 x 1080 and fits inside the screen edges. The Music Studio window opens
+  at 1400 x 940 at most.
+
+The full notes are in [docs/release-1.5.0.md](docs/release-1.5.0.md).
+
+## Create: the studios
+
+**File > Create** holds the tools that make something new. Each tool has its
+own window, and its result opens in a normal tab that you can save or edit.
+
+- **Layout and Vector Studio.** An A4 portrait page (1240 x 1754 px) by
+  default, with a kicker, a title, a subtitle, a paragraph, a footer and a
+  handle. Seven sizes from A4 to an 18 x 24 inch poster, a margin, an accent
+  colour, and a picture on the top or the bottom half. **Editable text
+  layers** puts the words in a `Copy` group, and **Also save a vector SVG
+  file** writes the page as rectangles and real `<text>` elements for a sign
+  cutter or a designer.
+- **Mockup Studio.** Puts the open picture on a laptop, a phone, a browser
+  window, a wall poster, a business card or an app screen. The app screen has
+  an app bar, a picture, two buttons and a bottom bar. For that frame only,
+  the web page box saves a matching HTML page with the picture inside it.
+- **Comic and Storyboard.** One to six rows and one to six columns of panels,
+  with gutters, panel lines, a caption and a speech bubble. Five page sizes:
+  A4, US Letter, square, a 16:9 storyboard and a 1 x 4 strip.
+- **Pixel Art Studio.** Makes a small pixel canvas from a picture, or an empty
+  one from 4 to 512 pixels. Six palettes: PICO-8, Game Boy, Game Boy Pocket,
+  NES, 1-bit and CGA, or keep the picture colours. It has dithering, a pixel
+  grid, and a zoom that shows the pixels.
+- **Sprite Sheet from Layers.** Every visible layer becomes one frame in a
+  grid. Set the cell size, the number of columns and the frame numbers.
+- **Tile Set from Picture.** Cuts the picture into equal tiles and writes
+  `tileset.png`, `tileset.json` with the grid and every tile box, and one PNG
+  for each tile.
+- **Pattern Maker.** A chart for cross-stitch, knitting, perler beads or
+  diamond painting. It snaps the colours to DMC threads, prints a symbol in
+  every stitch, and lists the thread number and the count of each colour. The
+  legend can also be saved as a text file.
+- **Pattern Lab.** Ten pattern rules from a seed: Truchet tiles, waves, rings,
+  diagonal stripes, checker, dots, maze, clouds, concentric arcs and scales.
+  The same seed makes the same picture again. The result goes in a new tab or
+  a new layer.
+- **Font Maker.** Draws a 5 x 7 letter shape for each character, with a letter
+  width, and saves a real TrueType font (`.ttf`). Windows, Word, Photoshop and
+  browsers read it. The lowercase letters use the capital shape.
+- **Export Pen Paths as SVG.** The Pen tool made paths but saved only pixels.
+  This writes every path as a cubic curve in an SVG file.
+
+## The image editor
+
+- **Video studio.** **Mode > Video Mode** opens an empty video tab at once. It
+  does not ask for a file first. The tab has a clip timeline, a
+  picture-in-picture track, captions and platform export.
+- **Captions.** Add a bottom caption, a centre title or a lower third. Import
+  and export SRT, burn the words into the video, or make them from the sound
+  with Whisper when it is installed.
+- **Brand and templates.** The **Brand Kit: On** (or **Brand Kit: Off**) menu
+  at the top, right of **Help**, shows the state of the brand kit. Its items
+  turn the kit on and off (**Use Brand Kit**), change the colours, font, logo
+  and handle (**Edit Brand Kit...**), make a thumbnail, a short, a square
+  post or a lower third (**Template Studio...**), and write 16:9, 9:16, 1:1
+  and a thumbnail in one go (**Export Social Pack...**).
+- **Sound for creators.** Normalize to about -14 LUFS, put music under a voice
+  with auto ducking, mix several sounds, and save a 24-bit WAV.
+- **Shared media.** **File > Media Bin** lists the pictures, sounds and videos
+  used in the studio. Files can also be dropped on the window.
+- **Versions and plugins.** **File > Version History** brings back an older
+  saved copy. **Tools > Plugins** runs small Python add-ons.
 - **Adjustment layers.** Curves, Levels and Hue / Saturation sit above the
   picture as live layers. They change the layers under them and add no pixels
   of their own. Double-click one in the list to change it.
@@ -52,7 +146,8 @@ them, and the layers and colour controls are on the right.*
   tab has a name of its own, and the tab style is applied, because the tabs
   were easy to miss before.
 
-The full notes are in [docs/release-1.3.0.md](docs/release-1.3.0.md).
+The 1.4.0 notes stay in [docs/release-1.4.0.md](docs/release-1.4.0.md).
+The 1.3.0 notes stay in [docs/release-1.3.0.md](docs/release-1.3.0.md).
 
 ## The image editor
 
@@ -161,6 +256,100 @@ The app reads JPEG, PNG, WebP, TIFF, BMP, GIF and PSD. With the optional
 `rawpy` package it also reads camera RAW files: CR2, CR3, NEF, ARW, DNG, RAF,
 ORF and RW2.
 
+## The video studio
+
+**Mode > Video Mode** opens an empty video tab in one click, with no file
+dialog first. **Add Video...** puts a clip on the timeline. Opening a video
+file from the Media Bin or a drop also opens this tab.
+
+- **Workstation:** the **Workstation** menu at the top of the window holds a
+  **Film kind** box. It shows only on a video tab. It picks the kind of
+  film. The first choice is **Normal mode**, the plain layout. After it come
+  25 genres (Action, Comedy, Drama, Horror and so on) and 8 forms (Documentary,
+  Music video, Ad, Trailer and so on). Each choice sets the frame size, the
+  sound levels, the number of audio and PIP rows, the still-picture length and
+  the first transition. It also draws a dashed cut guide on the timeline at the
+  usual shot length. Each mode also names its sound rows (**HIT**, **SCARE**,
+  **PLACE**, **BUTTON** and so on) so the timeline says what goes on each row,
+  and it sets the style of new text: caption, title or lower third. The panel on
+  the right shows the mode, its aim, its delivery facts (length, frame rate,
+  sound level) and a **Check list** of steps you can tick. The ticks stay in the
+  project. The mode also brings tools: **Target length** draws an amber line on
+  the timeline and warns when the edit runs over it, **Make the Music Bed** asks
+  the built-in sound maker for a cue that suits the mode (Epic for a trailer,
+  Ambient for horror, House for a music video), **Add the Shot List** puts four
+  starter shots on the TEXT row, and the forms that open on a title card get
+  **Add the Title Card**. **Back to Normal mode** returns to the plain layout, the plain row
+  names and the 16:9 1920 x 1080 frame. The menu item and its line hide on any
+  tab that is not a video tab. The mode is saved in the project file.
+- **Timeline:** rows from the top: **VIDEO**, one or more **AUDIO** rows, one
+  or more **PIP** (picture-in-picture) rows, and **TEXT**. **Add Audio Row** and
+  **Add PIP Row**   make as many rows as you need. **AUDIO** is the music bed;
+  a click on any audio row picks its sound, or opens the linked sound tab
+  when the row holds the sound of a video. Each row has its own level:
+  **Music level** for the music bed, and **Audio row 2 level**, **Audio row 3
+  level** and so on in the panel on the right. The level shows in % on the row.
+  Every sound on an audio row shows its wave inside the clip.
+  Drag a clip to move it, drag a PIP
+  clip up or down to change its row, use **Split** to cut it, and set **Fade
+  from black** or **Dissolve** with a length in frames.
+- **Sound of a video:** when you add a video, the app takes the sound out of
+  the file with ffmpeg and puts it on the first extra audio row (**AUDIO 2**),
+  under the clip. The sound also opens in a linked audio tab next to the video
+  tab. Change the sound in that tab (cut, trim, gain and the other tools) and
+  the linked row follows at once: same length, same start under its clip, same
+  sound in the mix and the export. A linked row plays the edited WAV, not the
+  sound track of the source file. The tab stays linked to the video file:
+  open the same video again, or click the linked row, and the app shows that
+  tab instead of a second copy. **Video > Open Sound of the Video...** opens
+  one at any time.
+- **PIP:** **Add PIP...** puts a picture or a video in a small box over the
+  main picture. **Send to PIP** and **Send to Main** move the selected clip
+  between the two tracks. **Size** sets the box size.
+- **Clips:** trim the start and the length, change opacity, size and sound
+  level, and add a still picture as a clip.
+- **Text:** captions at the bottom, titles in the centre, or lower thirds.
+  Import and export SRT. **Auto Transcribe** uses `faster-whisper` or
+  `openai-whisper` when one is installed, and says what to install when not.
+- **Sound:** the clip sound, a music bed at a chosen level, and auto ducking
+  that lowers the music while the voice is loud. **Play** plays the same mix
+  through the speakers, and the export writes it to the file. The **Listen
+  through** box picks the speakers or headphones for the preview. The list is
+  read again each time a video tab opens, and the app keeps the chosen device.
+- **Record:** **Record...** opens one window for the screen or the webcam.
+  The window checks screens, cameras and microphones each time it opens;
+  **Scan Again** checks them while it is open. Choose **All screens** or one
+  screen, then full screen or a dragged area.
+  Set the frame rate, output height, mouse pointer, quality, countdown and
+  length, or stop by hand with the red bar. Pick a microphone for a voice-over;
+  **Stereo Mix** adds computer sound when the sound driver offers it. For the
+  webcam, pick the camera, capture size and mirror. A one-screen take puts the
+  stop bar on another screen when one is free, so the picture stays clean. The
+  take goes on the timeline when it ends.
+- **Export:** the size list follows the platform pages: 1080p, 1440p and 4K
+  YouTube, Shorts, TikTok, Reels and Stories, Instagram and Facebook feed (4:5),
+  square, X landscape 1280 x 720 and portrait 720 x 1280, LinkedIn, Vimeo,
+  Pinterest, and flat 1.85:1 and scope 2.39:1 for a film. A second pair of
+  copies in 9:16 and 1:1 is one tick away. **Save Thumbnail** writes a
+  1280 x 720 picture with the title and the handle.
+- **Save As...:** sits next to **Export...** and **Publish...**, and in **Video >
+  Save As (Any Format)...** (Ctrl+Alt+S). It saves to MP4, MOV, MKV, WebM, AVI
+  or TS with H.264, H.265, VP9, AV1, ProRes, MPEG-4 or MJPEG. Pick a size preset
+  or type your own width and height, set the ratio so the height follows the
+  width, and scale the pixels by 0.5x, 1x, 1.5x or 2x. Set the frame rate, the
+  sound codec (AAC, MP3, Opus, PCM, FLAC, AC-3), the sound rate, mono or stereo,
+  the sound bitrate, and a loudness target (-14, -16, -23 or -24 LUFS/LKFS).
+  Extras: fast start, 9:16 and 1:1 copies, a poster picture, open the folder,
+  and keep the settings in the project. `docs/video-export.md` has the table and
+  the sources.
+- **Publish:** exports the file for a platform and opens its upload page in the
+  browser, and shows the spec of that platform. The app does not sign in to an
+  account and does not upload for you.
+- **Projects:** **Save Video Project** writes an `.omvp` file with the clips,
+  captions, transitions and the music path.
+- **Preview:** the picture on screen is a smaller proxy of the export. A long
+  video stays quick to scrub, and the exported file keeps the full size.
+
 ## The 3D tab
 
 **Mode > 3D Object Editor** opens the 3D tab. The tab copies the FreeCAD
@@ -201,28 +390,79 @@ What the tab does:
 
 The simulation, flow and CAM windows print **estimate, not a solve**. Each one
 offers a real FreeCAD solve as the next step. The engines write a report file
-in `%TEMP%\omnipixel-engines`.
+in `%USERPROFILE%\OmniPixel\engine reports`.
 
 The tab copies the FreeCAD frame and its common tools. It is not a copy of the
 FreeCAD program. [docs/3d-freecad-layout.md](docs/3d-freecad-layout.md) lists
 what is the same, what is missing, and how each engine works.
+
+## 3D creation tools
+
+- **Texture Painter** (**Part Design > Texture Painter**) shows the model from
+  the front and gives you a round brush. Pick a colour and a brush size, then
+  drag on the model to paint a stroke. **Erase** takes paint away and **Clear
+  paint** starts again. **Ctrl+Z** undoes the last stroke and **Ctrl+Y** puts
+  it back. The base colour and a pattern (plain, checker, stripes, grid or
+  noise) fill the parts you did not paint. **Bake the maps** writes a colour
+  map, a normal map and a height map as PNG at 256 to 2048 px. The normal and
+  height maps come from the model, and the colour map comes from your paint.
+  The maps open in the image editor. Close the window and the paint stays on
+  the 3D tab: open the painter again to keep painting with the same brush,
+  colours and base, and save the project to keep the paint in the file. This
+  is a front-view bake, not a UV unwrap.
+- **Print Prep (Slicer)** (**Part Design > Print Prep**) cuts the model into a
+  G-code plan for a filament printer. Set the layer height, infill, wall
+  lines, nozzle, bed, speed, heat and simple support pillars. The plan has a
+  home, heat and fan, relative extrusion, a wall and infill on each layer, and
+  an end script. The window reports the layers, the filament weight and a time
+  estimate.
+- **World Builder** (**Part Design > World Builder**) puts houses, roofs,
+  trees, towers or plain shapes on a ground plane. Set the sky, the ground,
+  the sun and the camera, then **Make the Picture** renders it into a new tab.
+  **Copy to the 3D Tab** puts the same objects on the 3D tab.
+
+The slicer is a simple planner: there is no path preview, no retract and no
+supports other than square pillars. Look at the file in a printer preview
+before a print.
 
 ## The audio editor
 
 **Mode > Audio Editor** opens an audio tab. Open a sound, or the sound track of
 a video file, and edit it on the wave.
 
-![The audio editor with a tune open](docs/audio-editor.png)
+![The audio editor with a sound open](docs/audio-editor.png)
 
 *The audio editor: transport and edits at the top, selection tools on the
 left, effects on the right, and the wave in the middle.*
 
+- **Tracks:** every track gets its own waveform row in the wave view, one
+  above the other, with the name at the left of the row. A tab with one track
+  keeps the old full-width wave. Click a row to work on that track. Right-click
+  a track for the **Track: name** menu: **Rename Track...**, **Track
+  Level...**, checkable **Mute Track** and **Solo Track**, **New Track**,
+  **Add Files...**, **Duplicate Track**, **Remove Track**, **Move Track Up**,
+  **Move Track Down**, **Mix Down** and **Export Stems...**. **Remove Track**
+  asks before it takes a track away. The track keeps its level, mute and solo
+  state in the name strip at the left of its row. The **TRACKS** buttons above
+  the wave give the same track commands.
+  Effects change only the active track. **Play** plays the tracks that are on.
+  The **Listen through** box picks the speakers or headphones for playback.
+  The list is read again each time an audio tab opens, and the app keeps the
+  chosen device.
+  **Mix Down** adds those tracks together as one new track, and **Export
+  Stems...** writes one 24-bit WAV file for each track, named `01_Lead.wav`,
+  `02_Bass.wav` and so on. **Save As** writes the mix. All tracks in a tab
+  share one sample rate, and a file with another rate is stretched to it.
 - **View:** time ruler, drag selection, playhead, wheel zoom, a level meter and
-  a clip warning.
-- **Transport:** play, pause, stop, loop the selection, volume and speed from
-  0.5x to 2x.
+  a clip warning. A scroll bar under the wave moves the view along the sound.
+- **Transport:** play, pause, stop, loop the selection, volume, and a **Speed**
+  slider from 0.25x to 2x. The label beside it shows the speed.
 - **Edit:** cut, copy, paste, delete, trim to selection, silence, normalize,
   reverse and invert phase. **Select the time** picks a length in seconds.
+- **Right click the wave:** a menu that changes only the highlighted part. Drag
+  to highlight part of the wave, right click it, then pick an edit or an
+  effect. The menu is greyed out when nothing is highlighted. The same menu
+  plays the highlight, zooms, and offers undo and redo.
 - **Effects:** apply gain, fade in, fade out, low-pass, high-pass, bass,
   treble, noise gate, compressor, echo, reverb and change speed.
 - **Record:** press **Record...** to take sound from the microphone. The take
@@ -231,18 +471,216 @@ left, effects on the right, and the wave in the middle.*
 - **More:** insert one second of silence, duplicate to mono, make stereo, undo
   and redo.
 - **Files:** open MP3, WAV, FLAC, OGG, Opus, M4A, AAC, AIFF, WMA and the sound
-  of MP4, MOV, MKV and WebM files with ffmpeg. Save WAV, MP3, FLAC, OGG or
-  M4A. **Export Selection** writes only the selected part.
+  of MP4, MOV, MKV and WebM files with ffmpeg. **Open Sound** also reads the
+  tracker modules MOD, XM and IT. **Save As** writes 16-bit, 24-bit or
+  32-bit float WAV, MP3, FLAC, OGG, Opus, M4A (AAC or ALAC), AIFF, WMA, AC3,
+  CAF and WavPack. **Export Selection** writes only the selected part. The
+  **Export quality** box sets the bit rate for the types that use one.
+- **Loudness:** **Measure Loudness** shows the level in LUFS, with the same
+  meter as the Music Studio. **Normalize** brings the sound to about -14 LUFS
+  and stops the peak from clipping.
+- **Key and Tempo Match:** **Analyse Sound** finds the key, the tempo and the
+  chord of each bar of the sound. Pick a target tempo and press **Stretch to
+  Tempo** to change the speed and keep the pitch. Pick a target key and press
+  **Pitch to Key** to move the sound to that key and keep the length. The key
+  and the tempo came out right on all 12 samples of the Music Studio. The
+  chord of each bar is a rough guess. Check the result by ear.
+- **Music Bed:** puts a music file under the voice, loops it to the length of
+  the sound, and ducks it while the voice is loud.
+- **Mix Tracks:** mixes several sounds with a level for each one, and opens the
+  result in a new audio tab.
+
+Stereo takes stay stereo. The record window can save the take as 24-bit WAV.
 
 The **&Audio** menu holds the same commands while an audio tab is open.
 
-## Video and animation
+## Music studio
 
-- **Mode > Video Mode** opens a video as frames. You can step through the
-  frames and edit each one.
-- **Mode > Animation** opens or makes a frame animation. Export it as an
-  animated GIF, an animated WebP, or a video file: MP4, MOV, AVI, MKV, WebM,
-  M4V or MPG.
+**Music Studio...** in the audio editor, left of **Play**, or **Audio >
+Music Studio**, opens a step sequencer. It starts with four tracks, and
+**Add Track** makes up to eight. The window opens tall and wide, up to
+1400 x 940 pixels, and smaller on a small screen. The note grid is a full
+piano roll: every MIDI note from 0 to 127 has a row, the octave control
+scrolls to the octave you want, and the black keys are darker. The roll
+widens to fill the window, so a wider window shows wider steps.
+
+Each track has a sound, an octave, a level, a stereo pan, a tone control,
+a compressor, a reverb send, a delay send, a note length and a chord. The
+sound list has 119 sounds in 12 families. The synth families are leads
+(square, saw, pulse, sine, triangle, whistle and organ), basses (saw, sine,
+square, sub, acid and pluck), keys and bells (electric piano, bell, music
+box, marimba, harpsichord and celesta), pads and strings (warm, choir,
+string ensemble, organ and glass), and plucks and guitars. The real
+instrument families add pianos and organs (Grand Piano, Bright Grand Piano,
+Tonewheel Organ, Pipe Organ, Accordion and more), orchestral sounds (Violin,
+Viola, Cello, Double Bass, Trumpet, Trombone, French Horns, Flute, Clarinet,
+Oboe, Saxophones and more), guitars and folk (Jazz Guitar, Banjo, Mandolin,
+Sitar, Koto, Fiddle and more), synth and bass (Finger Bass, Slap Bass 1,
+Synth Brass 1, Polysynth and more), voices and pads (Concert Choir, Synth
+Voice, Crystal, Soundtrack and more), and mallets and bells (Vibraphone,
+Glockenspiel, Xylophone, Dulcimer and Tinker Bell). There are 13 drum kits:
+Noise drums, Acoustic kit, Electro kit, Hip hop kit, 808 kit, Room kit,
+Power kit, Jazz kit, Brush kit, Orchestral kit, SFX kit, Standard 3 kit and
+CM-64 kit. Each kit has eight pieces: kick, snare, closed hat, clap, open
+hat, tom, rim and crash.
+
+Each sound plays real sampled notes from the GeneralUser GS sound bank that
+comes with OmniPixel Studio, in `assets/soundfonts/GeneralUser-GS.sf2`. The
+106 pitched sounds and the 13 drum kits each use their own instrument of
+that bank, so when you pick a different sound, you hear a different
+instrument. Each note follows the volume envelope of the bank: a piano,
+guitar or harp dies away as it rings, while a string or pad holds its
+sound. Each sound also uses the layers, filters, modulation envelopes,
+vibrato and tremolo of the bank, so a layered lead, a filter sweep or a
+vibraphone tremolo sounds as it should. When you pick a sound in the Sound list, the studio plays a short
+riff of it at once, so you hear the change. The bank is by S. Christian
+Collins and is free to use under the GeneralUser GS License v2.0 (see
+`assets/soundfonts/LICENSE.txt`). If the file is missing, the studio falls
+back to its own small synthesiser.
+
+Click or drag in the grid to draw notes, hold Shift to rub them out, and
+change the tempo or the bar count. **Length** makes a new note last more
+steps, and **Chord** adds the other notes of a chord: octave, power chord,
+triad or seventh. **Swing** pushes every second step later, and **Human**
+adds tiny changes in time and touch. **Snap new notes to the key** keeps the
+notes in the chosen key and scale: major, minor, Dorian, Phrygian, Lydian,
+Mixolydian, both pentatonic scales and the blues scale.
+
+The music tools use the theory notes in `docs/music-theory.md`:
+
+- **Key and mode.** The **Key** box picks C to B. The scale box picks the
+  mode. **Snap new notes to the key** makes the piano roll snap to that
+  scale.
+- **Chords and loops.** **Chord loop** offers I V vi IV, vi IV I V, ii V I,
+  I vi ii V, the 12-bar blues and i VI III VII in the key. **Add Loop**
+  writes the loop into the chords track. The **Chord** buttons (I, ii, iii,
+  IV, V, vi, vii°) put one chord of the key in the next free bar. The line
+  **Chords as** names the chords with letters (C G Am F), numbers (1 5 6m 4)
+  or Roman numerals (I V vi IV). Letters are the default. Edit > **Chord
+  Names** changes the same choice. That menu item shows only while an audio
+  tab is open. The line
+  **Chords over the bars** shows the chord name of each bar.
+- **Bass Lock** puts the root of each chord on the strong beats (beats 1
+  and 3) of the bass track. **Walking Bass** writes quarter notes: root,
+  third, fifth, then a scale note that steps to the next root.
+- **Check Key** lists notes that are out of the key or that fight the chord
+  on a strong beat. It can move them to the nearest chord tone. **Harmonise**
+  adds smooth chords under the melody of the active track: the chord that
+  fits each bar best, in the inversion that moves the least.
+- **Swing feel** names three amounts: Straight, Light 55/45 and Triplet
+  66/33.
+- **Drum style** with **Fill Drums** writes a whole pattern into the drum
+  track: Four on the floor, Backbeat, One-drop (reggae), Boom-bap and Swing
+  ride.
+- **Repeat Bars** doubles the bars and copies every note into the new half.
+  **Add Fill** adds a drum fill on the last bar. **Build & Drop** takes the
+  drums out of the middle bars so the last bar drops back in. **Layer Map**
+  lists the lead, bass, chords and drums, and says which layer is missing.
+- **Surprise Me** makes a new sample in the key and the mode. The melody
+  lands on a chord tone on every strong beat and uses scale notes between
+  the beats.
+
+**Tempo**, **Bars**, **Master**, **Reverb** and **Delay** set the whole sample.
+The **Reverb** and **Delay** controls on a track set how much of that track
+goes to the room and the echo. **Sample** loads a ready-made sample: Chill,
+House, Chiptune, Rock, Ballad, Epic, Lo-fi, Funk, Jazz, Ambient, Reggae or
+Synthwave. **Demo Sample** fills the grid,
+**Surprise Me** makes a new sample in the key and the scale, and **Clear Track**
+and **Clear All** empty the grids. A new sample, or a file from **Import
+Notes...** or **Open Sample...**, clears the tracks it does not use, so two
+samples never play together.
+
+**Play** plays the sample at once, and the button changes to **Stop**. You can
+hear the mix before you make a sound tab. The **Listen through** box picks the
+speakers or headphones for the preview. The list is read again each time Music
+Studio opens, and the app keeps the chosen device. The preview stops when you change a
+track or a grid, so the next Play uses your new notes. A new **Sound** on a
+track stops the preview and plays a short riff of that sound, so the old sound
+stops at once. Tick **Loop** to hear the
+sample again and again until you press **Stop**. **Make the Sound** then renders the
+mix and opens it in a normal sound tab, where
+all of the audio editor works on it. The meter in the master row shows the
+loudness and the peak of the last tune. Opening the Music Studio stops a sound
+tab that is still playing, so only the studio sound is heard.
+
+**Mixing:** **Comp** on a track turns down its loudest notes, so the track
+sits even in the mix. The reverb and the delay are sends: a track decides how
+much of itself goes to the room and to the echo. The mix keeps 6 dB of
+headroom for the master.
+
+**Mastering:** **Width** sets the stereo image, 0 % is mono and 200 % is
+wide. **Glue** is a gentle compressor on the whole tune that holds it
+together. **Master aim** picks the loudness: Streaming (-14 LUFS), Apple
+Music (-16), Loud (-11), Club (-8) or Off, which only holds the peak. A
+limiter keeps the peak under -1 dB, so the sound does not clip. A streaming
+service plays every tune at about -14 LUFS, so a louder master is turned down
+again: more loudness is not better. **Save WAV** writes the sound, and **Save
+MIDI** writes a Standard MIDI File with a conductor track for the tempo and
+one MIDI track for each studio track. The drums go to MIDI channel 10.
+
+**Import Notes...** reads a MIDI or MusicXML file into the grid: the tempo,
+the bars, the notes, the note lengths and the programs. The studio keeps
+eight tracks; a file with more tracks imports the first eight and says how
+many notes it left out. **Load SoundFont / SFZ...** adds a track that plays
+the samples of an `.sf2` or `.sfz` file, so the studio can use real
+instruments as well as its own sounds.
+
+**Save Sample...** writes an `.omms` project with every track, its sound,
+level, pan, effects and notes. **Open Sample...** reads it back, and a loaded
+SoundFont or SFZ file is loaded again by its path. **Export Stems...** writes
+one 24-bit WAV file for each track, named `01_Lead.wav`, `02_Bass.wav` and so
+on, for another program or a mixing engineer.
+
+## Sessions and publishing
+
+**Audio > Audio Session (Tracks and Clips)...**, or **Session...** in the
+audio editor, opens a project of tracks and clips. A track has a name, a
+level, a pan and a mute switch. A clip is a part of a sound file: its start
+in the session, its length, its gain and its file. **Add Clip...** puts a
+file in the picked track, and the start, the length and the gain can be typed
+in the table. **Save Project...** writes an `.ompa` file with the tracks and
+the clips. **Open the Mix** renders every track into one sound and opens it
+in a normal sound tab. **Export Stems...** writes one WAV file for each track.
+
+The **TIME LINE** above the tables draws each track as a row and each clip as
+a box, at its place in time, with a ruler in seconds. Drag a clip left or
+right to move it. Drag its right edge to make it longer or shorter. Drag its
+left edge to cut the start of the sound: the start moves and the end stays.
+Drag an edge back to put the cut part back. It comes back only as far as you
+drag, up to the end of the sound file. The start and the length in the table
+follow the drag. A drag snaps to 0.05 s. A short line on each edge shows where
+to grab, and a short clip keeps an edge you can grab. A selected clip has a white edge, and a muted track shows
+its clips paler. A track can be renamed: its clips keep their places and stay
+with it. A name that another track already uses gets a number.
+
+The session keeps the paths of the sound files. It does not hold copies, so
+the files must stay where they are.
+
+**Publish...** in the audio editor, or **Audio > Publish for Podcast or
+Audiobook...**, writes an episode with:
+
+- **Tags:** title, author or artist, album or show, and a description.
+- **Chapters:** a time and a title for each one, with **Add at the
+  Playhead**. An M4B file keeps the chapters, and audiobook apps show them.
+- **A cover:** a PNG or JPEG picture. MP3, M4A, M4B and FLAC keep it in the
+  file.
+- **An RSS feed:** a small XML file for a podcast app, with the show title,
+  the link, the author, the cover and the episode. The episode length, the
+  file size and the date go in too.
+
+The file types are **M4B audiobook**, **MP3**, **M4A** and **FLAC**. The
+quality box sets the bit rate. The feed is a normal RSS 2.0 file with the
+Apple podcast tags.
+
+## Animation and keyframes
+
+- **Mode > Animation > Open Animation** opens a GIF, an animated WebP or a
+  video as frames. You can step through the frames and edit each one. This is
+  the frame-by-frame editor; the clip timeline is in [the video
+  studio](#the-video-studio).
+- **Mode > Animation > New Animation** makes a frame animation. Export it as
+  an animated GIF, an animated WebP, or a video file: MP4, MOV, AVI, MKV,
+  WebM, M4V or MPG.
 - **Convert > Video Style Converter** gives a video a new look.
 - **Mode > Animation > Keyframe Timeline** (Ctrl+Alt+T) keys a layer's
   position, scale, rotation and opacity. Move the playhead to see the frame,
@@ -252,14 +690,102 @@ The **&Audio** menu holds the same commands while an audio tab is open.
 - **Convert > Image to 3D Object** builds an STL or OBJ relief from the light
   or the clear shape of a picture.
 
+## Templates, brand and social pack
+
+The **Brand Kit: On** menu at the top, right of **Help**, keeps the studio
+name, handle, tagline, website, three colours (primary, accent and
+background), font and logo in
+`%USERPROFILE%\OmniPixel\config\brand.json`. The label shows the state of the
+kit: **Brand Kit: On** or **Brand Kit: Off**. Its **Use Brand Kit** tick turns
+the brand kit on and off, and **Edit Brand Kit...** changes the values. The
+menu holds every brand kit tool: **Use Brand Kit**, **Edit Brand Kit...**,
+**Make a Brand Sheet**, **Make a Logo Mark**, **Copy Brand Colours**,
+**Template Studio...**, **Export Social Pack...**, **Export Brand Kit...**,
+**Import Brand Kit...** and **Reset Brand Kit**. While the kit is on, the
+templates, the watermark, the thumbnail, the brand sheet and the logo mark use
+the brand colours and font. The watermark can also use the logo. While it is
+off, they use the plain look and leave out the handle and the logo.
+
+**Edit Brand Kit...** opens a window with a live preview. It has fields for
+the name, handle, tagline and website, a palette list, hex colour boxes next
+to each colour button, and a harmony rule (**Complementary**, **Analogous**,
+**Triadic**, **Split**, **Monochrome** or **Shades**) that suggests an accent
+colour from the primary colour. It also shows the contrast of white or dark
+text on each colour and between the primary and accent colours, with the
+WCAG grade. The window can reset the fields, import a kit file and export a
+kit file.
+
+**Brand Kit > Make a Brand Sheet** puts a new picture tab with the studio
+name, the three colour swatches with hex codes, a type sample and the
+contrast notes. **Make a Logo Mark** makes a square logo from the studio
+initials in the brand colours, with clear corners. **Copy Brand Colours**
+puts the three hex codes on the clipboard.
+
+**The Brand Kit window has more helpers.** It has starter kits, font pairs
+(a heading font and a body font), a watermark preset, default voice words
+(title, subtitle, call to action and hashtag) and a colour-vision preview of
+the sheet. **From Picture...** takes the three colours from a picture file.
+
+**More tools in the Brand Kit menu:**
+
+- **Make a Brand Card**, **Make a Brand Pattern** and **Make a Brand
+  Gradient** put a new picture tab in the brand colours.
+- **Apply Brand Watermark** adds the watermark as its own layer on the open
+  picture. **Batch Watermark...** marks every picture in a folder and saves
+  the results in a `watermarked` folder.
+- **Palette from Picture...** takes the three colours from a picture file or
+  the open picture.
+- **Colour-Blind Preview...** shows the brand sheet with Normal,
+  Deuteranopia, Protanopia, Tritanopia or Achromatopsia vision.
+- **Brand Check...** lists missing fields, low contrast, missing fonts and how
+  much of the open picture uses the brand colours.
+- **Copy Brand Voice** copies the default title, subtitle, call to action and
+  hashtag.
+- **Starter Kits** changes the colours, fonts and voice defaults in one step:
+  Creator, Podcaster, Business, Gaming, Teacher or Minimal.
+- **Make Video Intro and Outro** writes `brand-intro.png` and
+  `brand-outro.png` and adds them to the open video timeline.
+- **Export App Icons...** writes the logo mark as 16 to 512 pixel PNG files
+  and a Windows `.ico` file.
+- The video tab watermark box has the watermark preset list too, from small
+  corners to **Bottom bar** and **Tiled, faint**.
+
+**Brand Kit > Template Studio...** makes a new picture tab in a platform size:
+YouTube thumbnail, YouTube video, Short, square post, X post or channel
+banner. The templates are **Bold Title**, **Thumbnail Punch**, **Lower Third**,
+**Quote Card** and **End Screen**. Every line of text stays a normal editable
+text layer. The window shows a live preview with the brand, fills the title
+and subtitle from the brand voice, and has a **Gradient background** tick.
+The title uses the heading font and the small text uses the body font of the
+font pair.
+
+**Brand Kit > Export Social Pack...** writes four JPEG files from the open
+picture: 16:9, 9:16, 1:1 and a 1280 x 720 thumbnail with the title and the
+handle.
+
+## Media bin, versions and plugins
+
+- **File > Media Bin** lists the pictures, sounds, videos and projects used in
+  the studio. Open one, add it as a layer, or put it on the video timeline.
+- **Drag and drop** up to eight files on the window. Each one opens in the
+  editor that fits it.
+- **File > Version History** keeps the last 40 copies of a saved `.omp` or
+  `.omvp` project and brings an older one back.
+- **Tools > Plugins** runs a small Python file from
+  `%USERPROFILE%\OmniPixel\plugins`.
+  The file needs a `run(studio)` or `main(studio)` function. **Make an
+  Example** writes one to start from. This is not a VST3 or Photoshop plugin
+  host.
+
 ## Download for Windows
 
-Get a file from the v1.3.0 release:
+Get a file from the last published build, v1.3.0. A 1.5.0 build from this
+source follows the same steps.
 
 https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.3.0
 
-All builds carry PyTorch, so the files are large. The folder build is about
-2.9 GB on disk.
+The builds carry the FreeCAD engine, so the files are large. The folder build
+is about 2.9 GB on disk.
 
 | File | Size | Use it for |
 | --- | --- | --- |
@@ -319,8 +845,10 @@ All releases: https://github.com/Jello-yellow/omnipixel-studio/releases
 
 https://discord.gg/jbq9EU5cDc
 
-The menu item has the Discord picture. **Help > Shortcuts & Tool Guide** lists
-the keys and what each tool does. **Help > About OmniPixel** shows the version.
+The menu item has the Discord picture. **Help > Search Tools...** (Ctrl+Shift+F)
+searches every menu command and every toolbar or panel button. Choose a result
+and press **Open** or Enter. **Help > Shortcuts & Tool Guide** lists the keys
+and what each tool does. **Help > About OmniPixel** shows the version.
 
 ## Run from source
 
@@ -351,33 +879,73 @@ is optional. Install it to open camera RAW files:
 pip install rawpy
 ```
 
-PyTorch is optional too. See [Graphics card](#graphics-card).
+For auto captions, install one speech model. It is optional and large:
+
+```bash
+pip install faster-whisper
+```
+
+The card package is optional too. See [Graphics card](#graphics-card).
 
 ## Graphics card
 
-The app uses every CPU core by itself. It also uses OpenCL when the graphics
-driver has it. **View > Speed and Memory** shows what it found.
+The app uses every CPU core by itself. **View > Speed and Memory** shows what
+it found, and **View > Encoding and Rendering** shows and changes the card
+choices, with a list of the cards on the computer.
 
-For more speed, install PyTorch:
+For more speed, install the card package:
 
 ```bash
-pip install torch
+pip install onnxruntime-directml
 ```
 
-The same line is in `requirements-gpu.txt`. With PyTorch, a supported graphics
-card does the tone and colour steps of the preview.
+The same line is in `requirements.txt`. With it, a graphics card does the tone,
+colour and detail steps of the preview.
 
-- Supported by PyTorch: NVIDIA cards on Windows and Linux, and Apple Silicon
-  on macOS.
-- Not supported by PyTorch: AMD and Intel cards on Windows. The app stays on
-  the CPU there.
+- It reaches AMD, Intel and NVIDIA cards on Windows 10 and Windows 11, through
+  DirectML. One package covers every card that has a DirectX 12 driver.
+- The package is small: about 73 MB on disk, 26 MB to download.
+- PyTorch is a second card path, for NVIDIA cards on Windows and Linux and for
+  Apple Silicon on macOS. Install it with `pip install torch`; the line is in
+  `requirements-gpu.txt`. The build only carries it when you run
+  `build_exe.ps1 -Torch`.
 - The card works only on pictures of 2 million pixels or more. Smaller
   pictures are quicker on the CPU.
-- **View > Speed and Memory** has a switch for the card.
+- **View > Encoding and Rendering** has the switches for the card, in the
+  picture work group.
 
-The Windows builds in `dist\` carry PyTorch, so the card speed-up works there
-too. That is why the files are large. A build with the CUDA copy of PyTorch,
-for NVIDIA cards, grows much bigger again.
+The Windows builds in `dist\` carry ONNX Runtime, so the card speed-up works
+there too. They no longer carry PyTorch, which was about 490 MB of the build.
+
+See [docs/card-support.md](docs/card-support.md) for why the app uses ONNX
+Runtime, and when it will move to Windows ML.
+
+### Video files
+
+The graphics card can also make the video files. This uses ffmpeg, so the
+video editor exports, the **Video Style Converter** and screen recording all
+run faster, and the file works on more players.
+
+- NVIDIA, AMD, Intel and Apple cards are asked, in that order. The card is
+  asked once, with a very short test file.
+- A strong card asks for the better settings: a slower preset and a two pass
+  quality search. The app tests those settings first, so an old driver drops
+  back to the safe settings instead of failing.
+- The app keeps the answer for the whole session. When no card answers, or the
+  card fails, the CPU makes the file instead. An export never stops because
+  of this.
+### Encoding and Rendering
+
+**View > Encoding and Rendering** shows what the app found on this computer,
+and lets you change both choices.
+
+- On a new install the app asks every card encoder once, with a very short
+  test file, and keeps the answer. The next start uses the saved answer.
+- **Test Again** asks the cards again, for example after a driver update.
+- The video file choice is Automatic, one card by name, or CPU only.
+- The picture work choice is Automatic (the card for big pictures), the card
+  for every picture, or CPU only.
+- The app keeps your choices in its settings file.
 
 ## Build for Windows
 
@@ -433,6 +1001,8 @@ exits.
 dist\OmniPixelStudio\OmniPixelStudio.exe --selfcheck report.json
 ```
 
+Without a path, the report goes to `%USERPROFILE%\OmniPixel\reports\selfcheck.json`.
+
 A good report has nine menus from `&File` to `&Help` in FreeCAD's order,
 `"plane": "xz"`, the engine path beside the exe, and a volume in mm3.
 
@@ -466,10 +1036,56 @@ computer, Balanced otherwise. Your choice is kept.
 Big pictures get a smaller preview and a full-resolution export. The picture
 maths runs on every CPU core.
 
+More speed comes from these parts:
+
+- **Compiled layer blend.** `omp_blend.py` does every blend mode and the
+  source-over step in one pass. Install `numba` (`pip install numba`) and the
+  big pictures use a compiled kernel; without it the app uses the faster NumPy
+  path. Set `OMNIPIXEL_NO_JIT=1` to turn the compiled kernel off.
+- **Small updates, small work.** Layers keep exact version numbers and the
+  preview compositor keeps a tile cache. A brush dab recomposites only the
+  tiles under the dab, not the whole picture.
+- **Preview cache.** Each layer keeps half-size and quarter-size copies, so
+  a preview at a common size or a brush dab patch is cheap.
+- **One pass for tone and colour.** The tone, colour and detail steps write in
+  place, and curve lookups are built once and kept.
+- **Card layer blend.** `assets/omp_blend.onnx` lays a layer over the picture on
+  a graphics card for the costly blend modes (Hue, Color Burn, Soft Light and
+  others) on pictures over 1.5 million pixels. Simple modes stay on the CPU.
+  The card takes over only when the compiled CPU kernel is not available;
+  `OMNIPIXEL_CARD_BLEND=1` or `0` forces the choice. See
+  [docs/card-support.md](docs/card-support.md).
+- **Faster start-up.** The feature modules, `cv2`, Pillow and PyTorch load when
+  they are first used, so the window opens sooner (about 0.2 s of Python work
+  instead of 1.9 s on the test machine).
+- **Video.** Preview uses a low-size proxy copy of each big video clip, made
+  once with ffmpeg. Save As pipes the frames straight into the final encoder in
+  one pass. Long image-based exports render frames in worker processes when
+  the work is large enough to win.
+- **Sound.** SoundFont notes are cached, tracks render in parallel, the
+  compressor and limiter loops are vectorized, and resampled clips are kept.
+- **3D.** The slicer, texture baker and world renderer use NumPy vector math,
+  and repeated FreeCAD jobs share one FreeCAD process.
+- **Crash-safe files.** Project and config saves write a temp file and rename
+  it. Autosave writes on a worker thread. Worker errors go to
+  `%USERPROFILE%\OmniPixel\logs\app.log`.
+
 ## Tests
 
-The test suite covers the image editor, the 3D tab, the engines and the audio
-editor. The last run passed **213 of 213 checks**.
+The test suite covers the image editor, the video studio, the 3D tab, the
+engines, the audio editor, the new creation studios, their files (SVG, HTML,
+TTF, JSON, MIDI and G-code), the MIDI, MusicXML, SFZ and tracker readers, the
+track-and-clip session, the publisher and its feed, the recorder options, the
+Add Video button, the preview sound, the command search, the Listen through
+picker and the menu wiring. The last run passed **576 of 578 checks**, with
+2 skipped. The tests use a
+1920 x 1080 offscreen screen, so window and dialog sizes match a full HD
+monitor. One check confirms that the app window opens in fullscreen on it.
+
+The suite counts every check in the test file. A check that this machine
+cannot use, because it needs PyTorch, a ready graphics card or FreeCAD, shows
+as SKIP and still counts. So the number of checks stays the same from run to
+run, and a check that never runs is printed, not lost.
 
 Run the tests without a screen:
 
@@ -485,12 +1101,34 @@ $env:QT_QPA_PLATFORM="offscreen"; python tests/test_editor.py
 
 ## Where the app keeps its files
 
+All of the app's own files stay in one folder: `%USERPROFILE%\OmniPixel`.
+
 | File or folder | What it holds |
 | --- | --- |
-| `~/.omnipixel_recent.json` | The list in **Open Recent** |
-| `~/.omnipixel_tools.json` | The tool order, hidden tools and tool panel place |
-| `~/.omnipixel_autosave.omp` | The autosave copy. The app offers it after a crash. |
-| `%TEMP%\omnipixel-engines\` | The reports of the 3D engines |
-| `%LOCALAPPDATA%\OmniPixel Studio\PDM vault\` | The PDM revisions and history |
+| `OmniPixel\config\recent.json` | The list in **Open Recent** |
+| `OmniPixel\config\tools.json` | The tool order, hidden tools and tool panel place |
+| `OmniPixel\config\brand.json` | The studio name, handle, colours, font, logo and the on/off switch |
+| `OmniPixel\config\media.json` | The list in the Media Bin |
+| `OmniPixel\versions\` | The saved copies for Version History |
+| `OmniPixel\plugins\` | The Python plugins |
+| `OmniPixel\autosave\autosave.omp` | The autosave copy. The app offers it after a crash. |
+| `OmniPixel\PDM vault\` | The PDM revisions and history |
+| `OmniPixel\exports\` | The first name the export and thumbnail dialogs offer |
+| `OmniPixel\recordings\` | The first name the screen and webcam dialogs offer |
+| `OmniPixel\projects\` | The first name the video project dialog offers |
+| `OmniPixel\engine reports\` | The reports and the files of the 3D engines |
+| `OmniPixel\logs\` | The app log `app.log` and the log of a screen or webcam recording |
+| `OmniPixel\cache\video proxies\` | Low-size preview copies of video clips, made with ffmpeg |
+| `OmniPixel\reports\` | The self check report, when no path is given |
+| `OmniPixel\updates\` | The update download and the swap script |
+| `OmniPixel\temp\` | A short working file, such as the silent video copy |
+| `OmniPixel\video sound\` | The sound taken from a video, for its linked tab |
+| `OmniPixel\config\video.json` | Video settings (older versions saved the sound tab answer here) |
+
+Older versions wrote `~/.omnipixel_*` files into the home folder. The first
+start of a new version moves them into `OmniPixel\`. When a file of the same
+name is already there, the older copy stays next to it as `name.old1.json`.
+The app deletes those copies after 30 days. You can delete them sooner: the app
+never reads them.
 
 Your own projects, pictures, sounds and videos go where you save them.

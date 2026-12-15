@@ -9,7 +9,7 @@
 #   dist\OmniPixelStudioOneFile.exe               one file, no install needed
 #   dist\OmniPixelStudio-Setup-<version>.exe      Windows installer, if Inno Setup is installed
 
-param([string]$FreeCAD = "")
+param([string]$FreeCAD = "", [switch]$Torch)
 
 # The microphone recorder needs the sounddevice package. Install it first:
 #   pip install sounddevice
@@ -69,20 +69,101 @@ if ($micVersion) {
     Write-Host "Install it and build again: pip install sounddevice"
 }
 
+# --- the card packages ------------------------------------------------------
+# ONNX Runtime with DirectML reaches AMD, Intel and NVIDIA cards on Windows 10
+# and 11. It is small, so every build carries it.
+$cardFlags = @()
+$onnxVersion = ""
+try {
+    $onnxVersion = (python -c "import onnxruntime; print(onnxruntime.__version__)" 2>$null)
+} catch {
+    $onnxVersion = ""
+}
+if ($onnxVersion) {
+    $cardFlags += "--collect-all", "onnxruntime"
+    Write-Host "Picture work on a card: onnxruntime $onnxVersion goes into the build."
+} else {
+    Write-Host "Picture work on a card: onnxruntime is not installed, so this build uses the CPU."
+    Write-Host "Install it and build again: pip install onnxruntime-directml"
+}
+
+# Numba compiles the layer blend for big pictures. It is optional, so it only
+# goes in when it is installed.
+$numbaFlags = @()
+$numbaVersion = ""
+try {
+    $numbaVersion = (python -c "import numba; print(numba.__version__)" 2>$null)
+} catch {
+    $numbaVersion = ""
+}
+if ($numbaVersion) {
+    $numbaFlags += "--collect-all", "numba"
+    Write-Host "Compiled blend kernel: numba $numbaVersion goes into the build."
+} else {
+    Write-Host "Compiled blend kernel: numba is not installed, so the NumPy path is used."
+    Write-Host "Install it and build again: pip install numba"
+}
+
+# PyTorch is a second card path for NVIDIA and Apple cards. It is about 490 MB
+# in the build, so it only goes in when you ask for it with -Torch.
+$torchFlags = @()
+if ($Torch) {
+    $torchVersion = ""
+    try {
+        $torchVersion = (python -c "import torch; print(torch.__version__)" 2>$null)
+    } catch {
+        $torchVersion = ""
+    }
+    if ($torchVersion) {
+        $torchFlags += "--collect-all", "torch"
+        Write-Host "Second card path: torch $torchVersion goes into the build."
+    } else {
+        Write-Host "Second card path: torch is not installed, so it stays out."
+    }
+} else {
+    Write-Host "Second card path: PyTorch stays out of the build. Add -Torch to carry it."
+}
+
 Write-Host "Building the folder version..."
 python -m PyInstaller --noconfirm --onedir --windowed `
     --name OmniPixelStudio --icon omnipixel.ico `
     --add-data "assets/freecad-icons;assets/freecad-icons" `
-    --collect-all imageio_ffmpeg --collect-all torch --collect-all sounddevice omnipixel-v5.py
+    --add-data "assets/soundfonts;assets/soundfonts" `
+    --hidden-import PyQt6.QtMultimedia `
+    --hidden-import omp_create_image --hidden-import omp_create_font `
+    --hidden-import omp_create_3d --hidden-import omp_create_audio `
+    --hidden-import omp_audio_formats --hidden-import omp_audio_dialogs `
+    --collect-all imageio_ffmpeg --collect-all sounddevice `
+    --hidden-import omp_card --hidden-import omp_blend `
+    --hidden-import omp_preview_cache --hidden-import omp_support `
+    --hidden-import omp_video_proxy --hidden-import omp_freecad_pool `
+    --hidden-import omp_video_worker `
+    --hidden-import omp_core.formats --hidden-import omp_core.widgets `
+    --hidden-import omp_core.model --hidden-import omp_core.lazy `
+    --add-data "assets/omp_tone_colour.onnx;assets" `
+    --add-data "assets/omp_blend.onnx;assets" `
+    @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the folder build." }
 
 Write-Host "Copying the source next to the app..."
 $sourceFolder = Join-Path $PSScriptRoot "dist\OmniPixelStudio\source"
 New-Item -ItemType Directory -Force $sourceFolder | Out-Null
-foreach ($name in @("omnipixel-v5.py", "README.md", "build_exe.ps1",
-                    "OmniPixelStudio.iss", "requirements.txt", "requirements-gpu.txt")) {
+foreach ($name in @("omnipixel-v5.py", "omp_create_image.py",
+                    "omp_create_font.py", "omp_create_3d.py",
+                    "omp_create_audio.py", "omp_audio_formats.py",
+                    "omp_audio_dialogs.py", "omp_card.py", "omp_blend.py",
+                    "omp_preview_cache.py", "omp_support.py",
+                    "omp_video_proxy.py", "omp_video_worker.py",
+                    "omp_freecad_pool.py", "README.md",
+                    "build_exe.ps1", "OmniPixelStudio.iss", "requirements.txt",
+                    "requirements-gpu.txt")) {
     $file = Join-Path $PSScriptRoot $name
     if (Test-Path $file) { Copy-Item -Force $file $sourceFolder }
+}
+if (Test-Path "omp_core") {
+    $coreFolder = Join-Path $sourceFolder "omp_core"
+    New-Item -ItemType Directory -Force $coreFolder | Out-Null
+    Copy-Item -Force "omp_core\*.py" $coreFolder
 }
 if (Test-Path "docs") {
     New-Item -ItemType Directory -Force (Join-Path $sourceFolder "docs") | Out-Null
@@ -92,6 +173,11 @@ if (Test-Path "assets\freecad-icons") {
     $iconFolder = Join-Path $sourceFolder "assets\freecad-icons"
     New-Item -ItemType Directory -Force $iconFolder | Out-Null
     Copy-Item -Force "assets\freecad-icons\*" $iconFolder
+}
+if (Test-Path "assets\soundfonts") {
+    $bankFolder = Join-Path $sourceFolder "assets\soundfonts"
+    New-Item -ItemType Directory -Force $bankFolder | Out-Null
+    Copy-Item -Force "assets\soundfonts\*" $bankFolder
 }
 if (Test-Path $engineFolder) {
     Write-Host "Copying the engine next to the app..."
@@ -105,7 +191,21 @@ Write-Host "Building the one-file version..."
 python -m PyInstaller --noconfirm --onefile --windowed `
     --name OmniPixelStudioOneFile --icon omnipixel.ico `
     --add-data "assets/freecad-icons;assets/freecad-icons" `
-    --collect-all imageio_ffmpeg --collect-all torch --collect-all sounddevice omnipixel-v5.py
+    --add-data "assets/soundfonts;assets/soundfonts" `
+    --hidden-import PyQt6.QtMultimedia `
+    --hidden-import omp_create_image --hidden-import omp_create_font `
+    --hidden-import omp_create_3d --hidden-import omp_create_audio `
+    --hidden-import omp_audio_formats --hidden-import omp_audio_dialogs `
+    --collect-all imageio_ffmpeg --collect-all sounddevice `
+    --hidden-import omp_card --hidden-import omp_blend `
+    --hidden-import omp_preview_cache --hidden-import omp_support `
+    --hidden-import omp_video_proxy --hidden-import omp_freecad_pool `
+    --hidden-import omp_video_worker `
+    --hidden-import omp_core.formats --hidden-import omp_core.widgets `
+    --hidden-import omp_core.model --hidden-import omp_core.lazy `
+    --add-data "assets/omp_tone_colour.onnx;assets" `
+    --add-data "assets/omp_blend.onnx;assets" `
+    @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the one-file build." }
 
 Write-Host "The one-file exe has no freecad folder beside it, so Exact Solid there needs an installed FreeCAD."
@@ -123,7 +223,7 @@ if ($cmd) {
 }
 
 $versionLine = Select-String -Path "omnipixel-v5.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
-$appVersion = "1.3.0"
+$appVersion = "1.5.0"
 if ($versionLine) { $appVersion = $versionLine.Matches[0].Groups[1].Value }
 
 if ($isccPath -ne "") {

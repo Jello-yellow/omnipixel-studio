@@ -1,6 +1,12 @@
-# Optional: lets OmniPixel Studio use a supported graphics card for the tone
-# and colour steps. The app runs without it.
+# Optional: a second card path for the tone, colour and detail steps.
+#
+# The main card path is onnxruntime-directml, in requirements.txt. It reaches
+# AMD, Intel and NVIDIA cards on Windows 10 and 11.
+#
+# PyTorch is the second path. It is large (about 490 MB in the build), so the
+# build only carries it when you run: build_exe.ps1 -Torch
 #
 # Supported by PyTorch: NVIDIA cards on Windows and Linux, Apple Silicon on macOS.
-# Not supported by PyTorch: AMD and Intel cards on Windows.
+# Not supported by PyTorch: AMD and Intel cards on Windows. Those use ONNX
+# Runtime instead.
 torch

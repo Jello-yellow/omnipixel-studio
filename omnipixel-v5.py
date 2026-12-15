@@ -4,6 +4,11 @@ import glob
 import hashlib
 import io
 import json
+import bisect
+import concurrent.futures
+import math
+import threading
+import colorsys
 import copy
 import re
 import struct
@@ -14,6 +19,11 @@ import tempfile
 import traceback
 import urllib.request
 import zipfile
+import atexit
+import faulthandler
+import platform
+
+from omp_core.lazy import LazyDict, LazyModule, module_exists
 
 # Let the maths libraries use every CPU core. This must happen before numpy and
 # OpenCV load, because they read these values once, at import time.
@@ -22,40 +32,361 @@ for _thread_var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"
                     "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
     os.environ.setdefault(_thread_var, str(CPU_CORES))
 
+# Crash logs: every crash saves a report on the desktop, so a user can send it
+# back for a bug repair.
+def desktop_folder():
+    """The folder that the user sees as the desktop."""
+    home = os.path.expanduser("~")
+    choices = []
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(260)
+            # SHGetFolderPathW: CSIDL_DESKTOPDIRECTORY = 0x10
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0:
+                choices.append(buf.value)
+        except Exception:
+            pass
+    choices.append(os.path.join(home, "Desktop"))
+    choices.append(home)
+    for folder in choices:
+        if folder and os.path.isdir(folder):
+            return folder
+    return data_folder()
+
+
+def crash_report_header(when=None):
+    """The facts about this run that go at the top of a crash report."""
+    version = globals().get("APP_VERSION", "unknown")
+    if when is None:
+        when = time.time()
+    return [
+        "OmniPixel Studio crash report",
+        "Time: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when)),
+        "App version: " + str(version),
+        "System: " + platform.platform(),
+        "Python: " + platform.python_version(),
+        "Built app: " + ("yes" if getattr(sys, "frozen", False) else "no"),
+        "Command line: " + " ".join(sys.argv),
+        "",
+    ]
+
+
+def save_crash_log(details, when=None):
+    """Write a crash log file on the desktop. Return its path, or None."""
+    if when is None:
+        when = time.time()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(when))
+    base = "OmniPixel-crash-" + stamp
+    text = "\n".join(crash_report_header(when)) + "\n" + details.rstrip() + "\n"
+    for number in range(1, 100):
+        name = base + ("" if number == 1 else "-%d" % number) + ".txt"
+        path = os.path.join(desktop_folder(), name)
+        try:
+            with open(path, "x", encoding="utf-8") as handle:
+                handle.write(text)
+            return path
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+    return None
+
+
 # Global crash catcher so double-clicking on Windows never closes the console silently
+_CRASH_MESSAGE_SHOWING = False
+
+
+def show_crash_message(log_path):
+    """Tell the user about the crash log. The built app has no console."""
+    global _CRASH_MESSAGE_SHOWING
+    if not log_path or _CRASH_MESSAGE_SHOWING:
+        return
+    if threading.current_thread() is not threading.main_thread():
+        return
+    try:
+        app = QApplication.instance()
+    except Exception:
+        app = None
+    if app is None:
+        return
+    discord = globals().get("DISCORD_URL", "")
+    text = ("OmniPixel Studio stopped because of an error.\n\n"
+            "A crash log was saved to your desktop:\n" + log_path + "\n\n"
+            "Please send this file to the developer in the OmniPixel Studio "
+            "Discord" + (":\n" + discord if discord else "."))
+    _CRASH_MESSAGE_SHOWING = True
+    try:
+        QMessageBox.warning(app.activeWindow(), "OmniPixel Studio crash", text)
+    except Exception:
+        pass
+    finally:
+        _CRASH_MESSAGE_SHOWING = False
+
+
 def handle_exception(exc_type, exc_value, exc_traceback):
     if issubclass(exc_type, KeyboardInterrupt):
         sys.__excepthook__(exc_type, exc_value, exc_traceback)
         return
+    trace = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
+    try:
+        log_path = save_crash_log(trace)
+    except Exception:
+        log_path = None
+    try:
+        show_crash_message(log_path)
+    except Exception:
+        pass
     print("\n" + "=" * 60)
     print("OMNIPIXEL STUDIO STARTUP / RUNTIME ERROR:")
     print("=" * 60)
     traceback.print_exception(exc_type, exc_value, exc_traceback)
+    if log_path:
+        print("A crash log was saved to:\n  " + log_path)
+        print("Please send that file to the developer.")
     print("=" * 60)
-    input("\nPress Enter to close this window...")
+    if sys.stdin is not None:
+        try:
+            input("\nPress Enter to close this window...")
+        except (EOFError, OSError, RuntimeError):
+            pass
 
 sys.excepthook = handle_exception
 
+
+def handle_thread_exception(args):
+    """Write a crash log when a worker thread stops with an error."""
+    if issubclass(args.exc_type, SystemExit):
+        return
+    name = args.thread.name if args.thread is not None else "unknown"
+    trace = "Error in thread %s:\n\n" % name + "".join(
+        traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
+    try:
+        save_crash_log(trace)
+    except Exception:
+        pass
+    sys.__excepthook__(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+threading.excepthook = handle_thread_exception
+
+
+_NATIVE_CRASH_HANDLE = None
+
+
+def native_crash_path():
+    return os.path.join(data_subfolder("reports"), "last-native-crash.txt")
+
+
+def start_native_crash_log():
+    """Catch a hard crash, for example a broken graphics driver.
+
+    A hard crash ends the program at once, so its report stays in the data
+    folder. The next start puts it on the desktop.
+    """
+    global _NATIVE_CRASH_HANDLE
+    path = native_crash_path()
+    try:
+        handle = open(path, "w", encoding="utf-8")
+        handle.write("\n".join(crash_report_header()) + "\n")
+        handle.flush()
+        faulthandler.enable(file=handle, all_threads=True)
+    except (OSError, RuntimeError, ValueError):
+        return
+    _NATIVE_CRASH_HANDLE = handle
+    atexit.register(_close_native_crash_log, path, handle)
+
+
+def _close_native_crash_log(path, handle):
+    """The app closed in the normal way, so remove the waiting crash file."""
+    global _NATIVE_CRASH_HANDLE
+    try:
+        faulthandler.disable()
+    except Exception:
+        pass
+    try:
+        handle.close()
+    except Exception:
+        pass
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    _NATIVE_CRASH_HANDLE = None
+
+
+def send_old_native_crash_log():
+    """Put the log of the last hard crash on the desktop, if there is one."""
+    path = native_crash_path()
+    try:
+        if os.path.getsize(path) <= 0:
+            return None
+        # The file gets its last write at the moment of the crash.
+        crash_time = os.path.getmtime(path)
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except OSError:
+        return None
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    marker = text.find("Fatal Python error")
+    if marker < 0:
+        return None
+    return save_crash_log(text[marker:], when=crash_time)
+
+# All of the app's own data lives in one folder: <home>/OmniPixel. The home
+# folder itself stays clean, and each kind of file gets its own subfolder.
+DATA_FOLDER_NAME = "OmniPixel"
+
+
+def data_folder():
+    """The one folder that holds the app's own data."""
+    folder = os.path.join(os.path.expanduser("~"), DATA_FOLDER_NAME)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        fallback = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+        folder = os.path.join(fallback, DATA_FOLDER_NAME)
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except OSError:
+            pass
+    return folder
+
+
+def data_subfolder(name):
+    """A named folder inside the data folder."""
+    folder = os.path.join(data_folder(), name)
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        pass
+    return folder
+
+
+def migrate_home_files():
+    """Move the old dot files from the home folder into the data folder.
+
+    Old versions wrote these files straight into the home folder. A move keeps
+    the lists and the plugins, and takes the clutter out of the home folder.
+    """
+    home = os.path.expanduser("~")
+    known = {
+        "brand.json": "config",
+        "media.json": "config",
+        "recent.json": "config",
+        "tools.json": "config",
+        "plugins": "plugins",
+        "versions": "versions",
+    }
+    for source in sorted(glob.glob(os.path.join(home, ".omnipixel_*"))):
+        base = os.path.basename(source)[len(".omnipixel_"):]
+        if base.startswith("autosave"):
+            sub = "autosave"
+        else:
+            sub = known.get(base)
+        if not sub:
+            continue
+        folder = data_subfolder(sub)
+        if os.path.isdir(source):
+            _move_folder_contents(source, folder)
+            continue
+        target = os.path.join(folder, base)
+        if os.path.exists(target):
+            # The home file is the one the user made. Keep it, and put the
+            # other file aside under an old name.
+            try:
+                shutil.move(target, _old_copy_name(target))
+            except (OSError, shutil.Error):
+                continue
+        try:
+            shutil.move(source, target)
+        except (OSError, shutil.Error):
+            pass
+
+
+def _old_copy_name(path):
+    """A free name next to path, so an old file is kept and not lost."""
+    stem, ext = os.path.splitext(path)
+    number = 1
+    while True:
+        candidate = "%s.old%d%s" % (stem, number, ext)
+        if not os.path.exists(candidate):
+            return candidate
+        number += 1
+
+
+OLD_COPY_DAYS = 30
+
+
+def clean_old_copies(days=OLD_COPY_DAYS):
+    """Delete the `.old1` copies that the home move left behind.
+
+    A copy only guards the first start after the move. The app never reads it.
+    After the set time it holds nothing, so this removes it.
+    """
+    cutoff = time.time() - float(days) * 86400.0
+    for root, _dirs, files in os.walk(data_folder()):
+        for name in files:
+            stem, _ext = os.path.splitext(name)
+            if not re.search(r"\.old\d+$", stem):
+                continue
+            path = os.path.join(root, name)
+            try:
+                if os.path.getmtime(path) > cutoff:
+                    continue
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _move_folder_contents(source, target):
+    """Move the files of one folder into another folder, then remove the first."""
+    for root, _dirs, files in os.walk(source):
+        rel = os.path.relpath(root, source)
+        dest_root = target if rel == "." else os.path.join(target, rel)
+        try:
+            os.makedirs(dest_root, exist_ok=True)
+        except OSError:
+            return
+        for name in files:
+            dest = os.path.join(dest_root, name)
+            if os.path.exists(dest):
+                continue
+            try:
+                shutil.move(os.path.join(root, name), dest)
+            except (OSError, shutil.Error):
+                pass
+    shutil.rmtree(source, ignore_errors=True)
+
 try:
     import numpy as np
-    import cv2
-    from PIL import Image, ImageDraw, ImageFont
-    from PIL import ImageCms
+    # Heavy libraries load on first use: OpenCV and Pillow are not needed to
+    # show the first window, so the proxy waits until a tool asks for them.
+    cv2 = LazyModule("cv2")
+    Image = LazyModule("PIL.Image")
+    ImageDraw = LazyModule("PIL.ImageDraw")
+    ImageFont = LazyModule("PIL.ImageFont")
+    ImageCms = LazyModule("PIL.ImageCms")
     from PyQt6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-        QLabel, QSlider, QPushButton, QFileDialog, QComboBox, QGroupBox,
+        QLabel, QSlider, QScrollBar, QPushButton, QFileDialog, QComboBox, QGroupBox,
         QScrollArea, QMessageBox, QCheckBox, QSizePolicy, QListWidget,
+        QProgressDialog,
         QListWidgetItem, QColorDialog, QInputDialog, QButtonGroup, QTabWidget,
         QDialog, QDialogButtonBox, QRadioButton, QSpinBox, QDoubleSpinBox, QLineEdit,
         QFormLayout, QMenu, QGridLayout, QSplitter, QProgressBar, QDockWidget,
+        QPlainTextEdit,
         QTimeEdit, QTabBar, QTextBrowser, QStackedWidget, QAbstractItemView,
     QTreeWidget, QTreeWidgetItem, QTableWidget, QTableWidgetItem, QToolButton,
     QFrame, QToolBar, QStatusBar, QStyledItemDelegate, QStyle,
-    QStyleOptionViewItem
+    QStyleOptionViewItem, QWidgetAction
     )
     from PyQt6.QtCore import (Qt, QPoint, QRect, QRectF, QPointF, QSize, QTimer,
-                              QThread, pyqtSignal, QEvent, QTime, QObject, QUrl,
-                              QByteArray)
+                              QThread, QIODevice, pyqtSignal, QEvent, QTime,
+                              QObject, QUrl, QByteArray)
     from PyQt6.QtGui import (
         QImage, QPixmap, QPainter, QPen, QColor, QFont, QBrush,         QAction, QActionGroup,
         QKeySequence, QPolygonF, QPainterPath, QIcon, QLinearGradient,
@@ -69,6 +400,74 @@ except ImportError as e:
     print("pip install PyQt6 Pillow numpy opencv-python")
     input("\nPress Enter to exit...")
     sys.exit(1)
+
+try:
+    from PyQt6.QtMultimedia import (QAudioOutput, QMediaPlayer, QAudioSink,
+                                    QAudioFormat)
+    HAS_QT_MULTIMEDIA = True
+except Exception:
+    QAudioOutput = QMediaPlayer = QAudioSink = QAudioFormat = None
+    HAS_QT_MULTIMEDIA = False
+
+# The layer model, the PSD file format and the small widgets live in the
+# omp_core package. They are imported here and kept under the old names, so
+# every omp.<name> still exists.
+from omp_core.model import Layer, consume_dirty, touch_layer
+from omp_core.formats import (PSD_BLEND_KEYS, PSD_KEY_TO_BLEND, _psd_pascal,
+                              _unpack_bits, read_psd_layers, write_psd)
+from omp_core.widgets import (
+    FREECAD_GRID_LINE, FREECAD_PANEL_BG, FREECAD_PANEL_DIM,
+    FREECAD_PANEL_SELECT, FREECAD_PANEL_SELECT_ALPHA, FREECAD_PANEL_TEXT,
+    FREECAD_PROP_NAME, FREECAD_PROP_VALUE, FREECAD_SECTION_BG,
+    FREECAD_TABLE_STYLE, FREECAD_TREE_STYLE, HELP_SECTIONS,
+    FreeCadPropertyDelegate, FreeCadTreeDelegate, HelpGuideDialog, StartCard,
+    StartTile, ToolSearchDialog, WheelGuard, start_icon,
+)
+
+
+def __getattr__(name):
+    """Lazy module attributes that keep the old omp.<name> names working."""
+    if name == "AUDIO_SAVE_TYPES":
+        return audio_formats.AUDIO_SAVE_TYPES
+    raise AttributeError("module %r has no attribute %r" % (__name__, name))
+
+
+try:
+    # The feature modules load on first use. A cheap file check at start-up
+    # still catches a source copy that is missing a module.
+    _REQUIRED_MODULES = (
+        "omp_create_image", "omp_create_font", "omp_create_3d",
+        "omp_create_audio", "omp_audio_formats", "omp_audio_dialogs",
+        "omp_card",
+    )
+    _missing_modules = [name for name in _REQUIRED_MODULES
+                        if not module_exists(name)]
+    if _missing_modules:
+        raise ModuleNotFoundError("No module named %r" % _missing_modules[0])
+    create_image = LazyModule("omp_create_image")
+    create_font = LazyModule("omp_create_font")
+    create_3d = LazyModule("omp_create_3d")
+    create_audio = LazyModule("omp_create_audio")
+    audio_formats = LazyModule("omp_audio_formats")
+    audio_dialogs = LazyModule("omp_audio_dialogs")
+    card_backend = LazyModule("omp_card")
+    omp_preview_cache = LazyModule("omp_preview_cache")
+    import omp_blend                # fast blend core (NumPy, plus Numba if present)
+    import omp_support              # app log and crash-safe file writes
+    import omp_video_proxy          # low-size preview copies of video clips
+except Exception as _create_error:  # a source copy must carry the modules
+    print(f"The creation tools are missing: {_create_error}")
+    print("Keep omp_create_image.py, omp_create_font.py, omp_create_3d.py, "
+          "omp_create_audio.py, omp_audio_formats.py, omp_audio_dialogs.py, "
+          "omp_card.py, omp_blend.py, omp_preview_cache.py, omp_support.py "
+          "and the omp_core folder beside omnipixel-v5.py.")
+    input("\nPress Enter to exit...")
+    sys.exit(1)
+
+try:
+    import omp_freecad_pool        # keeps one FreeCAD console alive for jobs
+except Exception:                  # an old source copy keeps the one-shot path
+    omp_freecad_pool = None
 
 
 def setup_engine_speed():
@@ -89,7 +488,7 @@ def setup_engine_speed():
     return info
 
 
-ENGINE_INFO = setup_engine_speed()
+ENGINE_INFO = LazyDict(setup_engine_speed, "ENGINE_INFO")
 
 
 def detect_ram_bytes():
@@ -146,32 +545,208 @@ def setup_gpu_backend():
     return info
 
 
-GPU_INFO = setup_gpu_backend()
+GPU_INFO = LazyDict(setup_gpu_backend, "GPU_INFO")
 GPU_MIN_PIXELS = 2_000_000     # small pictures are quicker on the CPU
 GPU_COLOUR_ON = {"on": True}
+# auto: the card only for big pictures. gpu: the card for every picture.
+# cpu: the CPU does the tone and colour steps.
+GPU_RENDER_MODE = {"mode": "auto"}
 TONE_COLOUR_NEUTRAL = {
     "exposure": 0.0, "contrast": 1.0, "highlights": 0.0, "shadows": 0.0,
     "blacks": 0.0, "whites": 0.0, "gamma": 1.0, "temperature": 0.0,
     "tint": 0.0, "hue": 0.0, "saturation": 1.0, "vibrance": 0.0,
     "lightness": 0.0,
 }
+# The detail steps the card can do. The CPU leaves them alone after the card
+# has done them.
+GPU_DETAIL_NEUTRAL = {"clarity": 0.0, "sharpness": 0.0,
+                      "deblur_strength": 0.0, "dehaze": 0.0}
+# The blend modes where a graphics card can be faster than the CPU. The
+# simple modes (Normal, Multiply, Screen and so on) stay on the CPU: sending
+# the pixels to the card costs more than the sum there.
+CARD_BLEND_MODES = frozenset((
+    "Color Burn", "Darker Color", "Color Dodge", "Lighter Color", "Soft Light",
+    "Vivid Light", "Pin Light", "Hard Mix", "Divide", "Hue", "Saturation",
+    "Color", "Luminosity",
+))
+CARD_BLEND_MIN_PIXELS = 1_500_000
+
+
+def card_blend_enabled():
+    """True when a layer blend should go to the graphics card.
+
+    The compiled NumPy/Numba kernel on the CPU is faster than a card copy
+    when it is ready, so the card takes over only when that kernel cannot
+    run. OMNIPIXEL_CARD_BLEND=1 or 0 forces the choice.
+    """
+    try:
+        if not card_backend.BLEND_CARD_ON.get("on", True):
+            return False
+    except Exception:
+        return False
+    force = os.environ.get("OMNIPIXEL_CARD_BLEND", "").strip().lower()
+    if force in ("1", "true", "on", "yes"):
+        return True
+    if force in ("0", "false", "off", "no"):
+        return False
+    # Before the first big picture the compiled kernel is still "idle".
+    # Build it now: the answer decides where the work goes.
+    state = omp_blend.jit_state()["state"]
+    if state == "idle":
+        try:
+            omp_blend.warm_up()
+        except Exception:
+            pass
+    return not omp_blend.has_numba()
+
+
+def _torch_gaussian_kernel(torch, sigma, device, dtype):
+    """A 1D gaussian kernel, wide enough for the sigma."""
+    radius = max(1, int(round(float(sigma) * 4.0)))
+    xs = torch.arange(-radius, radius + 1, device=device, dtype=dtype)
+    kernel = torch.exp(-(xs * xs) / (2.0 * float(sigma) ** 2))
+    return kernel / kernel.sum()
+
+
+def _reflect101_index(torch, index, size):
+    """Map any index into [0, size) the way OpenCV's BORDER_REFLECT_101 does."""
+    if size <= 1:
+        return torch.zeros_like(index)
+    period = 2 * (size - 1)
+    index = torch.remainder(index, period)
+    return torch.where(index >= size, period - index, index)
+
+
+def _torch_pad_reflect101(torch, chw, radius):
+    """Pad an (1, C, H, W) picture like OpenCV's default border."""
+    height, width = int(chw.shape[2]), int(chw.shape[3])
+    ys = _reflect101_index(torch, torch.arange(-radius, height + radius,
+                                               device=chw.device), height)
+    xs = _reflect101_index(torch, torch.arange(-radius, width + radius,
+                                               device=chw.device), width)
+    return chw[:, :, ys][:, :, :, xs]
+
+
+def _torch_blur(torch, t, sigma):
+    """Blur an (H, W, C) picture with a gaussian, as OpenCV does."""
+    kernel = _torch_gaussian_kernel(torch, sigma, t.device, t.dtype)
+    radius = (int(kernel.numel()) - 1) // 2
+    chw = t.permute(2, 0, 1).unsqueeze(0)
+    channels = int(chw.shape[1])
+    padded = _torch_pad_reflect101(torch, chw, radius)
+    across = torch.nn.functional.conv2d(
+        padded, kernel.view(1, 1, 1, -1).repeat(channels, 1, 1, 1),
+        groups=channels)
+    down = torch.nn.functional.conv2d(
+        across, kernel.view(1, 1, -1, 1).repeat(channels, 1, 1, 1),
+        groups=channels)
+    return down[0].permute(1, 2, 0)
+
+
+def _torch_rgb_to_hsv(torch, t):
+    """RGB in [0, 1] to hue in degrees, saturation and value, as OpenCV does."""
+    t = torch.clamp(t, 0.0, 1.0)
+    r, g, b = t[..., 0], t[..., 1], t[..., 2]
+    high = t.max(dim=-1).values
+    low = t.min(dim=-1).values
+    delta = high - low
+    safe = torch.clamp(delta, min=1e-12)
+    hue = torch.where(high == r, ((g - b) / safe) % 6.0,
+                      torch.where(high == g, (b - r) / safe + 2.0,
+                                  (r - g) / safe + 4.0))
+    hue = torch.where(delta > 1e-12, hue * 60.0, torch.zeros_like(hue))
+    sat = torch.where(high > 0.0, delta / torch.clamp(high, min=1e-12),
+                      torch.zeros_like(high))
+    return hue, sat, high
+
+
+def _torch_hsv_to_rgb(torch, hue, sat, val):
+    """Hue in degrees, saturation and value back to RGB, as OpenCV does."""
+    h = torch.remainder(hue, 360.0) / 60.0
+    sector = torch.floor(h)
+    frac = h - sector
+    p = val * (1.0 - sat)
+    q = val * (1.0 - sat * frac)
+    t = val * (1.0 - sat * (1.0 - frac))
+    index = sector.to(torch.int64) % 6
+    red = torch.where(index == 0, val, torch.where(
+        index == 1, q, torch.where(index == 2, p, torch.where(
+            index == 3, p, torch.where(index == 4, t, val)))))
+    green = torch.where(index == 0, t, torch.where(
+        index == 1, val, torch.where(index == 2, val, torch.where(
+            index == 3, q, torch.where(index == 4, p, p)))))
+    blue = torch.where(index == 0, p, torch.where(
+        index == 1, p, torch.where(index == 2, t, torch.where(
+            index == 3, val, torch.where(index == 4, val, q)))))
+    return torch.stack([red, green, blue], dim=-1)
+
+
+def _torch_detail(torch, t, p):
+    """Clarity, sharpness, deblur and dehaze on the graphics card."""
+    # The order is the same as the CPU steps in render(), so the result matches.
+    clarity = float(p.get("clarity", 0.0) or 0.0)
+    if clarity > 0.0:
+        t = t + (t - _torch_blur(torch, t, 5.0)) * clarity
+    dehaze = float(p.get("dehaze", 0.0) or 0.0)
+    if dehaze > 0.0:
+        maxc = torch.clamp(t, 0.0, 1.0).max(dim=-1).values
+        dark = -torch.nn.functional.max_pool2d(
+            (-maxc).unsqueeze(0).unsqueeze(0), 15, stride=1, padding=7)[0, 0]
+        air = float(torch.clamp(dark.mean(), 0.2, 1.0))
+        trans = torch.clamp(1.0 - 0.9 * (dark / max(air, 1e-3)),
+                            0.1, 1.0).unsqueeze(-1)
+        dehazed = torch.clamp((t - air) / trans + air, 0.0, 1.0)
+        t = t * (1.0 - dehaze) + dehazed * dehaze
+    sharpness = float(p.get("sharpness", 0.0) or 0.0)
+    if sharpness > 0.0:
+        t = t + (t - _torch_blur(torch, t, 1.5)) * sharpness * 2.0
+    deblur = float(p.get("deblur_strength", 0.0) or 0.0)
+    if deblur > 0.0:
+        kernel = torch.tensor([[0.0, -1.0, 0.0], [-1.0, 5.0, -1.0],
+                               [0.0, -1.0, 0.0]], device=t.device, dtype=t.dtype)
+        chw = t.permute(2, 0, 1).unsqueeze(0)
+        channels = int(chw.shape[1])
+        padded = _torch_pad_reflect101(torch, chw, 1)
+        sharp = torch.nn.functional.conv2d(
+            padded, kernel.view(1, 1, 3, 3).repeat(channels, 1, 1, 1),
+            groups=channels)
+        sharp = sharp[0].permute(1, 2, 0)
+        t = t * (1.0 - deblur) + sharp * deblur
+    return t
 
 
 def gpu_tone_colour(img, p, min_pixels=None):
-    """Do the tone and colour steps on the graphics card.
+    """Do the tone, colour and detail steps on a graphics card.
 
-    Returns None when the CPU must do them. Only steps that need no OpenCV
-    call run here, so a hue turn stays on the CPU.
+    Returns (image, handled). handled names the steps the card did, so the CPU
+    can skip them. Returns (None, ()) when the CPU must do all of them. A step
+    that needs OpenCV, or the whole document, sends the whole picture there.
     """
     if not GPU_COLOUR_ON["on"]:
-        return None
+        return None, ()
+    mode = GPU_RENDER_MODE.get("mode", "auto")
+    if mode == "cpu":
+        return None, ()
+    for key in ("noise_reduction", "style_dna_strength", "relight_intensity"):
+        if float(p.get(key, 0.0) or 0.0) > 0.0:
+            return None, ()
+    limit = GPU_MIN_PIXELS if min_pixels is None else float(min_pixels)
+    if mode != "gpu" and img.shape[0] * img.shape[1] < limit:
+        return None, ()
+    # ONNX Runtime reaches AMD, Intel and NVIDIA cards. PyTorch is the backup.
+    out = card_backend.tone_colour(img, p)
+    if out is not None:
+        return out, card_backend.handled_keys(p)
+    out = _torch_tone_colour(img, p)
+    if out is not None:
+        return out, tuple(TONE_COLOUR_NEUTRAL) + tuple(GPU_DETAIL_NEUTRAL)
+    return None, ()
+
+
+def _torch_tone_colour(img, p):
+    """The PyTorch card path. None means "the CPU must do it"."""
     torch = GPU_INFO.get("torch")
     if torch is None or not GPU_INFO.get("ready"):
-        return None
-    if float(p["hue"]) != 0.0:
-        return None
-    limit = GPU_MIN_PIXELS if min_pixels is None else float(min_pixels)
-    if img.shape[0] * img.shape[1] < limit:
         return None
     device = GPU_INFO["device"]
     try:
@@ -211,6 +786,10 @@ def gpu_tone_colour(img, p, min_pixels=None):
             if tint != 0.0:
                 t = torch.stack([t[:, :, 0], t[:, :, 1] - tint * 0.1,
                                  t[:, :, 2]], dim=2)
+            hue = float(p["hue"])
+            if hue != 0.0:
+                h, s, v = _torch_rgb_to_hsv(torch, t)
+                t = _torch_hsv_to_rgb(torch, h + hue, s, v)
             saturation = float(p["saturation"])
             if saturation != 1.0:
                 g = (t[:, :, :3] * grey).sum(dim=2, keepdim=True)
@@ -225,6 +804,7 @@ def gpu_tone_colour(img, p, min_pixels=None):
             lightness = float(p["lightness"])
             if lightness != 0.0:
                 t = t + lightness * 0.3
+            t = _torch_detail(torch, t, p)
         return t.detach().cpu().numpy().astype(np.float32)
     except Exception:
         return None
@@ -361,67 +941,12 @@ def _set_lum(c, lum_val):
 
 
 def blend_rgb(base, top, mode):
-    """Photoshop style RGB blend. Inputs and outputs are float32 in [0, 1]."""
-    # Normal is the mode used most often: take the short path and skip the base.
-    t = np.clip(top, 0.0, 1.0).astype(np.float32)
-    if mode == "Normal":
-        return t
-    b = np.clip(base, 0.0, 1.0).astype(np.float32)
+    """Photoshop style RGB blend, through the fast core in omp_blend.
 
-    if mode == "Darken":
-        return np.minimum(b, t)
-    if mode == "Multiply":
-        return b * t
-    if mode == "Color Burn":
-        return np.clip(1.0 - np.minimum(1.0, (1.0 - b) / np.maximum(t, 1e-6)), 0.0, 1.0)
-    if mode == "Linear Burn":
-        return np.clip(b + t - 1.0, 0.0, 1.0)
-    if mode == "Darker Color":
-        return np.where(_lum(b) <= _lum(t), b, t)
-    if mode == "Lighten":
-        return np.maximum(b, t)
-    if mode == "Screen":
-        return 1.0 - (1.0 - b) * (1.0 - t)
-    if mode == "Color Dodge":
-        return np.clip(b / np.maximum(1.0 - t, 1e-6), 0.0, 1.0)
-    if mode in ("Linear Dodge (Add)", "Add"):
-        return np.clip(b + t, 0.0, 1.0)
-    if mode == "Lighter Color":
-        return np.where(_lum(b) >= _lum(t), b, t)
-    if mode == "Overlay":
-        return np.where(b < 0.5, 2.0 * b * t, 1.0 - 2.0 * (1.0 - b) * (1.0 - t))
-    if mode == "Soft Light":
-        d = np.where(b <= 0.25, ((16.0 * b - 12.0) * b + 4.0) * b, np.sqrt(np.maximum(b, 0.0)))
-        return np.where(t <= 0.5, b - (1.0 - 2.0 * t) * b * (1.0 - b), b + (2.0 * t - 1.0) * (d - b))
-    if mode == "Hard Light":
-        return np.where(t < 0.5, 2.0 * b * t, 1.0 - 2.0 * (1.0 - b) * (1.0 - t))
-    if mode == "Vivid Light":
-        lo = np.clip(1.0 - np.minimum(1.0, (1.0 - b) / np.maximum(2.0 * t, 1e-6)), 0.0, 1.0)
-        hi = np.clip(b / np.maximum(2.0 * (1.0 - t), 1e-6), 0.0, 1.0)
-        return np.where(t <= 0.5, lo, hi)
-    if mode == "Linear Light":
-        return np.clip(b + 2.0 * t - 1.0, 0.0, 1.0)
-    if mode == "Pin Light":
-        return np.where(t <= 0.5, np.minimum(b, 2.0 * t), np.maximum(b, 2.0 * t - 1.0))
-    if mode == "Hard Mix":
-        return np.where(b + t >= 1.0, 1.0, 0.0)
-    if mode == "Difference":
-        return np.abs(b - t)
-    if mode == "Exclusion":
-        return b + t - 2.0 * b * t
-    if mode == "Subtract":
-        return np.clip(b - t, 0.0, 1.0)
-    if mode == "Divide":
-        return np.clip(b / np.maximum(t, 1e-6), 0.0, 1.0)
-    if mode == "Hue":
-        return _set_lum(_set_sat(t, _sat(b)), _lum(b))
-    if mode == "Saturation":
-        return _set_lum(_set_sat(b, _sat(t)), _lum(b))
-    if mode == "Color":
-        return _set_lum(t, _lum(b))
-    if mode == "Luminosity":
-        return _set_lum(b, _lum(t))
-    return t
+    Inputs and outputs are float32 in [0, 1]. The maths matches the old
+    pure-NumPy function, so pictures keep their look.
+    """
+    return omp_blend.blend_rgb(base, top, mode)
 
 
 def default_effects():
@@ -471,30 +996,63 @@ def is_adjustment(layer):
     return bool(getattr(layer, "adjust", None))
 
 
-def curve_lut(points):
-    """A 256-entry curve from control points, as floats in [0, 1]."""
+_CURVE_LUT_CACHE = {}
+_CURVE_LUT_NEUTRAL = {}
+_CURVE_LUT_MAX = 256
+_CURVE_IDENTITY = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+
+
+def _curve_key(points):
+    """Canonical control points: a tuple that can key a cache."""
     pts = sorted({(int(round(max(0.0, min(255.0, float(x))))),
                    int(round(max(0.0, min(255.0, float(y))))))
                   for x, y in (points or [])})
     if len(pts) < 2:
         pts = [(0, 0), (255, 255)]
-    xs = np.array([p[0] for p in pts], np.float32)
-    ys = np.array([p[1] for p in pts], np.float32)
+    return tuple(pts)
+
+
+def curve_lut(points):
+    """A 256-entry curve from control points, as floats in [0, 1]."""
+    key = _curve_key(points)
+    lut = _CURVE_LUT_CACHE.get(key)
+    if lut is not None:
+        return lut
+    xs = np.array([p[0] for p in key], np.float32)
+    ys = np.array([p[1] for p in key], np.float32)
     grid = np.arange(256, dtype=np.float32)
-    return np.interp(grid, xs, ys).astype(np.float32) / 255.0
+    lut = np.interp(grid, xs, ys).astype(np.float32) / 255.0
+    if len(_CURVE_LUT_CACHE) >= _CURVE_LUT_MAX:
+        _CURVE_LUT_CACHE.clear()
+        _CURVE_LUT_NEUTRAL.clear()
+    _CURVE_LUT_CACHE[key] = lut
+    return lut
+
+
+def _curve_is_neutral(key):
+    """True when a curve leaves every entry alone. Kept per control point."""
+    neutral = _CURVE_LUT_NEUTRAL.get(key)
+    if neutral is None:
+        lut = curve_lut(key)
+        neutral = bool(np.allclose(lut, _CURVE_IDENTITY, atol=1e-6))
+        _CURVE_LUT_NEUTRAL[key] = neutral
+    return neutral
 
 
 def apply_curves(rgb, curves):
     """Bend the tone of a picture with a master curve and three channel curves."""
     img = np.clip(rgb, 0.0, 1.0).astype(np.float32)
     index = np.clip(img * 255.0, 0.0, 255.0).astype(np.uint8)
-    out = curve_lut((curves or {}).get("master") or [[0, 0], [255, 255]])[index]
+    curves = curves or {}
+    master_key = _curve_key(curves.get("master") or [[0, 0], [255, 255]])
+    out = curve_lut(master_key)[index]
     for channel, key in enumerate(("r", "g", "b")):
-        lut = curve_lut((curves or {}).get(key) or [[0, 0], [255, 255]])
-        if np.allclose(lut, np.linspace(0.0, 1.0, 256, dtype=np.float32), atol=1e-6):
+        lut_key = _curve_key(curves.get(key) or [[0, 0], [255, 255]])
+        if _curve_is_neutral(lut_key):
             continue
-        out[..., channel] = lut[np.clip(out[..., channel] * 255.0, 0.0,
-                                        255.0).astype(np.uint8)]
+        lut = curve_lut(lut_key)
+        plane = np.clip(out[..., channel] * 255.0, 0.0, 255.0).astype(np.uint8)
+        out[..., channel] = lut[plane]
     return np.clip(out, 0.0, 1.0).astype(np.float32)
 
 
@@ -572,196 +1130,7 @@ def render_layer_effects(l_rgba, effects):
     return rgb, acc
 
 
-class Layer:
-    """A Photoshop-style RGBA layer with blend mode, opacity and an optional mask."""
-
-    def __init__(self, name, rgba_float, visible=True, opacity=1.0,
-                 blend_mode="Normal", mask=None, locked=False, effects=None,
-                 adjust=None):
-        self.name = name
-        # Stored as float32 RGBA in [0.0, 1.0], shape (H, W, 4)
-        self.rgba = rgba_float
-        self.visible = visible
-        self.opacity = opacity
-        self.blend_mode = blend_mode
-        self.mask = mask       # float32 (H, W) in [0, 1] or None
-        self.locked = locked
-        self.effects = effects  # dict from default_effects(), or None
-        self.adjust = adjust    # dict for an adjustment layer, or None
-        self.group = None      # group name, or None
-        self.clipped = False   # clip to the layer below
-        self.text_info = None  # dict for editable text layers
-        self._paint_version = 0  # bumped by every brush dab
-
-    def clone(self, share_rgba=None, share_mask=None):
-        """Copy the layer. Pass an array to share it instead of copying it."""
-        new = Layer(self.name, self.rgba.copy() if share_rgba is None else share_rgba,
-                    self.visible, self.opacity,
-                    self.blend_mode,
-                    (None if self.mask is None else self.mask.copy())
-                    if share_mask is None else share_mask,
-                    self.locked,
-                    None if self.effects is None else copy.deepcopy(self.effects),
-                    None if self.adjust is None else copy.deepcopy(self.adjust))
-        new.group = self.group
-        new.clipped = self.clipped
-        new.text_info = None if self.text_info is None else copy.deepcopy(self.text_info)
-        new._paint_version = getattr(self, "_paint_version", 0)
-        return new
-
-
-PSD_BLEND_KEYS = {
-    "Normal": "norm", "Darken": "dark", "Multiply": "mul ", "Color Burn": "idiv",
-    "Linear Burn": "lbrn", "Darker Color": "dkCl", "Lighten": "lite", "Screen": "scrn",
-    "Color Dodge": "div ", "Linear Dodge (Add)": "lddg", "Lighter Color": "lgCl",
-    "Overlay": "over", "Soft Light": "sLit", "Hard Light": "hLit", "Vivid Light": "vLit",
-    "Linear Light": "lLit", "Pin Light": "pLit", "Hard Mix": "hMix",
-    "Difference": "diff", "Exclusion": "smud", "Subtract": "fsub", "Divide": "fdiv",
-    "Hue": "hue ", "Saturation": "sat ", "Color": "colr", "Luminosity": "lum ",
-}
-
-
-PSD_KEY_TO_BLEND = {v.strip(): k for k, v in PSD_BLEND_KEYS.items()}
-
 PROJECT_VERSION = 4
-
-
-def _unpack_bits(raw):
-    """Decode one PackBits row that PSD files use for RLE channels."""
-    out = bytearray()
-    i, n = 0, len(raw)
-    while i < n:
-        b = raw[i]
-        i += 1
-        if b < 128:
-            out += raw[i:i + b + 1]
-            i += b + 1
-        elif b > 128:
-            if i < n:
-                out += bytes([raw[i]]) * (257 - b)
-                i += 1
-    return np.frombuffer(bytes(out), np.uint8)
-
-
-def read_psd_layers(path):
-    """Read the layers of a PSD file. Returns (width, height, layers) or None."""
-    try:
-        with open(path, "rb") as fh:
-            data = fh.read()
-    except Exception:
-        return None
-    if len(data) < 40 or data[:4] != b"8BPS":
-        return None
-    if int.from_bytes(data[4:6], "big") != 1:
-        return None
-    channels = int.from_bytes(data[12:14], "big")
-    height = int.from_bytes(data[14:18], "big")
-    width = int.from_bytes(data[18:22], "big")
-    depth = int.from_bytes(data[22:24], "big")
-    mode = int.from_bytes(data[24:26], "big")
-    if depth != 8 or mode != 3 or channels < 3 or width <= 0 or height <= 0:
-        return None
-    try:
-        pos = 26
-        color_len = int.from_bytes(data[pos:pos + 4], "big")
-        pos += 4 + color_len
-        res_len = int.from_bytes(data[pos:pos + 4], "big")
-        pos += 4 + res_len
-        layer_len = int.from_bytes(data[pos:pos + 4], "big")
-        pos += 4
-        if layer_len <= 0:
-            return None
-        info_len = int.from_bytes(data[pos:pos + 4], "big")
-        pos += 4
-        count = int.from_bytes(data[pos:pos + 2], "big", signed=True)
-        pos += 2
-        count = abs(count)
-        records = []
-        for _ in range(count):
-            top = int.from_bytes(data[pos:pos + 4], "big", signed=True)
-            left = int.from_bytes(data[pos + 4:pos + 8], "big", signed=True)
-            bottom = int.from_bytes(data[pos + 8:pos + 12], "big", signed=True)
-            right = int.from_bytes(data[pos + 12:pos + 16], "big", signed=True)
-            pos += 16
-            nch = int.from_bytes(data[pos:pos + 2], "big")
-            pos += 2
-            chans = []
-            for _c in range(nch):
-                cid = int.from_bytes(data[pos:pos + 2], "big", signed=True)
-                clen = int.from_bytes(data[pos + 2:pos + 6], "big")
-                pos += 6
-                chans.append((cid, clen))
-            pos += 4  # blend mode signature
-            key = data[pos:pos + 4].decode("latin-1", "replace")
-            pos += 4
-            opacity = data[pos] / 255.0
-            flags = data[pos + 2]
-            pos += 4
-            extra_len = int.from_bytes(data[pos:pos + 4], "big")
-            pos += 4
-            extra_end = pos + extra_len
-            mask_len = int.from_bytes(data[pos:pos + 4], "big")
-            pos += 4 + mask_len
-            ranges_len = int.from_bytes(data[pos:pos + 4], "big")
-            pos += 4 + ranges_len
-            name_len = data[pos]
-            pos += 1
-            name = data[pos:pos + name_len].decode("latin-1", "replace")
-            pos = extra_end
-            records.append({"rect": (left, top, right, bottom), "chans": chans,
-                            "key": key, "opacity": opacity, "flags": flags, "name": name})
-
-        layers = []
-        for rec in records:
-            left, top, right, bottom = rec["rect"]
-            lw, lh = max(0, right - left), max(0, bottom - top)
-            rgba = np.zeros((height, width, 4), np.float32)
-            planes = {}
-            for cid, _clen in rec["chans"]:
-                comp = int.from_bytes(data[pos:pos + 2], "big")
-                pos += 2
-                if lw <= 0 or lh <= 0:
-                    continue
-                if comp == 0:
-                    raw = data[pos:pos + lw * lh]
-                    pos += lw * lh
-                    if len(raw) < lw * lh:
-                        break
-                    planes[cid] = np.frombuffer(raw, np.uint8).reshape(lh, lw)
-                elif comp == 1:
-                    counts = np.frombuffer(data[pos:pos + lh * 2], np.int16).astype(np.int64)
-                    pos += lh * 2
-                    rows = []
-                    for cnt in counts:
-                        row = _unpack_bits(data[pos:pos + cnt])
-                        pos += int(cnt)
-                        if len(row) < lw:
-                            row = np.pad(row, (0, lw - len(row)))
-                        rows.append(row[:lw])
-                    planes[cid] = np.stack(rows)
-                else:
-                    continue
-            if not planes:
-                continue
-            x0, y0 = max(0, left), max(0, top)
-            x1, y1 = min(width, right), min(height, bottom)
-            for cid, slot in ((0, 0), (1, 1), (2, 2), (-1, 3)):
-                if cid not in planes or x1 <= x0 or y1 <= y0:
-                    continue
-                rgba[y0:y1, x0:x1, slot] = \
-                    planes[cid][y0 - top:y1 - top, x0 - left:x1 - left].astype(np.float32) / 255.0
-            if -1 not in planes:
-                rgba[:, :, 3] = 1.0
-            blend = PSD_KEY_TO_BLEND.get(rec["key"].strip(), "Normal")
-            layer = Layer(rec["name"] or "Layer", rgba,
-                          visible=not bool(rec["flags"] & 2),
-                          opacity=float(rec["opacity"]), blend_mode=blend)
-            layers.append(layer)
-        if not layers:
-            return None
-        return width, height, layers
-    except Exception:
-        return None
 
 
 def srgb_profile_bytes():
@@ -827,6 +1196,7 @@ def batch_process_file(src, dst, settings):
     if filter_key:
         eng.layers[0].rgba[:, :, :3] = eng.filtered(eng.layers[0].rgba[:, :, :3], filter_key,
                                                     float(settings.get("amount", 1.0)))
+        touch_layer(eng.layers[0], full=True)
     rgba = eng.render_rgba(1.0)
     if rgba is None:
         return dst
@@ -834,63 +1204,83 @@ def batch_process_file(src, dst, settings):
     return dst
 
 
-def _psd_pascal(name):
-    raw = str(name).encode("latin-1", "replace")[:255]
-    out = bytes([len(raw)]) + raw
-    return out + b"\0" * ((4 - (len(out) % 4)) % 4)
-
-
-def write_psd(path, canvas_size, layers, composite_rgba):
-    """Write a layered PSD file (8 bit RGBA, no compression)."""
-    cw, ch = int(canvas_size[0]), int(canvas_size[1])
-
-    records = []
-    channel_data = []
-    for layer in layers:
-        rgba = layer.rgba
-        planes = [np.ascontiguousarray(
-            (np.clip(rgba[:, :, c], 0.0, 1.0) * 255.0).astype(np.uint8)) for c in range(4)]
-        rec = struct.pack(">4i", 0, 0, ch, cw)
-        rec += struct.pack(">H", 4)
-        for cid, plane in zip((0, 1, 2, -1), planes):
-            rec += struct.pack(">hI", cid, plane.nbytes + 2)
-        key = PSD_BLEND_KEYS.get(layer.blend_mode, "norm")
-        rec += b"8BIM" + key.encode("ascii")
-        rec += bytes([int(round(max(0.0, min(1.0, layer.opacity)) * 255))])
-        rec += bytes([0])
-        rec += bytes([0 if layer.visible else 2])
-        rec += bytes([0])
-        extra = struct.pack(">I", 0) + struct.pack(">I", 0) + _psd_pascal(layer.name)
-        rec += struct.pack(">I", len(extra)) + extra
-        records.append(rec)
-        for plane in planes:
-            channel_data.append(struct.pack(">H", 0) + plane.tobytes())
-
-    layer_info = struct.pack(">h", len(layers)) + b"".join(records) + b"".join(channel_data)
-    if len(layer_info) % 2:
-        layer_info += b"\0"
-    layer_and_mask = (struct.pack(">I", len(layer_info) + 8) +
-                      struct.pack(">I", len(layer_info)) + layer_info + struct.pack(">I", 0))
-
-    header = (b"8BPS" + struct.pack(">H", 1) + b"\0" * 6 +
-              struct.pack(">HIIHH", 4, ch, cw, 8, 3))
-    head = header + struct.pack(">I", 0) + struct.pack(">I", 0) + layer_and_mask
-
-    comp = composite_rgba
-    if comp.shape[0] != ch or comp.shape[1] != cw:
-        comp = cv2.resize(comp, (cw, ch), interpolation=cv2.INTER_AREA)
-    body = struct.pack(">H", 0)
-    for c in range(4):
-        plane = (np.clip(comp[:, :, c], 0.0, 1.0) * 255.0).astype(np.uint8)
-        body += np.ascontiguousarray(plane).tobytes()
-
-    with open(path, "wb") as fh:
-        fh.write(head + body)
-
-
 # ----------------------------------------------------------------------------
 # Engine
 # ----------------------------------------------------------------------------
+# ---------------------------------------------------------------- bands ----
+# The layer merge runs on bands of rows, one band per CPU core. A band does
+# not touch the other bands, so the result is the same as one slow pass.
+PARALLEL_BANDS = {"on": True}
+_BAND_POOL = {"pool": None}
+_BAND_LOCAL = threading.local()
+
+# Video export renders frames ahead on several threads.
+PARALLEL_EXPORT = {"on": True}
+
+
+def _band_ranges(height, width, layer_count):
+    """Row ranges for the band workers. One range means "do it on this thread"."""
+    height, width = int(height), int(width)
+    if not PARALLEL_BANDS["on"]:
+        return [(0, height)]
+    if getattr(_BAND_LOCAL, "inside", False):
+        return [(0, height)]
+    workers = max(1, int(CPU_CORES))
+    if workers <= 1 or height < 64 or width * height < 200_000 or layer_count < 2:
+        return [(0, height)]
+    count = min(workers, max(1, height // 32))
+    if count <= 1:
+        return [(0, height)]
+    step = int(math.ceil(height / float(count)))
+    ranges = []
+    y = 0
+    while y < height:
+        ranges.append((y, min(height, y + step)))
+        y += step
+    return ranges
+
+
+def _band_pool():
+    """One pool of band workers, made the first time it is needed."""
+    pool = _BAND_POOL.get("pool")
+    if pool is None:
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, int(CPU_CORES)), thread_name_prefix="omp-band")
+        _BAND_POOL["pool"] = pool
+    return pool
+
+
+def _band_call(work, y0, y1):
+    _BAND_LOCAL.inside = True
+    try:
+        return work(y0, y1)
+    finally:
+        _BAND_LOCAL.inside = False
+
+
+def _run_bands(work, ranges):
+    """Run work(y0, y1) for every range. None means "no help, do it here"."""
+    try:
+        pool = _band_pool()
+        futures = [pool.submit(_band_call, work, y0, y1) for y0, y1 in ranges]
+        return [future.result() for future in futures]
+    except Exception:
+        return None
+
+
+def _export_workers(width, height, total):
+    """How many frames to render at once, kept inside a memory budget."""
+    if not PARALLEL_EXPORT["on"]:
+        return 1
+    workers = max(1, int(CPU_CORES))
+    if workers <= 1 or int(total) < 4:
+        return 1
+    frame_bytes = max(1, int(width) * int(height) * 3)
+    budget = 768 * 1024 * 1024
+    workers = min(workers, max(1, budget // (frame_bytes * 2)))
+    return max(1, workers)
+
+
 class PhotoshopEngine:
     """Multi-layer compositing engine + non-destructive global adjustments."""
 
@@ -905,6 +1295,9 @@ class PhotoshopEngine:
         self.version = 0         # bumps on every document change
         self.last_scene = None   # 3D scene read from a project file
         self.last_timeline = None  # keyframe timeline read from a project file
+        self._tile_state = None  # last composite, for small dirty-box updates
+        self._cached_composite = None
+        self._cached_alpha = None
 
     # ---------------- file input ----------------
     def _read_file_to_rgba(self, path):
@@ -1078,6 +1471,7 @@ class PhotoshopEngine:
             return False
         layer.rgba = rgba
         layer.name = f"Text: {str(layer.text_info.get('text', ''))[:15]}"
+        touch_layer(layer, full=True)
         return True
 
     def load_style_reference(self, path):
@@ -1141,78 +1535,115 @@ class PhotoshopEngine:
     def group_names(self):
         return [g["name"] for g in self.groups]
 
-    def _composite_stack(self, layers, tw, th, cw, ch, rgb=None, acc=None):
-        """Composite a list of layers. Returns premultiplied colour and alpha."""
-        if rgb is None:
-            rgb = np.zeros((th, tw, 3), dtype=np.float32)
-        if acc is None:
-            acc = np.zeros((th, tw, 1), dtype=np.float32)
-        prev_alpha = None
+    def _prepare_stack(self, layers, tw, th, cw, ch):
+        """Resize every layer once, so each band of rows can share the arrays."""
+        prepared = []
         for layer in layers:
             if not layer.visible or layer.opacity <= 0.0:
+                prepared.append((layer, None, None, None, "skip"))
+                continue
+            if is_adjustment(layer):
+                mask = layer.mask
+                if mask is not None and mask.shape[:2] != (th, tw):
+                    mask = cv2.resize(mask, (tw, th), interpolation=cv2.INTER_LINEAR)
+                prepared.append((layer, None, mask, None, "adjust"))
+                continue
+            l_rgba = layer.rgba
+            l_mask = layer.mask
+            if (tw, th) != (cw, ch):
+                # Small copy from the preview cache: an unchanged layer comes
+                # from memory, and a brush dab resizes only its dirty box.
+                try:
+                    l_rgba, l_mask = omp_preview_cache.preview_arrays(layer, tw, th)
+                except Exception:
+                    l_rgba = cv2.resize(l_rgba, (tw, th), interpolation=cv2.INTER_AREA)
+                    if l_mask is not None:
+                        l_mask = cv2.resize(l_mask, (tw, th),
+                                            interpolation=cv2.INTER_LINEAR)
+            plate = None
+            if layer_has_effects(layer):
+                plate = render_layer_effects(l_rgba, layer.effects)
+            prepared.append((layer, l_rgba, l_mask, plate, "paint"))
+        return prepared
+
+    def _stack_band(self, prepared, tw, y0, y1, rgb=None, acc=None,
+                    allow_card=None):
+        """Composite the prepared layers over one band of rows."""
+        height = max(0, int(y1) - int(y0))
+        if rgb is None:
+            rgb = np.zeros((height, tw, 3), dtype=np.float32)
+        if acc is None:
+            acc = np.zeros((height, tw, 1), dtype=np.float32)
+        prev_alpha = None
+        for layer, l_rgba, l_mask, plate, kind in prepared:
+            if kind == "skip":
                 prev_alpha = None
                 continue
 
-            if is_adjustment(layer):
+            if kind == "adjust":
                 # A live adjustment: bend the layers under it, keep their alpha.
                 straight = np.clip(rgb / np.maximum(acc, 1e-4), 0.0, 1.0)
                 adjusted = apply_adjustment(straight, layer.adjust)
                 amount = np.float32(max(0.0, min(1.0, float(layer.opacity))))
-                if layer.mask is not None:
-                    m = layer.mask
-                    if m.shape[:2] != (th, tw):
-                        m = cv2.resize(m, (tw, th), interpolation=cv2.INTER_LINEAR)
-                    amount = m[:, :, None] * amount
+                if l_mask is not None:
+                    amount = l_mask[y0:y1, :, None] * amount
                 rgb = (adjusted * acc) * amount + rgb * (1.0 - amount)
                 prev_alpha = None
                 continue
 
-            l_rgba = layer.rgba
-            l_mask = layer.mask
-            if (tw, th) != (cw, ch):
-                l_rgba = cv2.resize(l_rgba, (tw, th), interpolation=cv2.INTER_AREA)
-                if l_mask is not None:
-                    l_mask = cv2.resize(l_mask, (tw, th), interpolation=cv2.INTER_LINEAR)
+            if plate is not None:
+                e_rgb, e_a = plate
+                e_rgb = e_rgb[y0:y1]
+                e_a = e_a[y0:y1]
+                rgb = e_rgb * e_a + rgb * (1.0 - e_a)
+                acc = e_a + acc * (1.0 - e_a)
 
-            if layer_has_effects(layer):
-                plate = render_layer_effects(l_rgba, layer.effects)
-                if plate is not None:
-                    e_rgb, e_a = plate
-                    rgb = e_rgb * e_a + rgb * (1.0 - e_a)
-                    acc = e_a + acc * (1.0 - e_a)
-
-            src_rgb = l_rgba[:, :, :3]
-            own_a = l_rgba[:, :, 3:4]
+            src_rgb = l_rgba[y0:y1, :, :3]
+            own_a = l_rgba[y0:y1, :, 3:4]
             src_a = own_a * layer.opacity
             if l_mask is not None:
-                src_a = src_a * l_mask[:, :, None]
+                src_a = src_a * l_mask[y0:y1, :, None]
             if getattr(layer, "clipped", False) and prev_alpha is not None:
                 src_a = src_a * prev_alpha
 
-            if layer.blend_mode == "Normal":
-                blended_rgb = src_rgb
+            src_alpha = np.ascontiguousarray(src_a, dtype=np.float32)
+            card_rgb = None
+            # The graphics card takes the expensive modes when the picture is
+            # big and the CPU has no compiled blend kernel. Simple modes stay
+            # on the CPU kernel, and a small preview never leaves the CPU.
+            if layer.blend_mode in CARD_BLEND_MODES and allow_card:
+                try:
+                    card_rgb = card_backend.blend_layer_card(
+                        rgb, src_rgb, src_alpha, layer.blend_mode,
+                        min_pixels=0)
+                except Exception as _card_exc:
+                    omp_support.log_error("Card blend band", _card_exc)
+                    card_rgb = None
+            if card_rgb is not None:
+                rgb = card_rgb
+                acc = src_alpha + acc * (1.0 - src_alpha)
             else:
-                blended_rgb = blend_rgb(rgb, src_rgb, layer.blend_mode)
-            rgb = blended_rgb * src_a + rgb * (1.0 - src_a)
-            acc = src_a + acc * (1.0 - src_a)
+                # One pass for blend and source-over (compiled when Numba is here).
+                rgb, acc = omp_blend.compose_layer(
+                    rgb, acc, src_rgb, src_alpha, layer.blend_mode)
             prev_alpha = own_a
             if l_mask is not None:
-                prev_alpha = prev_alpha * l_mask[:, :, None]
+                prev_alpha = prev_alpha * l_mask[y0:y1, :, None]
 
         return rgb, acc
 
-    def _composite(self, preview_scale=1.0):
-        if not self.layers or self.canvas_size is None:
-            return None, None
+    def _composite_stack(self, layers, tw, th, cw, ch, rgb=None, acc=None):
+        """Composite a list of layers. Returns premultiplied colour and alpha."""
+        prepared = self._prepare_stack(layers, tw, th, cw, ch)
+        return self._stack_band(prepared, tw, 0, th, rgb, acc)
 
+    def _build_plan(self, preview_scale=1.0):
+        """Prepare every layer once for a composite at this scale."""
         cw, ch = self.canvas_size
         if preview_scale < 1.0:
             tw, th = max(1, int(cw * preview_scale)), max(1, int(ch * preview_scale))
         else:
             tw, th = cw, ch
-
-        comp_rgb = np.zeros((th, tw, 3), dtype=np.float32)
-        comp_a = np.zeros((th, tw, 1), dtype=np.float32)
 
         segments = []
         for layer in self.layers:
@@ -1222,10 +1653,12 @@ class PhotoshopEngine:
             else:
                 segments.append((g, [layer]))
 
+        # Resize every layer once, then let the bands share the arrays.
+        plan = []
         for gname, members in segments:
+            prepared = self._prepare_stack(members, tw, th, cw, ch)
             if not gname:
-                comp_rgb, comp_a = self._composite_stack(members, tw, th, cw, ch,
-                                                         comp_rgb, comp_a)
+                plan.append((prepared, None))
                 continue
             info = self.group_info(gname)
             if info is not None and not info.get("visible", True):
@@ -1234,48 +1667,205 @@ class PhotoshopEngine:
             blend = "Normal" if info is None else info.get("blend", "Normal")
             if opacity >= 0.999 and blend == "Normal":
                 # Plain group: merge the run straight into the stack.
-                comp_rgb, comp_a = self._composite_stack(members, tw, th, cw, ch,
-                                                         comp_rgb, comp_a)
+                plan.append((prepared, None))
+            else:
+                plan.append((prepared, (opacity, blend)))
+        return plan, tw, th
+
+    def _run_plan(self, plan, tw, y0, y1, allow_card=None):
+        """Composite rows y0..y1 of a prepared plan."""
+        height = max(0, int(y1) - int(y0))
+        rgb = np.zeros((height, tw, 3), dtype=np.float32)
+        acc = np.zeros((height, tw, 1), dtype=np.float32)
+        for prepared, group in plan:
+            if group is None:
+                rgb, acc = self._stack_band(prepared, tw, y0, y1, rgb, acc,
+                                            allow_card=allow_card)
                 continue
-            r_rgb, r_a = self._composite_stack(members, tw, th, cw, ch)
+            opacity, blend = group
+            r_rgb, r_a = self._stack_band(prepared, tw, y0, y1,
+                                          allow_card=allow_card)
             straight = r_rgb / np.maximum(r_a, 1e-4)
             a = r_a * opacity
-            comp_rgb = blend_rgb(comp_rgb, straight, blend) * a + comp_rgb * (1.0 - a)
-            comp_a = a + comp_a * (1.0 - a)
+            rgb = blend_rgb(rgb, straight, blend) * a + rgb * (1.0 - a)
+            acc = a + acc * (1.0 - a)
+        return rgb, acc
 
-        return comp_rgb, comp_a
+    def _composite(self, preview_scale=1.0):
+        if not self.layers or self.canvas_size is None:
+            return None, None
+        plan, tw, th = self._build_plan(preview_scale)
+        # Compile the blend kernels before the band threads start, so every
+        # band uses the same fast path on a big picture.
+        if tw * th >= omp_blend.JIT_MIN_PIXELS:
+            try:
+                omp_blend.warm_up()
+            except Exception:
+                pass
+        # The card decision is made for the whole picture, not for one band,
+        # so a banded and a single-band composite give the same pixels.
+        allow_card = (tw * th >= CARD_BLEND_MIN_PIXELS
+                      and card_blend_enabled())
+        bands = _band_ranges(th, tw, len(self.layers))
+        if len(bands) <= 1 or allow_card:
+            return self._run_plan(plan, tw, 0, th, allow_card=allow_card)
+        parts = _run_bands(lambda y0, y1: self._run_plan(plan, tw, y0, y1),
+                           bands)
+        if parts is None:
+            return self._run_plan(plan, tw, 0, th,
+                                  allow_card=allow_card)
+        return (np.concatenate([part[0] for part in parts], axis=0),
+                np.concatenate([part[1] for part in parts], axis=0))
 
     def make_preview_engine(self, scale):
         """Small copy of the document for a fast on-screen preview."""
         return build_preview_engine(preview_snapshot(self, scale))
 
-    def layer_key(self):
-        """Cheap summary of the layers. Changes when the picture changes."""
-        parts = []
+    def _state_keys(self):
+        """Exact keys for the cache: what the stack is, and what pixels it has.
+
+        ``structure`` holds every property that changes how a layer looks
+        (order, opacity, blend, mask array, effects, adjustment). ``pixels``
+        holds the exact version counter of every layer.
+        """
+        structure = [self.canvas_size]
+        pixels = []
         for layer in self.layers:
-            parts.append((id(layer.rgba), _small_signature(layer.rgba),
-                          getattr(layer, "_paint_version", 0),
-                          id(layer.mask), _small_signature(layer.mask),
-                          layer.visible, round(layer.opacity, 3), layer.blend_mode,
-                          bool(layer.clipped), layer.group,
-                          bool(layer_has_effects(layer)),
-                          json.dumps(layer.adjust, sort_keys=True) if layer.adjust else ""))
+            effects = getattr(layer, "effects", None)
+            structure.append((
+                bool(layer.visible), round(float(layer.opacity), 3),
+                layer.blend_mode, bool(getattr(layer, "clipped", False)),
+                getattr(layer, "group", None),
+                json.dumps(layer.adjust, sort_keys=True) if layer.adjust else "",
+                json.dumps(effects, sort_keys=True) if effects else "",
+                None if layer.mask is None else (id(layer.mask), layer.mask.shape,
+                                                 _small_signature(layer.mask)),
+            ))
+            pixels.append((id(layer.rgba), layer.rgba.shape,
+                           int(getattr(layer, "version", 0)),
+                           _small_signature(layer.rgba)))
         for g in self.groups:
-            parts.append(("group", g.get("name"), bool(g.get("visible", True)),
-                          round(float(g.get("opacity", 1.0)), 3), g.get("blend")))
-        return tuple(parts)
+            structure.append(("group", g.get("name"),
+                              bool(g.get("visible", True)),
+                              round(float(g.get("opacity", 1.0)), 3),
+                              g.get("blend")))
+        return tuple(structure), tuple(pixels)
+
+    def layer_key(self):
+        """Exact summary of the layers: structure plus pixel versions."""
+        return self._state_keys()
+
+    @staticmethod
+    def _dirty_tile_ranges(old_pixels, layers, th, tw, tile_rows=128):
+        """Row bands to merge again after a small in-place change.
+
+        None means the change cannot be patched (a whole layer moved, a new
+        array, or a change with no dirty box).
+        """
+        if old_pixels is None or len(old_pixels) != len(layers):
+            return None
+        spans = []
+        changed = False
+        for index, layer in enumerate(layers):
+            old_id, old_shape, old_version, old_sig = old_pixels[index]
+            rgba = layer.rgba
+            version = int(getattr(layer, "version", 0))
+            if (old_id == id(rgba) and old_shape == rgba.shape
+                    and old_version == version
+                    and old_sig == _small_signature(rgba)):
+                continue
+            # Something changed. It can be patched only when the version went
+            # up and a dirty box was recorded. A small preview copy may be a
+            # new array from a whole resize, so the id may differ.
+            if old_shape != rgba.shape or old_version == version:
+                return None
+            rect = getattr(layer, "dirty_rect", None)
+            if rect is None or bool(getattr(layer, "dirty_full", False)):
+                return None
+            changed = True
+            lh, lw = rgba.shape[:2]
+            if lh <= 0 or lw <= 0:
+                return None
+            x0, y0, x1, y1 = rect
+            scale_y = float(th) / float(lh)
+            y0 = max(0, int(math.floor(y0 * scale_y)) - 2)
+            y1 = min(th, int(math.ceil(y1 * scale_y)) + 2)
+            if y1 <= y0:
+                continue
+            y0 = (y0 // tile_rows) * tile_rows
+            y1 = min(th, ((y1 + tile_rows - 1) // tile_rows) * tile_rows)
+            spans.append((y0, y1))
+        if not changed:
+            return None
+        if not spans:
+            return None
+        spans.sort()
+        merged = [list(spans[0])]
+        for y0, y1 in spans[1:]:
+            if y0 <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], y1)
+            else:
+                merged.append([y0, y1])
+        return [tuple(span) for span in merged]
 
     def composite_layers(self, preview_scale=1.0):
         # The merge is reused while the layers stay the same, so a slider drag
-        # only runs the colour steps.
-        key = (round(float(preview_scale), 6), self.layer_key())
+        # only runs the colour steps. A small edit patches only dirty tiles.
+        scale = round(float(preview_scale), 6)
+        structure, pixels = self._state_keys()
+        key = (scale, (structure, pixels))
         cached = getattr(self, "_cached_composite", None)
         if cached is not None and cached[0] == key:
             return cached[1]
-        rgb, _a = self._composite(preview_scale)
+        state = self._tile_state
+        if (state is not None and cached is not None
+                and state.get("scale") == scale
+                and state.get("structure") == structure
+                and cached[1] is not None
+                and cached[1].shape[0] * cached[1].shape[1] > 0):
+            th_shape, tw_shape = cached[1].shape[:2]
+            ranges = self._dirty_tile_ranges(state.get("pixels"), self.layers,
+                                             th_shape, tw_shape)
+            if ranges:
+                try:
+                    plan, tw, th = self._build_plan(preview_scale)
+                except Exception:
+                    plan = None
+                if plan is not None and (th, tw) == (th_shape, tw_shape):
+                    rgb = cached[1]
+                    cached_alpha = getattr(self, "_cached_alpha", None)
+                    alpha = cached_alpha[1] if cached_alpha else None
+                    full_pixels = th_shape * tw_shape
+                    allow_card = (full_pixels >= CARD_BLEND_MIN_PIXELS
+                                  and card_blend_enabled())
+                    for y0, y1 in ranges:
+                        try:
+                            part_rgb, part_acc = self._run_plan(
+                                plan, tw, y0, y1, allow_card=allow_card)
+                        except Exception:
+                            plan = None
+                            break
+                        rgb[y0:y1] = part_rgb
+                        if alpha is not None:
+                            alpha[y0:y1] = part_acc
+                    if plan is not None:
+                        for layer, px in zip(self.layers, pixels):
+                            consume_dirty(layer, px[2])
+                        self._cached_composite = (key, rgb)
+                        self._cached_alpha = (key, alpha)
+                        self._tile_state = {"scale": scale,
+                                            "structure": structure,
+                                            "pixels": pixels,
+                                            "shape": (th, tw)}
+                        return rgb
+        rgb, alpha = self._composite(preview_scale)
         if rgb is not None:
             self._cached_composite = (key, rgb)
-            self._cached_alpha = (key, _a)
+            self._cached_alpha = (key, alpha)
+            self._tile_state = {"scale": scale, "structure": structure,
+                                "pixels": pixels, "shape": rgb.shape[:2]}
+            for layer, px in zip(self.layers, pixels):
+                consume_dirty(layer, px[2])
         return rgb
 
     def flatten_to_layer(self):
@@ -1305,6 +1895,7 @@ class PhotoshopEngine:
         bot.opacity = 1.0
         bot.blend_mode = "Normal"
         bot.name = f"{bot.name} + {top.name}"
+        touch_layer(bot, full=True)
         self.layers.pop(i)
         self.active_layer_idx = i - 1
         return True
@@ -1325,6 +1916,7 @@ class PhotoshopEngine:
             layer.rgba[:, :, :3] = new_rgb * m + layer.rgba[:, :, :3] * (1.0 - m)
             if new_alpha is not None:
                 layer.rgba[:, :, 3:4] = new_alpha * m + layer.rgba[:, :, 3:4] * (1.0 - m)
+        touch_layer(layer, full=True)
 
     def apply_filter_to_active(self, key, amount=1.0):
         layer = self.active_layer()
@@ -1354,34 +1946,45 @@ class PhotoshopEngine:
         if cached is not None and img is cached[1]:
             img = img.copy()   # keep the cached composite clean
         img = np.asarray(img, dtype=np.float32)
+        if not img.flags["WRITEABLE"] or not img.flags["C_CONTIGUOUS"]:
+            img = np.ascontiguousarray(img, dtype=np.float32).copy()
         p = self.params
 
         # The graphics card does the tone and colour steps when it can. The
         # CPU steps below then see neutral values and leave the picture alone.
-        gpu_img = gpu_tone_colour(img, p)
+        gpu_img, gpu_done = gpu_tone_colour(img, p)
         if gpu_img is not None:
-            img = gpu_img
+            img = np.ascontiguousarray(gpu_img, dtype=np.float32)
+            if not img.flags["WRITEABLE"]:
+                img = img.copy()
             p = dict(p)
-            p.update(TONE_COLOUR_NEUTRAL)
+            for key in gpu_done:
+                p[key] = TONE_COLOUR_NEUTRAL.get(
+                    key, GPU_DETAIL_NEUTRAL.get(key, 0.0))
 
-        # TONE
+        # TONE: all in place on one array, with no full-size temporaries.
         if p["exposure"] != 0.0:
-            img = img * (2.0 ** p["exposure"])
+            img *= np.float32(2.0 ** p["exposure"])
         if p["contrast"] != 1.0:
-            img = (img - 0.5) * p["contrast"] + 0.5
+            img -= np.float32(0.5)
+            img *= np.float32(p["contrast"])
+            img += np.float32(0.5)
         if p["highlights"] != 0.0 or p["shadows"] != 0.0:
             lum = _lum(np.clip(img, 0, 1))
             if p["highlights"] != 0.0:
-                img = img + (lum ** 2) * p["highlights"] * 0.6
+                img += (lum * lum) * np.float32(p["highlights"] * 0.6)
             if p["shadows"] != 0.0:
-                img = img + ((1.0 - lum) ** 2) * p["shadows"] * 0.6
+                inv = np.float32(1.0) - lum
+                img += (inv * inv) * np.float32(p["shadows"] * 0.6)
         if p["blacks"] != 0.0:
             bp = p["blacks"] * 0.2
-            img = (img - bp) / max(1e-3, 1.0 - bp)
+            img -= np.float32(bp)
+            np.divide(img, np.float32(max(1e-3, 1.0 - bp)), out=img)
         if p["whites"] != 0.0:
-            img = img / max(1e-3, 1.0 - p["whites"] * 0.2)
+            np.divide(img, np.float32(max(1e-3, 1.0 - p["whites"] * 0.2)), out=img)
         if p["gamma"] != 1.0:
-            img = np.power(np.clip(img, 0.0, 1.0), 1.0 / max(0.05, p["gamma"]))
+            np.clip(img, 0.0, 1.0, out=img)
+            np.power(img, np.float32(1.0 / max(0.05, p["gamma"])), out=img)
 
         # COLOR
         if p["temperature"] != 0.0:
@@ -1394,15 +1997,22 @@ class PhotoshopEngine:
             hsv = cv2.cvtColor(np.clip(img, 0, 1).astype(np.float32), cv2.COLOR_RGB2HSV)
             hsv[..., 0] = (hsv[..., 0] + p["hue"]) % 360.0
             img = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+            if not img.flags["WRITEABLE"] or not img.flags["C_CONTIGUOUS"]:
+                img = np.ascontiguousarray(img, dtype=np.float32).copy()
         if p["saturation"] != 1.0:
             gray = np.dot(img[..., :3], [0.299, 0.587, 0.114])[..., None]
-            img = gray + (img - gray) * p["saturation"]
+            img -= gray
+            img *= np.float32(p["saturation"])
+            img += gray
         if p["vibrance"] != 0.0:
             gray = np.dot(img[..., :3], [0.299, 0.587, 0.114])[..., None]
             sat = np.clip(img, 0, 1).max(-1, keepdims=True) - np.clip(img, 0, 1).min(-1, keepdims=True)
-            img = gray + (img - gray) * (1.0 + p["vibrance"] * (1.0 - sat))
+            img -= gray
+            img *= (np.float32(1.0) + np.float32(p["vibrance"]) *
+                    (np.float32(1.0) - sat))
+            img += gray
         if p["lightness"] != 0.0:
-            img = img + p["lightness"] * 0.3
+            img += np.float32(p["lightness"] * 0.3)
 
         # DETAIL
         if p["clarity"] > 0.0:
@@ -1658,6 +2268,7 @@ class PhotoshopEngine:
             layer.rgba = cv2.resize(layer.rgba, (w, h), interpolation=cv2.INTER_AREA)
             if layer.mask is not None:
                 layer.mask = cv2.resize(layer.mask, (w, h), interpolation=cv2.INTER_LINEAR)
+            touch_layer(layer, full=True)
         self.canvas_size = (w, h)
         self.selection = None
 
@@ -1683,6 +2294,7 @@ class PhotoshopEngine:
                     nm[dy1:dy1 + copy_h, dx1:dx1 + copy_w] = \
                         layer.mask[sy1:sy1 + copy_h, sx1:sx1 + copy_w]
                 layer.mask = nm
+            touch_layer(layer, full=True)
         self.canvas_size = (w, h)
         self.selection = None
 
@@ -1695,6 +2307,7 @@ class PhotoshopEngine:
             layer.rgba = np.ascontiguousarray(np.rot90(layer.rgba, k))
             if layer.mask is not None:
                 layer.mask = np.ascontiguousarray(np.rot90(layer.mask, k))
+            touch_layer(layer, full=True)
         cw, ch = self.canvas_size
         if k in (1, 3):
             self.canvas_size = (ch, cw)
@@ -1707,6 +2320,7 @@ class PhotoshopEngine:
             layer.rgba = np.ascontiguousarray(np.flip(layer.rgba, axis))
             if layer.mask is not None:
                 layer.mask = np.ascontiguousarray(np.flip(layer.mask, axis))
+            touch_layer(layer, full=True)
         if self.selection is not None:
             self.selection = np.ascontiguousarray(np.flip(self.selection, axis))
 
@@ -1728,6 +2342,7 @@ class PhotoshopEngine:
             layer.rgba = np.ascontiguousarray(layer.rgba[y1:y2, x1:x2])
             if layer.mask is not None:
                 layer.mask = np.ascontiguousarray(layer.mask[y1:y2, x1:x2])
+            touch_layer(layer, full=True)
         self.canvas_size = (x2 - x1, y2 - y1)
         self.selection = None
 
@@ -1751,6 +2366,7 @@ class PhotoshopEngine:
                 layer.mask = np.ascontiguousarray(np.flip(layer.mask, 1))
             if flip_v:
                 layer.mask = np.ascontiguousarray(np.flip(layer.mask, 0))
+        touch_layer(layer, full=True)
 
     # ---------------- selection ----------------
     def _sel_canvas(self):
@@ -1918,6 +2534,7 @@ class PhotoshopEngine:
         col = np.array([color[0] / 255.0, color[1] / 255.0, color[2] / 255.0], np.float32)
         layer.rgba[:, :, :3] = col * m + layer.rgba[:, :, :3] * (1.0 - m)
         layer.rgba[:, :, 3:4] = np.maximum(layer.rgba[:, :, 3:4], m)
+        touch_layer(layer, full=True)
 
     def stroke_selection(self, color, width=3):
         layer = self.active_layer()
@@ -1932,6 +2549,7 @@ class PhotoshopEngine:
         cnts, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
         col = (color[0] / 255.0, color[1] / 255.0, color[2] / 255.0, 1.0)
         cv2.drawContours(layer.rgba, cnts, -1, col, max(1, int(width)), cv2.LINE_AA)
+        touch_layer(layer, full=True)
 
     def clear_active_pixels(self):
         layer = self.active_layer()
@@ -1943,6 +2561,7 @@ class PhotoshopEngine:
             layer.rgba[:, :, 3] = 0.0
         else:
             layer.rgba[:, :, 3] *= (1.0 - np.clip(sel, 0, 1))
+        touch_layer(layer, full=True)
 
     def content_aware_fill(self):
         layer = self.active_layer()
@@ -1958,6 +2577,7 @@ class PhotoshopEngine:
         m = (mask > 0)[..., None]
         layer.rgba[:, :, :3] = np.where(m, new_rgb, layer.rgba[:, :, :3])
         layer.rgba[:, :, 3] = np.where(m[..., 0], 1.0, layer.rgba[:, :, 3])
+        touch_layer(layer, full=True)
 
     # ---------------- masks ----------------
     def add_mask_from_selection(self):
@@ -1967,11 +2587,13 @@ class PhotoshopEngine:
         h, w = layer.rgba.shape[:2]
         sel = self.selection_at(w, h)
         layer.mask = np.ones((h, w), np.float32) if sel is None else np.clip(sel, 0, 1)
+        touch_layer(layer, full=True)
 
     def remove_mask(self):
         layer = self.active_layer()
         if layer is not None:
             layer.mask = None
+            touch_layer(layer, full=True)
 
     def apply_mask(self):
         layer = self.active_layer()
@@ -1979,6 +2601,7 @@ class PhotoshopEngine:
             return
         layer.rgba[:, :, 3] *= np.clip(layer.mask, 0, 1)
         layer.mask = None
+        touch_layer(layer, full=True)
 
     # ---------------- background removal ----------------
     def _clean_alpha(self, alpha, feather=2, shrink=1):
@@ -2144,8 +2767,11 @@ class PhotoshopEngine:
         layer.rgba[:, :, 3] *= a
         if bg_color is not None:
             self._remove_color_fringe(layer, a, bg_color)
+        touch_layer(layer, full=True)
         layer._pv_cache = None
+        layer._pv_pyramid = None
         self._cached_composite = None
+        self._tile_state = None
         return True
 
     @staticmethod
@@ -2194,7 +2820,7 @@ class PhotoshopEngine:
         for i, layer in enumerate(self.layers):
             payload[f"rgba_{i}"] = layer.rgba
             payload[f"mask_{i}"] = layer.mask if layer.mask is not None else np.zeros((1, 1), np.float32)
-        with open(path, "wb") as fh:
+        with omp_support.atomic_binary_file(path) as fh:
             np.savez_compressed(fh, **payload)
 
     def load_project(self, path):
@@ -2296,6 +2922,7 @@ class PhotoshopCanvas(QWidget):
         self.dual_distance = 55
         self.stroke_traveled = 0.0
         self.brush_color = (59, 130, 246)
+        self.show_pixel_grid = False
         self.bg_color = (255, 255, 255)
         self.spacing = 10
         self.scatter = 0
@@ -2560,8 +3187,8 @@ class PhotoshopCanvas(QWidget):
         y0, y1 = int(max(0, cy - reach - 1)), int(min(h, cy + reach + 2))
         if x1 <= x0 or y1 <= y0:
             return
-        # Mark the layer so a small dab cannot be missed by the preview cache.
-        layer._paint_version = getattr(layer, "_paint_version", 0) + 1
+        # Mark the layer and its dirty box: the preview patches only this box.
+        touch_layer(layer, rect=(x0, y0, x1, y1))
         yy, xx = np.ogrid[y0:y1, x0:x1]
         dx = xx - cx
         dy = yy - cy
@@ -2718,6 +3345,7 @@ class PhotoshopCanvas(QWidget):
         cv2.line(overlay, p1, p2, col, max(1, self.brush_size), cv2.LINE_AA)
         m = (sel * self.brush_opacity)[:, :, None]
         layer.rgba = (overlay * m + layer.rgba * (1.0 - m)).astype(np.float32)
+        touch_layer(layer, full=True)
 
     def _draw_rect_shape(self, p1, p2):
         layer = self.app_ref.engine.active_layer()
@@ -2735,6 +3363,7 @@ class PhotoshopCanvas(QWidget):
         cv2.rectangle(overlay, (x1, y1), (x2, y2), col, -1, cv2.LINE_AA)
         m = (sel * self.brush_opacity)[:, :, None]
         layer.rgba = (overlay * m + layer.rgba * (1.0 - m)).astype(np.float32)
+        touch_layer(layer, full=True)
 
     def _gradient(self, p1, p2):
         layer = self.app_ref.engine.active_layer()
@@ -2758,6 +3387,7 @@ class PhotoshopCanvas(QWidget):
         layer.rgba[:, :, 3] = np.maximum(layer.rgba[:, :, 3],
                                         1.0 if self.app_ref.engine.selection is None
                                         else np.clip(sel, 0, 1))
+        touch_layer(layer, full=True)
 
     def _bucket_fill(self, pt):
         layer = self.app_ref.engine.active_layer()
@@ -2778,6 +3408,7 @@ class PhotoshopCanvas(QWidget):
         m = (region * self.brush_opacity)[..., None]
         layer.rgba[:, :, :3] = col * m + layer.rgba[:, :, :3] * (1.0 - m)
         layer.rgba[:, :, 3:4] = np.maximum(layer.rgba[:, :, 3:4], m)
+        touch_layer(layer, full=True)
 
     # ---------- pen / path ----------
     @property
@@ -3162,6 +3793,7 @@ class PhotoshopCanvas(QWidget):
         m = (region * self.brush_opacity)[..., None]
         layer.rgba[:, :, :3] = col * m + layer.rgba[:, :, :3] * (1.0 - m)
         layer.rgba[:, :, 3:4] = np.maximum(layer.rgba[:, :, 3:4], m)
+        touch_layer(layer, full=True)
         return True
 
     def stroke_polygon(self, pts, closed=False):
@@ -3178,6 +3810,7 @@ class PhotoshopCanvas(QWidget):
         base = np.ones((h, w), np.float32) if sel is None else sel
         m = (base * self.brush_opacity)[..., None]
         layer.rgba = (overlay * m + layer.rgba * (1.0 - m)).astype(np.float32)
+        touch_layer(layer, full=True)
         return True
 
     def _magic_erase(self, pt):
@@ -3196,6 +3829,7 @@ class PhotoshopCanvas(QWidget):
         if sel is not None:
             region = region * sel
         layer.rgba[:, :, 3] *= (1.0 - np.clip(region, 0.0, 1.0))
+        touch_layer(layer, full=True)
 
     # ---------- mouse events ----------
     def _space_pan_active(self, event):
@@ -3518,6 +4152,7 @@ class PhotoshopCanvas(QWidget):
                     shifted[dy1:dy1 + ch_, dx1:dx1 + cw_] = \
                         start[sy1:sy1 + ch_, sx1:sx1 + cw_]
                 layer.rgba = shifted
+                touch_layer(layer, full=True)
                 self.app_ref.update_preview()
 
         self.update()
@@ -3855,6 +4490,26 @@ class PhotoshopCanvas(QWidget):
                 painter.setOpacity(base_opacity * alpha)
                 painter.drawPixmap(r, pix)
             painter.setOpacity(base_opacity)
+
+        # A grid for pixel art: one line for each document pixel.
+        if getattr(self, "show_pixel_grid", False) and self.view_scale >= 8.0:
+            cw, ch = self.app_ref.engine.canvas_size or (1, 1)
+            if cw * ch <= 4_000_000:
+                step_x = r.width() / float(max(1, cw))
+                step_y = r.height() / float(max(1, ch))
+                if step_x >= 6.0 and step_y >= 6.0:
+                    painter.save()
+                    painter.setClipRect(r)
+                    painter.setPen(QPen(QColor(255, 255, 255, 46), 1))
+                    x = r.x()
+                    while x <= r.right():
+                        painter.drawLine(int(x), r.y(), int(x), r.bottom())
+                        x += step_x
+                    y = r.y()
+                    while y <= r.bottom():
+                        painter.drawLine(r.x(), int(y), r.right(), int(y))
+                        y += step_y
+                    painter.restore()
 
         # Quick brush marks stay on top until the new preview lands
         if self.stroke_overlay is not None:
@@ -4629,7 +5284,9 @@ class ActionsDialog(QDialog):
         if not self.app_ref.recorded_steps:
             QMessageBox.information(self, "Actions", "Record a few steps first.")
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Action", "action.json",
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Action",
+            os.path.join(data_subfolder("exports"), "action.json"),
                                               "Action (*.json)")
         if not path:
             return
@@ -5013,6 +5670,8 @@ def load_any_image(path):
 
 
 VIDEO_EXTS = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg", ".wmv")
+VIDEO_FILE_FILTER = ("Videos (*.mp4 *.mov *.avi *.mkv *.webm *.m4v *.mpg *.mpeg *.wmv);;"
+                    "All Files (*)")
 
 # File types a new animation can be exported as.
 ANIMATION_EXPORT_TYPES = (
@@ -5038,8 +5697,11 @@ VIDEO_INPUT_FILTER = ("Videos (*.mp4 *.mov *.avi *.mkv *.webm *.m4v *.mpg *.mpeg
 class VideoSource:
     """Read the frames of a video file, one at a time."""
 
-    def __init__(self, path):
+    def __init__(self, path, cache_limit=0):
         self.path = path
+        self.cache_limit = max(0, int(cache_limit or 0))
+        self._frame_cache = {}
+        self._lock = threading.RLock()
         self.cap = cv2.VideoCapture(path)
         if not self.cap.isOpened():
             raise RuntimeError("OpenCV cannot open this video file.")
@@ -5071,24 +5733,44 @@ class VideoSource:
         rgba[:, :, :3] = rgb
         return rgba
 
-    def frame_rgb(self, index):
-        """One frame as float RGB in [0, 1], or None."""
+    def frame_uint8(self, index):
+        """One frame as RGB uint8, or None. Small caches avoid new seeks."""
+        index = int(index)
         if index < 0 or (self.count and index >= self.count):
             return None
-        self.cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
-        ok, bgr = self.cap.read()
-        if not ok or bgr is None:
+        with self._lock:
+            cached = self._frame_cache.pop(index, None)
+            if cached is not None:
+                self._frame_cache[index] = cached
+                return cached
+            self.cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+            ok, bgr = self.cap.read()
+            if not ok or bgr is None:
+                return None
+            if bgr.ndim == 2:
+                bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+            if self.cache_limit:
+                self._frame_cache[index] = rgb
+                while len(self._frame_cache) > self.cache_limit:
+                    self._frame_cache.pop(next(iter(self._frame_cache)))
+            return rgb
+
+    def frame_rgb(self, index):
+        """One frame as float RGB in [0, 1], or None."""
+        rgb = self.frame_uint8(index)
+        if rgb is None:
             return None
-        if bgr.ndim == 2:
-            bgr = cv2.cvtColor(bgr, cv2.COLOR_GRAY2BGR)
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         return np.asarray(rgb, dtype=np.float32) / 255.0
 
     def close(self):
-        try:
-            self.cap.release()
-        except Exception:
-            pass
+        with self._lock:
+            self._frame_cache.clear()
+            try:
+                self.cap.release()
+            except Exception:
+                pass
 
 
 ONION_MODES = (("Onion: Off", "off"),
@@ -5348,7 +6030,7 @@ def transform_layer_for_values(layer, values, size_scale=1.0):
                                   flags=cv2.INTER_LINEAR,
                                   borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
     new.opacity = float(np.clip(layer.opacity * opacity, 0.0, 1.0))
-    new._paint_version = getattr(layer, "_paint_version", 0) + 1
+    touch_layer(new, full=True)
     return new
 
 
@@ -5993,6 +6675,333 @@ def open_video_writer(path, width, height, fps):
     return None
 
 
+# --- Hardware video encode ---------------------------------------------------
+# ffmpeg can make the picture with the graphics card. The app asks each card
+# encoder once with a tiny test file, keeps the answer, and uses the CPU when
+# no card answers. The CPU stays as the safe second try.
+VIDEO_GPU_ON = {"on": True}
+VIDEO_GPU_INFO = {"encoder": "", "label": "", "checked": False, "tuned": True}
+# auto: the best card encoder that answers. cpu: libx264. Any other name is a
+# card encoder the user picked in View > Encoding and Rendering.
+VIDEO_ENCODER_CHOICE = {"name": "auto"}
+HARDWARE_RESULTS = {"tested": False, "encoders": {}, "ffmpeg": ""}
+_ENCODER_NAMES = {}
+
+VIDEO_GPU_CANDIDATES = (
+    ("h264_nvenc", "NVIDIA graphics card"),
+    ("h264_amf", "AMD graphics card"),
+    ("h264_qsv", "Intel graphics card"),
+    ("h264_videotoolbox", "Apple graphics card"),
+)
+
+PIPE_ENCODE_EXTS = (".mp4", ".m4v", ".mov", ".mkv")
+
+
+def ffmpeg_encoder_names(ffmpeg):
+    """The encoder names this ffmpeg was built with. Empty set when unknown."""
+    if not ffmpeg:
+        return set()
+    if ffmpeg in _ENCODER_NAMES:
+        return _ENCODER_NAMES[ffmpeg]
+    names = set()
+    try:
+        run = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error",
+                              "-encoders"], capture_output=True, text=True,
+                             timeout=60)
+        for line in (run.stdout or "").splitlines():
+            found = re.match(r"^\s*[VAS][FSXBD.]{5}\s+(\S+)", line)
+            if found:
+                names.add(found.group(1))
+    except Exception:
+        names = set()
+    _ENCODER_NAMES[ffmpeg] = names
+    return names
+
+
+def _card_encoder_answers(ffmpeg, args):
+    """Make one tiny file with these picture settings. True when the card did it."""
+    cmd = ([ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "lavfi", "-i", "color=c=black:s=320x240:r=10:d=0.4"] + args
+           + ["-f", "null", "-"])
+    try:
+        run = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except Exception:
+        return False
+    return run.returncode == 0
+
+
+def picture_args(card, quality=23, tuned=True):
+    """ffmpeg picture settings for one encoder.
+
+    tuned asks for the slower, smaller-file options: a newer card and driver
+    give better pictures and smaller files that way. The app tests the tuned
+    options once, so an old driver drops back instead of failing.
+    """
+    quality = max(0, min(51, int(quality)))
+    if card == "h264_nvenc":
+        args = ["-c:v", "h264_nvenc", "-preset", "p6" if tuned else "p5",
+                "-tune", "hq", "-rc", "vbr", "-cq", str(quality), "-b:v", "0"]
+        if tuned:
+            args += ["-profile", "high", "-multipass", "fullres",
+                     "-rc-lookahead", "32", "-spatial_aq", "1",
+                     "-temporal_aq", "1"]
+        return args + ["-pix_fmt", "yuv420p"]
+    if card == "h264_amf":
+        # AMD counts quality the other way: a higher number makes a smaller file.
+        qp = min(51, quality + 7)
+        return ["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp",
+                "-qp_i", str(qp), "-qp_p", str(qp), "-pix_fmt", "yuv420p"]
+    if card == "h264_qsv":
+        return ["-c:v", "h264_qsv", "-global_quality", str(quality),
+                "-pix_fmt", "yuv420p"]
+    if card == "h264_videotoolbox":
+        return ["-c:v", "h264_videotoolbox",
+                "-q:v", str(max(1, min(100, 101 - quality))), "-pix_fmt", "yuv420p"]
+    return ["-c:v", "libx264", "-preset", "medium", "-crf", str(quality),
+            "-pix_fmt", "yuv420p"]
+
+
+def video_encode_args(ffmpeg, quality=23, prefer_cpu=False):
+    """ffmpeg picture settings: the card when it answers, else libx264."""
+    card = "" if prefer_cpu or not VIDEO_GPU_ON["on"] else find_video_encoder(ffmpeg)
+    if not card:
+        return picture_args("", quality, False)
+    return picture_args(card, quality, bool(VIDEO_GPU_INFO.get("tuned", True)))
+
+
+def encoder_label(name):
+    """The friendly name of one card encoder, or an empty text."""
+    return dict(VIDEO_GPU_CANDIDATES).get(str(name or ""), "")
+
+
+def test_card_encoders(ffmpeg=None, again=False):
+    """Ask every card encoder on this computer. Returns {name: True or False}.
+
+    The answer is kept, so the test runs once on a new install and after a
+    press of Test Again.
+    """
+    ffmpeg = ffmpeg or find_ffmpeg()
+    if (not again and HARDWARE_RESULTS["tested"]
+            and HARDWARE_RESULTS["ffmpeg"] == ffmpeg):
+        return HARDWARE_RESULTS["encoders"]
+    results = {}
+    if ffmpeg:
+        listed = ffmpeg_encoder_names(ffmpeg)
+        for name, _label in VIDEO_GPU_CANDIDATES:
+            results[name] = bool(
+                name in listed
+                and _card_encoder_answers(ffmpeg, picture_args(name, 23, False)))
+    HARDWARE_RESULTS.update(tested=True, encoders=results, ffmpeg=ffmpeg)
+    VIDEO_GPU_INFO.update(checked=False, encoder="", label="", tuned=False)
+    return results
+
+
+def find_video_encoder(ffmpeg=None):
+    """The encoder video files use: the user's pick, or the best that answers.
+
+    A missing card, an old driver or a build without the encoder all end the
+    same way: the CPU does the work.
+    """
+    ffmpeg = ffmpeg or find_ffmpeg()
+    if not ffmpeg or not VIDEO_GPU_ON["on"]:
+        return ""
+    choice = str(VIDEO_ENCODER_CHOICE.get("name") or "auto")
+    if choice == "cpu":
+        return ""
+    results = test_card_encoders(ffmpeg)
+    if choice == "auto":
+        picked = next((name for name, _label in VIDEO_GPU_CANDIDATES
+                       if results.get(name)), "")
+    else:
+        picked = choice if results.get(choice) else ""
+    if VIDEO_GPU_INFO["checked"] and VIDEO_GPU_INFO["encoder"] == picked:
+        return picked
+    tuned = bool(picked and _card_encoder_answers(ffmpeg, picture_args(picked, 23, True)))
+    VIDEO_GPU_INFO.update(checked=True, encoder=picked, tuned=tuned,
+                          label=encoder_label(picked))
+    return picked
+
+
+def hardware_summary():
+    """One short text: what makes the video files, and what does the picture work."""
+    encoder = find_video_encoder()
+    if not find_ffmpeg():
+        encode = "Video files need ffmpeg."
+    elif encoder:
+        encode = f"Video files: {encoder_label(encoder)}"
+        if VIDEO_GPU_INFO.get("tuned"):
+            encode += ", best settings"
+        encode += "."
+    else:
+        encode = "Video files: the CPU."
+    return encode + " Picture work: " + picture_work_text()
+
+
+_VIDEO_CARDS = {"checked": False, "cards": []}
+
+
+def windows_video_cards():
+    """Every graphics card Windows reports, with its driver version."""
+    if _VIDEO_CARDS["checked"]:
+        return _VIDEO_CARDS["cards"]
+    _VIDEO_CARDS["checked"] = True
+    cards = []
+    if sys.platform.startswith("win"):
+        try:
+            run = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_VideoController | "
+                 "Select-Object Name,DriverVersion | ConvertTo-Json -Compress"],
+                capture_output=True, text=True, timeout=25)
+            data = json.loads(run.stdout or "[]")
+            if isinstance(data, dict):
+                data = [data]
+            for item in data:
+                name = str(item.get("Name") or "").strip()
+                if name:
+                    cards.append({"name": name,
+                                  "driver": str(item.get("DriverVersion") or "").strip()})
+        except Exception:
+            cards = []
+    _VIDEO_CARDS["cards"] = cards
+    return cards
+
+
+def card_ready():
+    """True when some card path can do the picture work."""
+    return (card_backend.status()["session"] is not None
+            or bool(GPU_INFO.get("ready")))
+
+
+def picture_work_text():
+    """Which card does the picture work, or why the CPU does it."""
+    state = card_backend.status()
+    if state["session"] is not None:
+        return (f"{card_backend.provider_label(state['provider'])} through "
+                f"ONNX Runtime {state['version']}. Every DirectX 12 card can "
+                "use it.")
+    if GPU_INFO.get("ready"):
+        return f"{GPU_INFO['name']} through PyTorch {GPU_INFO['version']}."
+    reason = state["reason"] or "no card backend is installed"
+    return f"the CPU. Reason: {reason}"
+
+
+def video_work_text():
+    """Which card makes the video files, or why the CPU does it."""
+    if not find_ffmpeg():
+        return "the CPU. Reason: ffmpeg is missing."
+    encoder = find_video_encoder()
+    if encoder:
+        return encoder_label(encoder) + "."
+    return "the CPU. Reason: no graphics card encoder answered."
+
+
+def card_report():
+    """What this computer has, and what the app can do with it."""
+    lines = []
+    cards = windows_video_cards()
+    if cards:
+        lines.append("Graphics cards Windows reports:")
+        for card in cards:
+            driver = f" - driver {card['driver']}" if card["driver"] else ""
+            lines.append(f"  {card['name']}{driver}")
+    elif sys.platform.startswith("win"):
+        lines.append("Windows reported no graphics card.")
+    else:
+        lines.append("This system does not list its graphics cards here.")
+    lines.append("")
+    lines.append("Picture work: " + picture_work_text())
+    lines.append("Video files: " + video_work_text())
+    return "\n".join(lines)
+
+
+def can_pipe_encode(path):
+    """True when this file type can take H.264 straight from a pipe."""
+    return os.path.splitext(str(path))[1].lower() in PIPE_ENCODE_EXTS
+
+
+class PipeVideoWriter:
+    """Give frames to ffmpeg through a pipe, so the card can make the file.
+
+    It answers like a cv2.VideoWriter: write frames, then release.
+    """
+
+    rgb_frames = True
+
+    def __init__(self, process, path):
+        self.process = process
+        self.path = path
+        self.closed = False
+
+    def write(self, frame):
+        self.process.stdin.write(np.ascontiguousarray(frame, dtype=np.uint8).tobytes())
+
+    def release(self):
+        """Finish the file. True when ffmpeg wrote a file that has size."""
+        if not self.closed:
+            self.closed = True
+            try:
+                self.process.stdin.close()
+            except Exception:
+                pass
+        try:
+            code = self.process.wait(timeout=3600)
+        except Exception:
+            code = -1
+        try:
+            good = os.path.isfile(self.path) and os.path.getsize(self.path) > 0
+        except OSError:
+            good = False
+        return code == 0 and good
+
+    def abort(self):
+        """Stop the encode and drop the half-made file."""
+        self.closed = True
+        for step in (self.process.kill, self.process.wait):
+            try:
+                step()
+            except Exception:
+                pass
+        try:
+            if os.path.isfile(self.path):
+                os.remove(self.path)
+        except OSError:
+            pass
+
+
+def open_pipe_writer(path, width, height, fps, quality=23):
+    """A writer that sends frames to ffmpeg. None when it cannot go this way."""
+    width, height = max(16, int(width)), max(16, int(height))
+    if not can_pipe_encode(path) or width % 2 or height % 2:
+        return None
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+    args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{width}x{height}", "-r", f"{max(1.0, float(fps)):.4f}",
+            "-i", "-", "-an"]
+    args += video_encode_args(ffmpeg, quality)
+    if os.path.splitext(str(path))[1].lower() in (".mp4", ".m4v", ".mov"):
+        args += ["-movflags", "+faststart"]
+    args.append(str(path))
+    try:
+        process = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+    except Exception:
+        return None
+    return PipeVideoWriter(process, str(path))
+
+
+def open_best_video_writer(path, width, height, fps, quality=23):
+    """The quickest writer for this file: ffmpeg and the card first, then OpenCV."""
+    writer = open_pipe_writer(path, width, height, fps, quality)
+    if writer is not None:
+        return writer
+    return open_video_writer(path, width, height, fps)
+
+
 AUDIO_CODECS = {"mp4": "aac", "mov": "aac", "m4v": "aac", "mkv": "aac",
                 "webm": "libopus", "avi": "libmp3lame", "wmv": "wmav2",
                 "mpg": "mp2", "mpeg": "mp2"}
@@ -6043,6 +7052,18 @@ def find_ffmpeg():
             if path:
                 return path
     return ""
+
+
+_FFMPEG_CARD_NOISE = re.compile(
+    r"\[(?:av1|h264|hevc|vvc|aac|ac3|mp3)_mf @|MFT\b|MediaFoundation",
+    re.IGNORECASE)
+
+
+def ffmpeg_user_text(text):
+    """ffmpeg's words without the Windows card notes, for a message box."""
+    lines = [line for line in str(text or "").splitlines()
+             if line.strip() and not _FFMPEG_CARD_NOISE.search(line)]
+    return "\n".join(lines).strip()
 
 
 def atempo_chain(speed):
@@ -6165,6 +7186,282 @@ def probe_audio_file(ffmpeg, path):
         if kbps:
             info["bitrate"] = int(kbps.group(1))
     return info
+
+
+def find_ffprobe(ffmpeg=""):
+    """Path of an ffprobe program, or an empty text when there is none."""
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    ffmpeg = ffmpeg or find_ffmpeg()
+    folder = os.path.dirname(os.path.abspath(ffmpeg)) if ffmpeg else ""
+    if folder and os.path.isdir(folder):
+        names = []
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            names = []
+        for name in names:
+            low = name.lower()
+            path = os.path.join(folder, name)
+            if low.startswith("ffprobe") and os.path.isfile(path):
+                return path
+    return ""
+
+
+def _timing_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _timing_fraction(value):
+    text = str(value or "").strip()
+    if not text or text in ("0/0", "N/A"):
+        return 0.0
+    if "/" in text:
+        left, right = text.split("/", 1)
+        top = _timing_float(left)
+        bottom = _timing_float(right)
+        return top / bottom if bottom else 0.0
+    return _timing_float(text)
+
+
+def _timing_is_vfr(times, fps=0.0):
+    if len(times) < 3:
+        return False
+    diffs = [float(times[i + 1]) - float(times[i])
+             for i in range(len(times) - 1)]
+    avg = sum(diffs) / float(len(diffs))
+    if avg <= 1e-6:
+        return False
+    if max(abs(step - avg) for step in diffs) > max(0.003, avg * 0.18):
+        return True
+    if fps and abs((1.0 / avg) - float(fps)) > max(0.05, float(fps) * 0.04):
+        return True
+    return False
+
+
+def _parse_video_probe_text(text):
+    """Stream start offsets and fps from the text that ffmpeg -i prints."""
+    text = str(text or "")
+    format_start = 0.0
+    found = re.search(r"Duration:[^\n]*?\bstart:\s*(-?\d+(?:\.\d+)?)", text)
+    if found:
+        format_start = _timing_float(found.group(1))
+    format_duration = None
+    found_len = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+    if found_len:
+        format_duration = (int(found_len.group(1)) * 3600
+                           + int(found_len.group(2)) * 60
+                           + float(found_len.group(3)))
+    info = {"format_start": format_start, "format_duration": format_duration,
+            "video_start": format_start,
+            "video_start_known": False, "audio_start": None, "has_audio": False,
+            "fps": 0.0}
+    for line in text.splitlines():
+        stream = re.search(r"Stream #\d+:\d+[^:]*:\s*(Video|Audio):\s*(.*)", line)
+        if not stream:
+            continue
+        kind = stream.group(1)
+        tail = stream.group(2)
+        start = re.search(r"\bstart\s+(-?\d+(?:\.\d+)?)", tail)
+        offset = (_timing_float(start.group(1)) if start else format_start)
+        if kind == "Video" and not info["video_start_known"]:
+            info["video_start"] = offset
+            info["video_start_known"] = bool(start)
+            fps = re.search(r"(\d+(?:\.\d+)?)\s*fps\b", tail)
+            if fps:
+                info["fps"] = _timing_float(fps.group(1))
+        elif kind == "Audio" and not info["has_audio"]:
+            info["has_audio"] = True
+            info["audio_start"] = offset
+    return info
+
+
+def _probe_via_ffprobe(ffprobe, path):
+    """Read stream offsets and frame times with ffprobe. Empty when it fails."""
+    try:
+        run = subprocess.run(
+            [ffprobe, "-v", "error", "-print_format", "json",
+             "-show_format", "-show_streams", path],
+            capture_output=True, text=True, timeout=120)
+        data = json.loads(run.stdout or "{}")
+    except Exception:
+        return {}
+    streams = data.get("streams") or []
+    fmt = data.get("format") or {}
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if video is None:
+        return {}
+    fmt_start = _timing_float(fmt.get("start_time"))
+    fmt_duration = _timing_float(fmt.get("duration"), 0.0)
+    format_end = (fmt_start + fmt_duration) if fmt_duration > 0 else None
+    video_raw = video.get("start_time")
+    video_known = video_raw not in (None, "", "N/A")
+    video_start = _timing_float(video_raw) if video_known else fmt_start
+    fps = (_timing_fraction(video.get("avg_frame_rate"))
+           or _timing_fraction(video.get("r_frame_rate")))
+    audio_raw = audio.get("start_time") if audio is not None else None
+    if audio is None:
+        audio_start = None
+    elif audio_raw not in (None, "", "N/A"):
+        audio_start = _timing_float(audio_raw)
+    else:
+        audio_start = fmt_start
+    packets = []
+    try:
+        run = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "packet=pts_time,duration_time",
+             "-of", "json", path],
+            capture_output=True, text=True, timeout=180)
+        for item in (json.loads(run.stdout or "{}").get("packets") or []):
+            try:
+                packets.append((float(item.get("pts_time")),
+                                max(0.0, float(item.get("duration_time") or 0.0))))
+            except (TypeError, ValueError):
+                continue
+    except Exception:
+        packets = []
+    packets.sort(key=lambda pair: pair[0])
+    times = []
+    end_time = 0.0
+    if packets:
+        first = packets[0][0]
+        if not video_known:
+            video_start = first
+        times = [round(t - first, 6) for t, _dur in packets]
+        last_gap = max(1e-3, times[-1] - times[-2]) if len(times) >= 2 else (
+            1.0 / fps if fps > 0 else 1.0 / 30.0)
+        last_dur = packets[-1][1]
+        if last_dur <= 1e-6:
+            last_dur = last_gap
+        end_time = times[-1] + last_dur
+        stream_dur = _timing_float(video.get("duration"), 0.0)
+        for limit in (stream_dur, None if format_end is None else format_end - first):
+            if (limit is not None and limit > 0
+                    and limit >= times[-1] - 1e-6
+                    and end_time > limit + 1e-6):
+                end_time = limit
+        if end_time <= times[-1] + 1e-6:
+            end_time = times[-1] + last_gap
+    elif fmt.get("duration") not in (None, "", "N/A"):
+        end_time = max(0.0, _timing_float(fmt.get("duration")) - video_start)
+    return {"video_start": round(video_start, 6),
+            "audio_start": (None if audio_start is None else round(audio_start, 6)),
+            "frame_times": times, "duration": round(max(0.0, end_time), 6),
+            "fps": fps, "vfr": _timing_is_vfr(times, fps), "probed": True}
+
+
+def _probe_via_ffmpeg(ffmpeg, path):
+    """Read stream offsets and frame times with ffmpeg. Empty when it fails."""
+    try:
+        run = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-i", path],
+            capture_output=True, text=True, timeout=60)
+        text = (run.stderr or "") + (run.stdout or "")
+    except Exception:
+        return {}
+    meta = _parse_video_probe_text(text)
+    fps = float(meta.get("fps") or 0.0)
+    try:
+        run = subprocess.run(
+            [ffmpeg, "-hide_banner", "-nostdin", "-i", path,
+             "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-"],
+            capture_output=True, text=True, timeout=180)
+        table = run.stdout or ""
+    except Exception:
+        table = ""
+    time_base = 0.0
+    packets = {}
+    for line in table.splitlines():
+        line = line.strip()
+        if line.startswith("#tb 0:"):
+            frac = line.split(":", 1)[1].strip()
+            time_base = _timing_fraction(frac)
+            continue
+        if not time_base or not line.startswith("0,"):
+            continue
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 4:
+            continue
+        try:
+            pts = int(parts[2])
+            dur = max(0, int(parts[3]))
+        except (TypeError, ValueError):
+            continue
+        packets[pts] = dur
+    ordered = sorted(packets.items())
+    times = []
+    end_time = 0.0
+    video_start = float(meta.get("video_start") or 0.0)
+    if ordered:
+        first = ordered[0][0] * time_base
+        if not meta.get("video_start_known"):
+            video_start = first
+        times = [round(pts * time_base - first, 6) for pts, _dur in ordered]
+        last_pts, last_dur = ordered[-1]
+        last_gap = (max(1e-3, times[-1] - times[-2]) if len(times) >= 2
+                    else (1.0 / fps if fps else 1.0 / 30.0))
+        end_time = last_pts * time_base + last_dur * time_base - first
+        fmt_duration = meta.get("format_duration")
+        fmt_start = float(meta.get("format_start") or 0.0)
+        if fmt_duration:
+            container_end = float(fmt_duration) + fmt_start - first
+            if (container_end >= times[-1] - 1e-6
+                    and end_time > container_end + 1e-6):
+                end_time = container_end
+        if last_dur <= 0 or end_time <= times[-1] + 1e-6:
+            end_time = times[-1] + last_gap
+    duration = max(0.0, end_time)
+    return {"video_start": round(video_start, 6),
+            "audio_start": (None if meta.get("audio_start") is None
+                           else round(float(meta["audio_start"]), 6)),
+            "frame_times": times, "duration": round(duration, 6),
+            "fps": fps, "vfr": _timing_is_vfr(times, fps), "probed": True}
+
+
+_VIDEO_TIMING_CACHE = {}
+
+
+def probe_video_timing(path, ffmpeg=""):
+    """Stream offsets and frame times of a video file. Empty when unknown."""
+    path = str(path or "")
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        status = os.stat(path)
+        key = (os.path.normcase(os.path.abspath(path)),
+               int(status.st_mtime_ns), int(status.st_size))
+    except OSError:
+        key = None
+    if key is not None and key in _VIDEO_TIMING_CACHE:
+        return copy.deepcopy(_VIDEO_TIMING_CACHE[key])
+    ffmpeg = ffmpeg or find_ffmpeg()
+    timing = {}
+    try:
+        ffprobe = find_ffprobe(ffmpeg)
+        if ffprobe:
+            timing = _probe_via_ffprobe(ffprobe, path)
+        if not timing.get("frame_times") and ffmpeg:
+            timing = _probe_via_ffmpeg(ffmpeg, path)
+    except Exception:
+        timing = {}
+    if timing and key is not None and timing.get("frame_times"):
+        _VIDEO_TIMING_CACHE[key] = copy.deepcopy(timing)
+    return timing
+
+
+def basic_video_timing(count, fps):
+    """A simple constant-rate time map for a file with no probe answer."""
+    fps = max(1e-6, float(fps or 30.0))
+    count = max(1, int(count or 1))
+    return {"video_start": 0.0, "audio_start": None, "frame_times": [],
+            "duration": round(count / fps, 6), "fps": fps, "vfr": False,
+            "probed": False}
 
 
 def audio_filter_chain(settings, span=0.0):
@@ -7213,7 +8510,8 @@ class VideoConverterDialog(QDialog):
 
     def _browse_output(self):
         path, _ = QFileDialog.getSaveFileName(self, "Save the new video as",
-                                              self.edit_out.text() or "styled.mp4",
+                                              self.edit_out.text() or os.path.join(
+                                                  data_subfolder("exports"), "styled.mp4"),
                                               "All Files (*)")
         if path:
             self.edit_out.setText(path)
@@ -7280,7 +8578,7 @@ class VideoConverterDialog(QDialog):
         write_to = out
         if with_sound:
             silent_file = os.path.join(
-                tempfile.gettempdir(), f"omni_silent_{os.getpid()}.{kind}")
+                data_subfolder("temp"), f"omni_silent_{os.getpid()}.{kind}")
             try:
                 if os.path.exists(silent_file):
                     os.remove(silent_file)
@@ -7328,7 +8626,8 @@ class VideoConverterDialog(QDialog):
                         break
                 else:
                     if writer is None:
-                        writer = open_video_writer(write_to, rgb.shape[1], rgb.shape[0], out_fps)
+                        writer = open_best_video_writer(write_to, rgb.shape[1],
+                                                        rgb.shape[0], out_fps, 21)
                         if writer is None:
                             cap.release()
                             self.progress.setValue(0)
@@ -7336,7 +8635,10 @@ class VideoConverterDialog(QDialog):
                             QMessageBox.critical(self, "Video Style Converter",
                                                  "This file type could not be written. Try MP4 or AVI.")
                             return
-                    writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                    if getattr(writer, "rgb_frames", False):
+                        writer.write(rgb)
+                    else:
+                        writer.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
                 written += 1
                 nxt += speed
                 if written > 500000:
@@ -7735,24 +9037,54 @@ def preview_snapshot(eng, scale):
 
 
 def preview_layer_arrays(layer, tw, th):
-    """Small copy of one layer. Reused while the layer does not change."""
-    key = (id(layer.rgba), _small_signature(layer.rgba),
-           getattr(layer, "_paint_version", 0), tw, th)
-    cached = getattr(layer, "_pv_cache", None)
-    if cached is not None and cached[0] == key:
-        return cached[1], cached[2]
-    rgba = layer.rgba
-    if rgba.shape[:2] != (th, tw):
-        interp = cv2.INTER_AREA if rgba.shape[0] > th else cv2.INTER_LINEAR
-        rgba = cv2.resize(rgba, (tw, th), interpolation=interp)
-    mask = layer.mask
-    if mask is not None and mask.shape[:2] != (th, tw):
-        mask = cv2.resize(mask, (tw, th), interpolation=cv2.INTER_LINEAR)
-    try:
-        layer._pv_cache = (key, rgba, mask)
-    except Exception:
-        pass
-    return rgba, mask
+    """Small copy of one layer, from the preview cache (pyramid + patches)."""
+    return omp_preview_cache.preview_arrays(layer, tw, th)
+
+
+def _scaled_effects(effects, scale):
+    """Layer effects at preview size."""
+    if not effects:
+        return None
+    effects = copy.deepcopy(effects)
+    for key in ("shadow", "glow"):
+        if isinstance(effects.get(key), dict):
+            effects[key]["size"] = max(0.5, effects[key].get("size", 8.0) * scale)
+    if isinstance(effects.get("shadow"), dict):
+        effects["shadow"]["distance"] = effects["shadow"].get("distance", 0.0) * scale
+    if isinstance(effects.get("stroke"), dict):
+        effects["stroke"]["width"] = max(1, int(round(
+            effects["stroke"].get("width", 2) * scale)))
+    return effects
+
+
+def _preview_layer(layer, tw, th, scale):
+    """A small Layer wrapper for the preview engine, with its dirty box."""
+    # Read the dirty box first: preview_layer_arrays clears it once the
+    # small copy has the new pixels.
+    dirty = getattr(layer, "dirty_rect", None)
+    dirty_full = bool(getattr(layer, "dirty_full", False))
+    mapped = None
+    if dirty is not None and not dirty_full:
+        try:
+            lh, lw = layer.rgba.shape[:2]
+        except Exception:
+            lh = lw = 0
+        mapped = omp_preview_cache.map_rect(dirty, lw, lh, tw, th, margin=1)
+    rgba, mask = preview_layer_arrays(layer, tw, th)
+    effects = _scaled_effects(layer.effects, scale)
+    new = Layer(layer.name, rgba, layer.visible, layer.opacity, layer.blend_mode,
+                mask, layer.locked, effects)
+    new.group = layer.group
+    new.clipped = layer.clipped
+    new.adjust = copy.deepcopy(layer.adjust) if layer.adjust else None
+    new.version = int(getattr(layer, "version", 0))
+    if dirty is not None and not dirty_full:
+        new.dirty_rect = mapped
+        new.dirty_full = mapped is None
+    else:
+        new.dirty_rect = None
+        new.dirty_full = True
+    return new
 
 
 def build_preview_engine(snap):
@@ -7774,43 +9106,45 @@ def build_preview_engine(snap):
     ref = snap.get("style_reference")
     if ref is not None:
         eng.style_reference = cv2.resize(ref, (tw, th), interpolation=cv2.INTER_AREA)
-    eng.layers = []
-    for layer in snap["layers"]:
-        rgba, mask = preview_layer_arrays(layer, tw, th)
-        effects = copy.deepcopy(layer.effects) if layer.effects else None
-        if effects:
-            for key in ("shadow", "glow"):
-                if isinstance(effects.get(key), dict):
-                    effects[key]["size"] = max(0.5, effects[key].get("size", 8.0) * scale)
-            if isinstance(effects.get("shadow"), dict):
-                effects["shadow"]["distance"] = effects["shadow"].get("distance", 0.0) * scale
-            if isinstance(effects.get("stroke"), dict):
-                effects["stroke"]["width"] = max(1, int(round(
-                    effects["stroke"].get("width", 2) * scale)))
-        new = Layer(layer.name, rgba, layer.visible, layer.opacity, layer.blend_mode,
-                    mask, layer.locked, effects)
-        new.group = layer.group
-        new.clipped = layer.clipped
-        new.adjust = copy.deepcopy(layer.adjust) if layer.adjust else None
-        eng.layers.append(new)
+    eng.layers = [_preview_layer(layer, tw, th, scale)
+                  for layer in snap["layers"]]
     eng.active_layer_idx = min(snap.get("active", 0), max(0, len(eng.layers) - 1))
     return eng
 
 
-class WheelGuard(QObject):
-    """Stop the mouse wheel from changing a control. The wheel scrolls the panel."""
+def sync_preview_engine(eng, snap):
+    """Update the preview engine in place so its cache lives between jobs.
 
-    def __init__(self, scroll, parent=None):
-        super().__init__(parent)
-        self.scroll = scroll
-
-    def eventFilter(self, obj, event):
-        if event.type() == QEvent.Type.Wheel:
-            bar = None if self.scroll is None else self.scroll.verticalScrollBar()
-            if bar is not None:
-                bar.setValue(bar.value() - event.angleDelta().y())
-            return True
-        return False
+    Unchanged layers hand back the same small arrays. A changed layer brings
+    its dirty box, so the next render patches only the touched tile rows.
+    """
+    scale = float(snap["scale"])
+    cw, ch = snap["canvas"]
+    tw = max(1, int(round(cw * scale)))
+    th = max(1, int(round(ch * scale)))
+    layers = snap.get("layers") or []
+    source = snap.get("source_id")
+    reuse = (eng is not None
+             and getattr(eng, "_preview_source", None) == source
+             and eng.canvas_size == (tw, th)
+             and len(eng.layers) == len(layers))
+    if not reuse:
+        eng = build_preview_engine(snap)
+        eng._preview_source = source
+        return eng
+    eng.params = dict(snap["params"])
+    eng.groups = copy.deepcopy(snap["groups"])
+    sel = snap.get("selection")
+    if sel is not None:
+        eng.selection = cv2.resize(sel, (tw, th), interpolation=cv2.INTER_LINEAR)
+    else:
+        eng.selection = None
+    ref = snap.get("style_reference")
+    eng.style_reference = (cv2.resize(ref, (tw, th), interpolation=cv2.INTER_AREA)
+                           if ref is not None else None)
+    eng.layers = [_preview_layer(layer, tw, th, scale) for layer in layers]
+    eng.active_layer_idx = min(snap.get("active", 0), max(0, len(eng.layers) - 1))
+    return eng
 
 
 class PreviewWorker(QThread):
@@ -7827,11 +9161,49 @@ class PreviewWorker(QThread):
         try:
             before, after, comp, alpha = self.job()
             ok = True
-        except Exception:
+        except Exception as exc:
             before, after, comp, alpha, ok = None, None, None, None, False
+            try:
+                omp_support.log_error("Preview worker", exc)
+            except Exception:
+                pass
         if self.cancelled:
             return
         self.done.emit(before, after, comp, alpha, ok)
+
+
+class AutosaveWorker(QThread):
+    """Write the recovery files away from the window thread."""
+
+    done = pyqtSignal(bool, object, object)
+
+    def __init__(self, jobs, parent=None):
+        super().__init__(parent)
+        self.jobs = list(jobs or [])
+
+    def run(self):
+        saved = []
+        errors = []
+        for job in self.jobs:
+            try:
+                kind = job.get("kind")
+                path = job["path"]
+                if kind == "audio":
+                    write_audio_recovery(path, job["state"])
+                elif kind == "video":
+                    omp_support.atomic_write_text(
+                        path, json.dumps(job["data"]))
+                else:
+                    job["engine"].save_project(path, job.get("scene"),
+                                               job.get("timeline"))
+                saved.append(job)
+            except Exception as exc:
+                errors.append((job.get("path"), exc))
+                try:
+                    omp_support.log_error("Autosave %s" % job.get("path"), exc)
+                except Exception:
+                    pass
+        self.done.emit(bool(saved), saved, errors)
 
 
 DEFAULT_TOOLS = [
@@ -7938,7 +9310,7 @@ class ToolOrderDialog(QDialog):
 
 
 # ---------------------------------------------------------------- updater ----
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.5.0"
 GITHUB_REPO = "Jello-yellow/omnipixel-studio"
 GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
 GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"
@@ -8042,6 +9414,10 @@ class UpdateChecker(QThread):
             if "urlopen" in err:
                 err = "No answer from GitHub. " + err
             info = None
+            try:
+                omp_support.log_info("Update check: %s" % err)
+            except Exception:
+                pass
         self.done.emit(info, err)
 
 
@@ -8191,7 +9567,8 @@ class UpdateDialog(QDialog):
         self.bar.setValue(0)
         self.state.setText("Downloading from GitHub, then checking the checksum...")
         name = name or "omnipixel_update"
-        target = os.path.join(tempfile.gettempdir(), "omnipixel_update_" + os.path.basename(name))
+        target = os.path.join(data_subfolder("updates"),
+                              "omnipixel_update_" + os.path.basename(name))
         self.worker = UpdateDownloader(url, target, digest, self)
         self.worker.progress.connect(self.bar.setValue)
         self.worker.done.connect(self._downloaded)
@@ -8268,7 +9645,7 @@ class UpdateDialog(QDialog):
     def _install_exe(self, path):
         """Swap in the new one-file program, then start it again."""
         exe = os.path.abspath(sys.executable)
-        script = os.path.join(tempfile.gettempdir(), "omnipixel_update.bat")
+        script = os.path.join(data_subfolder("updates"), "omnipixel_update.bat")
         pid = os.getpid()
         lines = [
             "@echo off",
@@ -8301,7 +9678,7 @@ class UpdateDialog(QDialog):
         exe = os.path.abspath(sys.executable)
         root = os.path.dirname(exe)
         exe_name = os.path.basename(exe)
-        work = os.path.join(tempfile.gettempdir(), "omnipixel_update_unpack")
+        work = os.path.join(data_subfolder("updates"), "omnipixel_update_unpack")
         shutil.rmtree(work, ignore_errors=True)
         os.makedirs(work, exist_ok=True)
         with zipfile.ZipFile(path) as archive:
@@ -8313,7 +9690,7 @@ class UpdateDialog(QDialog):
                 break
         if not source:
             raise ValueError("The zip holds no " + exe_name + ".")
-        script = os.path.join(tempfile.gettempdir(), "omnipixel_update.bat")
+        script = os.path.join(data_subfolder("updates"), "omnipixel_update.bat")
         pid = os.getpid()
         lines = [
             "@echo off",
@@ -9829,9 +11206,22 @@ def surface_thicken(mesh, thickness):
 
 # --- the engineering engines -------------------------------------------------
 def engine_folder():
-    """The folder the engines write their files to."""
-    folder = os.path.join(tempfile.gettempdir(), "omnipixel-engines")
-    os.makedirs(folder, exist_ok=True)
+    """The folder the engines write their files to.
+
+    Old versions used the temp folder. The first call copies the files it finds
+    there into the data folder.
+    """
+    folder = data_subfolder("engine reports")
+    old = os.path.join(tempfile.gettempdir(), "omnipixel-engines")
+    if os.path.isdir(old) and os.path.abspath(old) != os.path.abspath(folder):
+        for name in os.listdir(old):
+            source = os.path.join(old, name)
+            target = os.path.join(folder, name)
+            if os.path.isfile(source) and not os.path.exists(target):
+                try:
+                    shutil.copy2(source, target)
+                except OSError:
+                    pass
     return folder
 
 
@@ -10059,28 +11449,27 @@ def cam_profile_gcode(size, tool=3.0, step=2.0, feed=300.0, plunge=120.0):
 
 def app_data_folder():
     """A folder that stays on the disk and out of the temp folder."""
-    base = (os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-            or os.path.join(os.path.expanduser("~"), ".local", "share"))
-    folder = os.path.join(base, "OmniPixel Studio")
-    try:
-        os.makedirs(folder, exist_ok=True)
-    except OSError:
-        folder = os.path.join(os.path.expanduser("~"), "OmniPixel Studio")
-        os.makedirs(folder, exist_ok=True)
-    return folder
+    return data_folder()
 
 
 def pdm_vault():
     """The folder that holds the checked-in revisions. It stays on the disk.
 
-    The old place was the temp folder, which Windows can clean up. The first
-    call moves anything it finds there to the new place.
+    The old places were the temp folder and LOCALAPPDATA. The first call copies
+    anything it finds there to the new place.
     """
     folder = os.path.join(app_data_folder(), "PDM vault")
     os.makedirs(folder, exist_ok=True)
-    old = os.path.join(tempfile.gettempdir(), "omnipixel-engines", "vault")
-    if os.path.isdir(old) and not os.path.isfile(
-            os.path.join(folder, "history.json")):
+    old_places = [os.path.join(tempfile.gettempdir(), "omnipixel-engines",
+                               "vault")]
+    local = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if local:
+        old_places.append(os.path.join(local, "OmniPixel Studio", "PDM vault"))
+    for old in old_places:
+        if (not os.path.isdir(old)
+                or os.path.abspath(old) == os.path.abspath(folder)
+                or os.path.isfile(os.path.join(folder, "history.json"))):
+            continue
         for name in os.listdir(old):
             source = os.path.join(old, name)
             target = os.path.join(folder, name)
@@ -10111,14 +11500,12 @@ def pdm_check_in(scene, label="scene"):
     number = len(history) + 1
     name = "rev%03d.json" % number
     path = os.path.join(pdm_vault(), name)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(scene.to_dict(), handle)
+    omp_support.atomic_write_text(path, json.dumps(scene.to_dict()))
     history.append({"rev": number, "time": time.strftime("%Y-%m-%d %H:%M"),
                     "file": name, "objects": len(scene.objects),
                     "label": str(label)})
-    with open(os.path.join(pdm_vault(), "history.json"), "w",
-              encoding="utf-8") as handle:
-        json.dump(history, handle, indent=1)
+    omp_support.atomic_write_text(os.path.join(pdm_vault(), "history.json"),
+                                  json.dumps(history, indent=1))
     return history
 
 
@@ -10301,17 +11688,24 @@ class Scene3D:
         self.redo_stack = []
         self._last_push = 0.0
         self.assemblies = {}
+        self.paint = None
 
     # --- history ----------------------------------------------------------
     def snapshot(self):
-        """A copy for undo. Meshes are shared, not copied, to keep it small."""
-        data = self.to_dict()
+        """A copy for undo. Meshes are shared, not copied, to keep it small.
+
+        The paint has its own undo in its window, so a shape undo leaves it
+        alone.
+        """
+        data = self.to_dict(with_paint=False)
         for record, obj in zip(data["objects"], self.objects):
             if obj.mesh is not None:
                 record["mesh"] = obj.mesh
         return data
 
     def restore(self, data):
+        if "paint" in data:
+            self.paint = create_3d.paint_from_dict(data.get("paint"))
         self.snap = float(data.get("snap", 1.0))
         self.assemblies = _read_assemblies(data.get("assemblies"))
         self.objects = [Obj3D.from_dict(item) for item in data.get("objects", [])
@@ -10388,8 +11782,8 @@ class Scene3D:
         return total
 
     # --- files ------------------------------------------------------------
-    def to_dict(self):
-        return {"version": 2, "snap": float(self.snap),
+    def to_dict(self, with_paint=True):
+        data = {"version": 2, "snap": float(self.snap),
                 "selected": int(self.selected),
                 "assemblies": {name: {
                     "visible": bool(info.get("visible", True)),
@@ -10397,6 +11791,9 @@ class Scene3D:
                     "empty": bool(info.get("empty", False))}
                     for name, info in self.assemblies.items()},
                 "objects": [obj.to_dict() for obj in self.objects]}
+        if with_paint:
+            data["paint"] = create_3d.paint_to_dict(self.paint)
+        return data
 
     @classmethod
     def from_dict(cls, data):
@@ -10408,6 +11805,7 @@ class Scene3D:
         scene.objects = [Obj3D.from_dict(item) for item in data.get("objects", [])
                          if isinstance(item, dict)]
         scene.selected = min(int(data.get("selected", -1)), len(scene.objects) - 1)
+        scene.paint = create_3d.paint_from_dict(data.get("paint"))
         for obj in scene.objects:
             key = obj.kind.capitalize()
             scene.counters[key] = scene.counters.get(key, 0) + 1
@@ -13356,76 +14754,6 @@ def cad_icon(name, side=24, color="#d4d4d8"):
     return icon
 
 
-def start_icon(kind, side=44):
-    """A small flat drawing for a start tile, in the FreeCAD mood."""
-    pix = QPixmap(side, side)
-    pix.fill(QColor(0, 0, 0, 0))
-    painter = QPainter(pix)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.scale(side / 44.0, side / 44.0)
-
-    def cube(x, y, size, top, front, flank):
-        half = size * 0.5
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(top))
-        painter.drawPolygon(QPolygonF([
-            QPointF(x, y + half * 0.5), QPointF(x + half, y),
-            QPointF(x + size, y + half * 0.5),
-            QPointF(x + half, y + size * 0.5)]))
-        painter.setBrush(QColor(front))
-        painter.drawPolygon(QPolygonF([
-            QPointF(x, y + half * 0.5), QPointF(x + half, y + size * 0.5),
-            QPointF(x + half, y + size * 1.4), QPointF(x, y + size * 0.9)]))
-        painter.setBrush(QColor(flank))
-        painter.drawPolygon(QPolygonF([
-            QPointF(x + size, y + half * 0.5), QPointF(x + half, y + size * 0.5),
-            QPointF(x + half, y + size * 1.4),
-            QPointF(x + size, y + size * 0.9)]))
-
-    def page(x, y, w, h, fill="#e6e6e6"):
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(fill))
-        painter.drawRect(QRectF(x, y, w, h))
-        painter.setBrush(QColor("#d98b45"))
-        painter.drawPolygon(QPolygonF([
-            QPointF(x + w - 10, y), QPointF(x + w, y + 10),
-            QPointF(x + w - 10, y + 10)]))
-
-    if kind == "body":
-        cube(5, 9, 30, "#8ab6e0", "#4c86bd", "#2f6493")
-    elif kind == "assembly":
-        cube(3, 5, 22, "#8ec9a6", "#57a577", "#3a7d57")
-        cube(17, 19, 22, "#f0d27c", "#cfaa3f", "#9c7c24")
-    elif kind == "draft":
-        page(7, 5, 30, 34)
-        painter.setPen(QPen(QColor("#c9871c"), 2.4))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawPolyline(QPolygonF([QPointF(12, 32), QPointF(12, 15),
-                                        QPointF(31, 15)]))
-    elif kind == "bim":
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#8d8d8d"))
-        painter.drawRect(QRectF(8, 13, 28, 26))
-        painter.setBrush(QColor("#d9d9d9"))
-        for row in range(3):
-            for col in range(4):
-                painter.drawRect(QRectF(11 + col * 6, 16 + row * 7, 4, 4))
-    elif kind == "open":
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#dfb14c"))
-        painter.drawRect(QRectF(6, 14, 32, 20))
-        painter.setBrush(QColor("#f0cf77"))
-        painter.drawPolygon(QPolygonF([QPointF(6, 14), QPointF(17, 14),
-                                       QPointF(20, 9), QPointF(6, 9)]))
-    else:
-        page(9, 5, 26, 34)
-        painter.setPen(QPen(QColor("#a9a9a9"), 1.5))
-        for row in range(5):
-            painter.drawLine(QPointF(13, 18 + row * 4), QPointF(31, 18 + row * 4))
-    painter.end()
-    return pix
-
-
 def _thumb_turn(mesh):
     """Turn the triangles for a small isometric picture."""
     yaw, pitch = np.radians(-36.0), np.radians(22.0)
@@ -13551,94 +14879,6 @@ def build_example(key):
     scene.touch()
     scene.selected = -1
     return scene
-
-
-class StartTile(QFrame):
-    """One clickable tile in the New File row."""
-
-    clicked = pyqtSignal(str, object)
-
-    def __init__(self, key, title, subtitle, icon, payload=None, parent=None):
-        super().__init__(parent)
-        self.key = key
-        self.payload = payload
-        self.setObjectName("startTile")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(
-            "QFrame#startTile { background: #3a3a3a; border: 1px solid #4d4d4d;"
-            " border-radius: 3px; }"
-            "QFrame#startTile:hover { background: #464646;"
-            " border-color: #7a7a7a; }")
-        self.setMinimumWidth(150)
-        self.setMaximumWidth(400)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(10, 8, 10, 8)
-        row.setSpacing(9)
-        badge = QLabel()
-        badge.setPixmap(start_icon(icon))
-        badge.setFixedSize(44, 44)
-        badge.setStyleSheet("border: none; background: transparent;")
-        row.addWidget(badge)
-        words = QVBoxLayout()
-        words.setSpacing(1)
-        name = QLabel(title)
-        name.setStyleSheet("color: #f0f0f0; font-weight: 600; border: none;"
-                           " background: transparent;")
-        note = QLabel(subtitle)
-        note.setStyleSheet("color: #b4b4b4; font-size: 11px; border: none;"
-                           " background: transparent;")
-        note.setWordWrap(True)
-        words.addWidget(name)
-        words.addWidget(note)
-        row.addLayout(words)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.key, self.payload)
-        super().mouseReleaseEvent(event)
-
-
-class StartCard(QFrame):
-    """A picture card for a recent file or an example."""
-
-    clicked = pyqtSignal(str, object)
-
-    def __init__(self, key, title, subtitle, pixmap, payload=None, parent=None):
-        super().__init__(parent)
-        self.key = key
-        self.payload = payload
-        self.setObjectName("startCard")
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet(
-            "QFrame#startCard { background: #3a3a3a; border: 1px solid #4d4d4d;"
-            " border-radius: 3px; }"
-            "QFrame#startCard:hover { background: #464646;"
-            " border-color: #7a7a7a; }")
-        self.setFixedWidth(134)
-        column = QVBoxLayout(self)
-        column.setContentsMargins(8, 8, 8, 6)
-        column.setSpacing(3)
-        picture = QLabel()
-        picture.setPixmap(pixmap)
-        picture.setFixedSize(pixmap.width(), pixmap.height())
-        picture.setStyleSheet("border: 1px solid #6f6f6f; background: #f4f4f4;")
-        column.addWidget(picture, alignment=Qt.AlignmentFlag.AlignHCenter)
-        name = QLabel(title)
-        name.setStyleSheet("color: #e8e8e8; font-size: 11px; border: none;"
-                           " background: transparent;")
-        name.setWordWrap(False)
-        name.setToolTip(title)
-        size = QLabel(subtitle)
-        size.setStyleSheet("color: #a8a8a8; font-size: 10px; border: none;"
-                           " background: transparent;")
-        column.addWidget(name)
-        column.addWidget(size)
-        column.addStretch()
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.key, self.payload)
-        super().mouseReleaseEvent(event)
 
 
 class StartPage3D(QWidget):
@@ -13823,144 +15063,10 @@ class StartPage3D(QWidget):
 # The numbers follow FreeCAD 1.1 and its "FreeCAD Dark" theme. FreeCAD draws
 # the picked tree row in a faint purple (its "TreeActiveColor"), and its
 # property view puts a thin line at the right and at the bottom of each cell.
-FREECAD_PANEL_BG = "#232629"
-FREECAD_PANEL_TEXT = "#dcdcdc"
-FREECAD_PANEL_DIM = "#7a7f84"
-FREECAD_PANEL_SELECT = "#a047ff"
-FREECAD_PANEL_SELECT_ALPHA = 53
-FREECAD_SECTION_BG = "#1b1e20"
-FREECAD_PROP_NAME = "#b9bdc1"
-FREECAD_PROP_VALUE = "#e9eaeb"
-FREECAD_GRID_LINE = "#2f3436"
-
-FREECAD_TREE_STYLE = (
-    "QTreeWidget { background: %(bg)s; color: %(text)s; border: none;"
-    " outline: 0px; }"
-    "QTreeWidget::branch { background: transparent; }"
-    "QTreeWidget::item { height: 20px; }"
-    % {"bg": FREECAD_PANEL_BG, "text": FREECAD_PANEL_TEXT})
-
-FREECAD_TABLE_STYLE = (
-    "QTableWidget { background: %(bg)s; color: %(text)s; border: none;"
-    " gridline-color: %(line)s; }"
-    "QHeaderView::section { background: #2b2e31; color: %(text)s;"
-    " border: none; border-right: 1px solid %(line)s;"
-    " border-bottom: 1px solid %(line)s; padding: 2px 4px; }"
-    % {"bg": FREECAD_PANEL_BG, "text": FREECAD_PANEL_TEXT,
-       "line": FREECAD_GRID_LINE})
-
 TREE_KIND_ICONS = {"box": "part_box", "cylinder": "part_cylinder",
                    "sphere": "part_sphere", "cone": "part_cone",
                    "torus": "part_torus", "sketch": "sketch",
                    "prism": "pad", "loose": "sketch"}
-
-
-class FreeCadTreeDelegate(QStyledItemDelegate):
-    """Draw a tree row the way FreeCAD's Model tree draws it."""
-
-    def paint(self, painter, option, index):
-        opt = QStyleOptionViewItem(option)
-        opt.state &= ~QStyle.StateFlag.State_HasFocus
-        painter.save()
-        painter.setClipRect(opt.rect)
-        selected = bool(opt.state & QStyle.StateFlag.State_Selected)
-        hovered = bool(opt.state & QStyle.StateFlag.State_MouseOver)
-        left = opt.rect.left() + 2
-        icon = index.data(Qt.ItemDataRole.DecorationRole)
-        has_icon = isinstance(icon, QIcon) and not icon.isNull()
-        if has_icon:
-            left += 19
-        font = QFont(opt.font)
-        painter.setFont(font)
-        metrics = QFontMetrics(font)
-        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        width = max(0, opt.rect.right() - left - 4)
-        text = metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, width)
-        if selected or hovered:
-            # FreeCAD marks the name with a soft block, not the whole row.
-            shade = QColor(FREECAD_PANEL_SELECT)
-            shade.setAlpha(FREECAD_PANEL_SELECT_ALPHA if selected else 26)
-            block = QRect(left - 3, opt.rect.top() + 1,
-                          min(opt.rect.width(),
-                              metrics.horizontalAdvance(text) + 10),
-                          opt.rect.height() - 2)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(shade)
-            painter.drawRoundedRect(block, 3, 3)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-        if has_icon:
-            icon.paint(painter, QRect(opt.rect.left() + 2, opt.rect.top() + 2,
-                                      16, 16))
-        colour = QColor(FREECAD_PANEL_TEXT)
-        brush = index.data(Qt.ItemDataRole.ForegroundRole)
-        if isinstance(brush, QBrush) and brush.color().isValid():
-            colour = brush.color()
-        if not (opt.state & QStyle.StateFlag.State_Enabled):
-            colour = QColor(FREECAD_PANEL_DIM)
-        painter.setPen(colour)
-        if width > 8:
-            painter.drawText(QRect(left, opt.rect.top(), width,
-                                   opt.rect.height()),
-                             Qt.AlignmentFlag.AlignVCenter |
-                             Qt.AlignmentFlag.AlignLeft, text)
-        painter.restore()
-
-    def sizeHint(self, option, index):
-        size = super().sizeHint(option, index)
-        return QSize(size.width(), max(20, size.height()))
-
-
-class FreeCadPropertyDelegate(QStyledItemDelegate):
-    """Draw the property table the way FreeCAD's property view draws it."""
-
-    def paint(self, painter, option, index):
-        opt = QStyleOptionViewItem(option)
-        opt.state &= ~QStyle.StateFlag.State_HasFocus
-        section = index.data(Qt.ItemDataRole.UserRole) == "section"
-        selected = bool(opt.state & QStyle.StateFlag.State_Selected) and not section
-        painter.save()
-        painter.setClipRect(opt.rect)
-        if section:
-            painter.fillRect(opt.rect, QColor(FREECAD_SECTION_BG))
-        elif selected:
-            painter.fillRect(opt.rect, QColor(FREECAD_PANEL_SELECT))
-        else:
-            painter.fillRect(opt.rect, QColor(FREECAD_PANEL_BG))
-        font = QFont(opt.font)
-        font.setBold(section)
-        painter.setFont(font)
-        if section:
-            colour = QColor("#e8e8e8")
-        elif selected and index.column() == 0:
-            colour = QColor("#ffffff")
-        elif index.column() == 0:
-            colour = QColor(FREECAD_PROP_NAME)
-        else:
-            colour = QColor(FREECAD_PROP_VALUE)
-        if not (opt.state & QStyle.StateFlag.State_Enabled) and not section:
-            colour = QColor(FREECAD_PANEL_DIM)
-        painter.setPen(colour)
-        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
-        inner = opt.rect.adjusted(4, 0, -4, 0)
-        if inner.width() > 8:
-            metrics = QFontMetrics(font)
-            text = metrics.elidedText(text, Qt.TextElideMode.ElideRight,
-                                      inner.width())
-            painter.drawText(inner,
-                             Qt.AlignmentFlag.AlignVCenter |
-                             Qt.AlignmentFlag.AlignLeft, text)
-        # FreeCAD draws a line at the right and under every cell.
-        painter.setPen(QPen(QColor(FREECAD_GRID_LINE)))
-        if index.column() == 1 or not section:
-            painter.drawLine(opt.rect.right(), opt.rect.top(),
-                             opt.rect.right(), opt.rect.bottom())
-        painter.drawLine(opt.rect.left(), opt.rect.bottom(),
-                         opt.rect.right(), opt.rect.bottom())
-        painter.restore()
-
-    def sizeHint(self, option, index):
-        size = super().sizeHint(option, index)
-        return QSize(size.width(), max(20, size.height() + 5))
 
 
 class ObjectEditor3D(QMainWindow):
@@ -16615,13 +17721,24 @@ class ObjectEditor3D(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         QApplication.processEvents()
         try:
-            result = subprocess.run(argv, capture_output=True, text=True,
-                                    timeout=280, creationflags=flags)
+            if omp_freecad_pool is not None:
+                # The kept-alive worker pays the FreeCAD start once, and falls
+                # back to the one-shot path when it cannot run.
+                result = omp_freecad_pool.run_freecad(command, script,
+                                                      timeout=280)
+            else:
+                result = subprocess.run(argv, capture_output=True, text=True,
+                                        timeout=280, creationflags=flags)
         except Exception as exc:
+            omp_support.log_error("Exact Solid", exc)
             self.info.setText("FreeCAD did not start: %s" % exc)
             return None
         finally:
             QApplication.restoreOverrideCursor()
+        if result.returncode < 0 and result.stderr:
+            omp_support.log_error("Exact Solid: %s" % result.stderr)
+            self.info.setText("FreeCAD did not start: %s" % result.stderr)
+            return None
         if not os.path.isfile(stl_path):
             lines = ((result.stdout or "") + (result.stderr or "")).strip().splitlines()
             tail = lines[-1] if lines else ""
@@ -16663,7 +17780,8 @@ class ObjectEditor3D(QMainWindow):
                 "Pad first, or hide the other holes and pads; a Pocket cannot stand alone.")
             return None
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save FreeCAD Document", "exact_model.FCStd",
+            self, "Save FreeCAD Document",
+            os.path.join(data_subfolder("exports"), "exact_model.FCStd"),
             "FreeCAD Document (*.FCStd)")
         if not path:
             return None
@@ -16671,20 +17789,32 @@ class ObjectEditor3D(QMainWindow):
             path += ".FCStd"
         folder = tempfile.mkdtemp(prefix="omp_freecad_doc_")
         script_path = os.path.join(folder, "make_doc.py")
+        doc_script = freecad_document_script(self.scene, path) or ""
         with open(script_path, "w", encoding="utf-8") as handle:
-            handle.write(freecad_document_script(self.scene, path) or "")
+            handle.write(doc_script)
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
         self.info.setText("FreeCAD is writing the document...")
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         QApplication.processEvents()
         try:
-            result = subprocess.run([command, script_path], capture_output=True,
-                                    text=True, timeout=280, creationflags=flags)
+            if omp_freecad_pool is not None:
+                result = omp_freecad_pool.run_freecad(command, doc_script,
+                                                      timeout=280)
+            else:
+                result = subprocess.run([command, script_path],
+                                        capture_output=True,
+                                        text=True, timeout=280,
+                                        creationflags=flags)
         except Exception as exc:
+            omp_support.log_error("Open in FreeCAD", exc)
             self.info.setText("FreeCAD did not start: %s" % exc)
             return None
         finally:
             QApplication.restoreOverrideCursor()
+        if result.returncode < 0 and result.stderr:
+            omp_support.log_error("Open in FreeCAD: %s" % result.stderr)
+            self.info.setText("FreeCAD did not start: %s" % result.stderr)
+            return None
         if not os.path.isfile(path):
             output = ((result.stdout or "") + (result.stderr or "")).strip()
             lines = output.splitlines()
@@ -17064,7 +18194,9 @@ class ObjectEditor3D(QMainWindow):
                 "A mesh cannot cut another shape. Mark a shape as A Hole to cut, "
                 "or use Combine to make a cut mesh first.")
         path, _ = QFileDialog.getSaveFileName(self, "Export STL Mesh",
-                                             "3d_object.stl", "STL Mesh (*.stl)")
+                                             os.path.join(data_subfolder("exports"),
+                                                          "3d_object.stl"),
+                                             "STL Mesh (*.stl)")
         if not path:
             return
         if not path.lower().endswith(".stl"):
@@ -17095,7 +18227,8 @@ class ObjectEditor3D(QMainWindow):
             self.app_ref.status_label.setText("Add a shape before you export.")
             return
         path, _ = QFileDialog.getSaveFileName(self, "Export OBJ Object",
-                                              "omnipixel-object.obj",
+                                              os.path.join(data_subfolder("exports"),
+                                                           "omnipixel-object.obj"),
                                               "Wavefront OBJ (*.obj)")
         if not path:
             return
@@ -17217,246 +18350,6 @@ def read_stl_triangles(path):
     return tris
 
 
-HELP_SECTIONS = [
-    ("Start here",
-     "Open a picture, then find your way around the window.",
-     [
-         ("Ctrl+O", "Open an image. Camera RAW files work too."),
-         ("Ctrl+N", "New blank canvas. Pick a size or a preset."),
-         ("Ctrl+Shift+O", "Import an image as a new layer on top of the stack."),
-         ("File &gt; Open Recent", "The last 8 files you opened."),
-         ("Tab", "Hide or show both side panels, for more room to paint."),
-         ("Ctrl+0", "Fit the whole picture on the screen."),
-         ("Status bar", "Shows the last action, and a hint for the active tool."),
-     ]),
-
-    ("Tools (28)",
-     "A letter key picks the tool. Smudge, Blur, Sharpen and Sponge have no "
-     "letter key; pick them in the Tools menu.",
-     [
-         ("V", "<b>Move</b> &mdash; Drag to shift the active layer, or the selected part of it."),
-         ("M", "<b>Marquee</b> &mdash; Drag a rectangular selection. Click once to clear it."),
-         ("Shift+M", "<b>Ellipse</b> &mdash; Drag an elliptical selection."),
-         ("L", "<b>Lasso</b> &mdash; Drag freehand to select a shape."),
-         ("W", "<b>Magic Wand</b> &mdash; Click to select an area of a similar color."),
-         ("P", "<b>Pen</b> &mdash; Click for a corner, drag for a curve. Click the first point to close."),
-         ("Shift+P", "<b>Freeform Pen</b> &mdash; Drag a freehand path. Its points stay editable."),
-         ("A", "<b>Path Select</b> &mdash; Move the points and handles of a path."),
-         ("C", "<b>Crop</b> &mdash; Drag a box, then press Enter or click Apply Crop."),
-         ("B", "<b>Brush</b> &mdash; Paint on the active layer, or on its mask."),
-         ("E", "<b>Eraser</b> &mdash; Erase pixels to clear."),
-         ("Shift+E", "<b>Magic Eraser</b> &mdash; Click to erase an area of a similar color."),
-         ("S", "<b>Clone</b> &mdash; Alt+Click to sample, then drag to copy that area."),
-         ("J", "<b>Heal</b> &mdash; Alt+Click a clean area, then paint over the flaw."),
-         ("Tools menu", "<b>Smudge</b> &mdash; Drag to pull pixels along."),
-         ("Tools menu", "<b>Blur</b> &mdash; Drag to soften pixels."),
-         ("Tools menu", "<b>Sharpen</b> &mdash; Drag to sharpen pixels."),
-         ("O", "<b>Dodge</b> &mdash; Lighten the area you paint."),
-         ("Shift+O", "<b>Burn</b> &mdash; Darken the area you paint."),
-         ("Tools menu", "<b>Sponge</b> &mdash; Drag to boost or lower the color saturation."),
-         ("T", "<b>Text</b> &mdash; Click the picture to add a text layer."),
-         ("I", "<b>Eyedropper</b> &mdash; Click to pick a color as the foreground."),
-         ("G", "<b>Bucket</b> &mdash; Click to flood fill an area of a similar color."),
-         ("Shift+G", "<b>Gradient</b> &mdash; Drag to fill from the foreground to the background color."),
-         ("N", "<b>Line</b> &mdash; Drag to draw a straight line."),
-         ("U", "<b>Rect</b> &mdash; Drag to draw a filled rectangle."),
-         ("Z", "<b>Zoom</b> &mdash; Click to zoom in. Alt+Click zooms out."),
-         ("H", "<b>Hand</b> &mdash; Drag to move the view. Space+drag does the same."),
-     ]),
-
-    ("Brush and paint",
-     "The brush panel sets how the paint looks and mixes.",
-     [
-         ("Presets", "Pencil, Hard Round, Airbrush, Marker, Calligraphy, Spray, "
-                     "Chalk, Watercolor, Soft Light and Eraser."),
-         ("Mode", "How the paint mixes with the layer: Normal, Multiply, Screen, "
-                  "Soft Light, Erase and more."),
-         ("Size", "The width of the tip, in pixels."),
-         ("Hardness", "A hard tip has a crisp edge. A soft tip fades out."),
-         ("Opacity", "The strength of one stroke."),
-         ("Spacing", "The gap between dabs. A small gap makes a smooth line."),
-         ("Scatter", "Spreads the dabs away from the stroke line."),
-         ("Roundness", "Makes an oval tip instead of a round one."),
-         ("Angle", "Turns that oval tip."),
-         ("Taper", "Fades the tip in at the start of a stroke."),
-         ("Use pen pressure", "Lets a drawing tablet change the size. A mouse has no pressure."),
-         ("Dual tip", "Adds a second, smaller tip beside the main tip."),
-         ("Save Preset", "Keeps all of these settings under your own name."),
-         ("[ and ]", "Brush size down and up by 5 pixels."),
-         ("Alt+Click", "Picks a color as the foreground. Works with most tools."),
-         ("Right-click", "A menu that follows the active tool."),
-     ]),
-
-    ("Pen and paths",
-     "A pen path stays editable. You can fill it, stroke it, or turn it into a selection.",
-     [
-         ("Click", "Adds a corner point."),
-         ("Drag", "Makes a smooth curve. The handles set the shape."),
-         ("Click the first point", "Closes the path."),
-         ("Click a path line", "Adds a point there."),
-         ("Double-click a point", "Switches it between a corner and a smooth curve."),
-         ("A", "Path Select moves points and handles. Delete removes the selected point."),
-         ("Pen Mode: Path", "Keeps the path open for more edits."),
-         ("Pen Mode: Shape", "Fills the path with the foreground color."),
-         ("Pen Mode: Selection", "Turns the path into a selection."),
-         ("Fill Path / Stroke Path", "Use the tool buttons at any time."),
-         ("Make Selection", "Turns the finished path into a selection."),
-         ("Enter", "Finishes the path you are drawing."),
-         ("Esc", "Cancels the path you are drawing. Finished paths stay."),
-         ("Ctrl+Z", "Undoes a path edit, step by step."),
-     ]),
-
-    ("Selections",
-     "A selection limits what an edit can change. Filters and fills apply only inside it.",
-     [
-         ("Ctrl+A", "Select the whole layer."),
-         ("Ctrl+D", "Deselect."),
-         ("Ctrl+Shift+I", "Invert the selection."),
-         ("Feather", "Softens the edge of the selection."),
-         ("Grow", "Makes the selection 4 pixels bigger."),
-         ("Select Subject", "Finds the subject and selects it. An AI-style cutout."),
-         ("Magic Cutout", "Removes the background behind the subject."),
-         ("Ctrl+C", "Copies the selection, or the whole layer when nothing is selected."),
-         ("Ctrl+V", "Pastes the copy as a new layer, in the same place."),
-         ("Ctrl+X", "Cuts the selection to a new layer above the active layer."),
-         ("Marquee click", "A click with the marquee or ellipse clears the selection."),
-         ("Alt+Backspace", "Fills the selection with the foreground color."),
-         ("Stroke Selection", "Draws a line around the selection."),
-         ("Content-Aware Fill", "Fills the selection with the colors around it."),
-     ]),
-
-    ("Layers, masks and styles",
-     "A picture is a stack of layers. The top layer covers the ones below it.",
-     [
-         ("Ctrl+Shift+N", "New empty layer."),
-         ("Ctrl+J", "Duplicate the active layer."),
-         ("Ctrl+E", "Merge the active layer down into the one below."),
-         ("Ctrl+] / Ctrl+[", "Move the layer up or down one place."),
-         ("Blend mode", "26 modes, such as Multiply, Screen, Overlay and Soft Light."),
-         ("Opacity", "How much of the layer below shows through."),
-         ("Add Mask", "Adds a mask from the selection, so the layer shows only inside it."),
-         ("Apply Mask", "Keeps the mask result, and drops the mask."),
-         ("Remove Mask", "Drops the mask and shows the whole layer again."),
-         ("Layer Style", "Adds a drop shadow, an outer glow or a stroke. The layer list shows fx."),
-         ("+ Group", "Makes a group. Group blend and opacity act on every layer in the group."),
-         ("Clip to layer below", "Keeps the layer inside the shape of the layer below."),
-         ("Toggle Layer Lock", "Stops edits on that layer."),
-         ("Flatten Image", "Merges all layers into one."),
-     ]),
-
-    ("Tone, color and detail",
-     "The tabs on the right panel change the active layer. The sliders do not "
-     "destroy pixels; you can set them back to zero.",
-     [
-         ("Tone tab", "Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Gamma, Clarity."),
-         ("Color tab", "Temperature, Tint, Hue Shift, Saturation, Vibrance, Lightness, Dehaze."),
-         ("Effects tab", "Sharpness, Noise Reduction, Micro De-Blur, Vignette, Film Grain, Posterize."),
-         ("Labs tab", "3D Relight with a light X and Y, and Style DNA from a reference picture."),
-         ("Check boxes", "Monochrome / B&amp;W, Invert Negative and Sepia Tone."),
-         ("Ctrl+Shift+L", "Auto Tone. Auto Contrast and Auto Color are in the same menu."),
-         ("Ctrl+U", "Hue / Saturation."),
-         ("Ctrl+B", "Color Balance."),
-         ("Ctrl+L", "Levels."),
-         ("Ctrl+Shift+U", "Desaturate."),
-         ("Ctrl+I", "Invert the colors."),
-         ("Image menu", "Brightness / Contrast, Posterize, Threshold and Sepia."),
-     ]),
-
-    ("Filters",
-     "A filter changes the pixels of the active layer. Inside a selection, it changes only that part.",
-     [
-         ("Blur", "Gaussian Blur, Box Blur, Motion Blur and Radial / Zoom Blur."),
-         ("Sharpen", "Unsharp Mask, Sharpen, High Pass and Edge Enhance."),
-         ("Noise", "Add Noise, Median, Reduce Noise and Film Grain."),
-         ("Distort", "Ripple, Twirl and Pixelate / Mosaic."),
-         ("Stylize", "Oil Paint, Cartoon, Pencil Sketch, Emboss, Find Edges and Soft Glow."),
-         ("Vignette", "Darkens or lightens the edges of the picture."),
-         ("Preview", "Each filter window shows the result as you move the slider."),
-     ]),
-
-    ("Text",
-     "Text stays as text. You can change the words at any time.",
-     [
-         ("T", "Click the picture and type. The text goes on its own layer."),
-         ("Layer &gt; Edit Text", "Changes the words, size, color and place of a text layer."),
-     ]),
-
-    ("Files, save and export",
-     "A project keeps every layer. An export makes one flat picture.",
-     [
-         ("Ctrl+S", "Saves an .omp project with all layers, masks and styles."),
-         ("Ctrl+Alt+O", "Opens an .omp project."),
-         ("Ctrl+Shift+E", "Exports a flat picture as PNG, JPEG, WebP and more."),
-         ("Ctrl+Shift+S", "Exports all layers as a layered PSD that other editors can open."),
-         ("Ctrl+O", "Opens a PSD and keeps its layers, names and blend modes."),
-         ("Ctrl+Shift+C", "Image Converter: changes the file type of one or many files."),
-         ("Ctrl+Alt+B", "Batch Process: runs one edit on a whole folder."),
-         ("Export Maps", "Normal map and height map PNG files for 3D work."),
-         ("Autosave", "The editor writes a recovery copy every 2 minutes."),
-         ("Ctrl+Q", "Quit. Open tabs ask before they close."),
-     ]),
-
-    ("View, zoom and guides",
-     "Move the picture without moving the pixels.",
-     [
-         ("Space+drag", "Moves the view."),
-         ("Mouse wheel", "Zooms at the mouse point."),
-         ("Ctrl+wheel", "Turns the view."),
-         ("Ctrl+0 / Ctrl+1", "Fit on screen, or show at 100 percent."),
-         ("Ctrl++ / Ctrl+-", "Zoom in and out."),
-         ("Ctrl+, / Ctrl+.", "Turn the view left and right by 15 degrees."),
-         ("Ctrl+\\", "Before and after split view."),
-         ("Rulers", "The top and left rulers show pixels. Drag from a ruler to add a guide."),
-         ("View menu", "Shows or hides the rulers, the guides and the checker for clear pixels, "
-                       "and clears all guides."),
-         ("Tab", "Hides both side panels."),
-     ]),
-
-    ("Convert, video and animation",
-     "The Convert menu holds the tools that work on whole files.",
-     [
-         ("Image Converter", "PNG, JPEG, WebP, TIFF, BMP, GIF, ICO, TGA, PPM or PDF."),
-         ("Audio Converter", "MP3, WAV, FLAC, OGG, Opus, M4A, ALAC, AIFF, WMA or AC3. "
-                             "It also cuts the file, changes the speed, the level, "
-                             "the fades, the tone, the channels and the tags. "
-                             "Ctrl+Shift+A."),
-         ("Image to 3D Object", "Builds a simple 3D object from the light and dark of the picture."),
-         ("Video Style Converter", "Applies a look to a video and writes a new file."),
-         ("Video Mode", "Opens a video as frames you can edit."),
-         ("Animation", "Opens an animation, or makes a new one."),
-         ("Ctrl+Shift+B", "Remove Background: cuts out the subject, a background color, "
-                          "or the selection. The background goes clear."),
-     ]),
-
-    ("Automation and the workspace",
-     "Repeat an edit, or make the window fit the way you work.",
-     [
-         ("Ctrl+Alt+A", "Actions: records your edits, then plays them again."),
-         ("Check for Updates", "Asks GitHub for a newer version, then downloads and installs it."),
-         ("Check at Start", "Turns the update check at start on or off. The app keeps the choice."),
-         ("Ctrl+Z / Ctrl+Shift+Z", "Undo and redo. Ctrl+Y also redoes."),
-         ("Ctrl+T", "Free Transform on the active layer."),
-         ("Arrange Tools", "Sets the tool order, or hides the tools you do not use."),
-         ("Put the Tool Panel", "Left, right, bottom, or in a floating window."),
-         ("Reset Tool Layout", "Goes back to the default tools."),
-         ("New Project Tab", "A second picture in the same window. Copy and paste works between tabs."),
-         ("Ctrl+Alt+I / Ctrl+Alt+C", "Image Size and Canvas Size."),
-         ("Speed and Memory", "View > Speed and Memory picks Fast, Balanced or Best quality for the preview. On first start the app picks a fit for the computer: Fast on a small one. Fast uses less memory, Best quality uses more. Image maths gets every CPU core, and the graphics card through OpenCL when the driver has it. The optional PyTorch library lets a graphics card that PyTorch supports do the tone and colour steps; install it with: pip install torch"),
-         ("Mode menu", "Animation, Video Mode and the 3D Object Editor live in the Mode menu."),
-         ("3D Object Editor", "Mode menu. A new tab for 3D shapes, holes and STL or OBJ export."),
-         ("3D Assemblies", "Ctrl+click the shapes in OBJECTS, press Group and type a name. The group row moves every shape with X, Y and Z. Show Group hides or shows the body. Groups save in the project."),
-         ("Open a 3D File", "File > Open 3D Object opens an STL or OBJ in the 3D editor. An STL or OBJ picked in Open Image opens there too."),
-         ("Export OBJ", "The 3D editor has Export OBJ below Export STL. Holes are cut in both files."),
-         ("Sketch Constraints", "Sketch edges stay horizontal and vertical. Square keeps the sides equal. A polygon keeps equal sides and equal angles. Width, Height and Extrude are the dimension numbers."),
-         ("Move and Resize in 3D", "Drag a shape with the left mouse button to move it. Drag the green square at the corner to make it bigger or smaller. Pick the axis in Resize to change one size only. A whole group moves, turns and resizes together."),
-         ("Combine Shapes in 3D", "Pick a solid shape and a shape marked A Hole, then press Combine. The hole cuts the solid, and the new shape replaces both. The new shape is a mesh of small steps. Undo brings the old shapes back."),
-         ("Turn a 3D Group", "Pick the group row, then set RX, RY or RZ. The body turns around its middle, every shape keeps its place in the body, and the base stays on its height."),
-         ("Keep the Base on the Plane", "Turning a body or resizing a shape on Z keeps the lowest point at the height it had, so nothing sinks under the work plane."),
-         ("3D Position Z", "Z is the height of the bottom of the shape above the work plane. Z = 0 stands the shape on the plane. X = 0 and Y = 0 are the middle of the plane."),
-     ]),
-]
-
-
 class PerformanceDialog(QDialog):
     """Pick how much memory and computer power the preview may use."""
 
@@ -17491,22 +18384,17 @@ class PerformanceDialog(QDialog):
         layout.addWidget(box)
         card_box = QGroupBox("Graphics card")
         card_column = QVBoxLayout(card_box)
-        if GPU_INFO["torch"] is None:
-            card_text = ("PyTorch is not installed, so the CPU does all the work. "
-                         "Install it with: pip install torch")
-        elif GPU_INFO["ready"]:
-            card_text = (f"Card: {GPU_INFO['name']} (PyTorch "
-                         f"{GPU_INFO['version']}).")
-        else:
-            card_text = (f"PyTorch {GPU_INFO['version']} found no graphics card "
-                         "it can use, so the CPU does all the work.")
-        card_label = QLabel(card_text)
+        card_label = QLabel("Picture work: " + picture_work_text())
         card_label.setWordWrap(True)
         card_column.addWidget(card_label)
-        self.gpu_check = QCheckBox("Use the graphics card for the tone and colour steps")
-        self.gpu_check.setChecked(bool(GPU_COLOUR_ON["on"]))
-        self.gpu_check.setEnabled(bool(GPU_INFO["ready"]))
-        card_column.addWidget(self.gpu_check)
+        summary = QLabel(hardware_summary())
+        summary.setWordWrap(True)
+        card_column.addWidget(summary)
+        hint = QLabel("Change what makes your video files and what does the picture "
+                      "work in View > Encoding and Rendering.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #a1a1aa;")
+        card_column.addWidget(hint)
         layout.addWidget(card_box)
         note = QLabel("Fast uses less memory and is best on a big picture or a small "
                       "computer. Best quality uses more memory and shows a sharper "
@@ -17526,118 +18414,199 @@ class PerformanceDialog(QDialog):
                 return str(radio.property("mode"))
         return DEFAULT_PERFORMANCE
 
-    def gpu_wanted(self):
-        return bool(self.gpu_check.isChecked() and GPU_INFO["ready"])
 
 
-class HelpGuideDialog(QDialog):
-    """A wide, scrollable guide with a filter box.
 
-    The height follows the free space on the screen, so the window never runs
-    past the bottom edge.
-    """
+class HardwareDialog(QDialog):
+    """Pick what makes the video files and what does the picture work."""
 
-    def __init__(self, app_ref):
-        super().__init__(app_ref)
-        self.setWindowTitle("Shortcuts & Tool Guide")
-        self.setModal(True)
-        self.setMinimumSize(720, 430)
-        self._fit_to_screen()
-
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Encoding and Rendering")
+        self.setMinimumWidth(560)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(9)
 
-        title = QLabel("Shortcuts & Tool Guide")
-        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        title = QLabel("Choose what this computer uses for the video files and for "
+                       "the picture work.")
+        title.setWordWrap(True)
         layout.addWidget(title)
 
-        sub = QLabel("Every tool, key and feature, grouped by the job you want to do. "
-                     "Type in the box to find one.")
-        sub.setWordWrap(True)
-        sub.setStyleSheet("color: #a1a1aa;")
-        layout.addWidget(sub)
+        self.chk_no_accel = QCheckBox("Turn off hardware acceleration")
+        self.chk_no_accel.setToolTip(
+            "Tick this to make the video files and the picture work on the CPU. "
+            "Tick it when a graphics card driver causes a fault or a black "
+            "picture.")
+        layout.addWidget(self.chk_no_accel)
 
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Find a tool, a key or a feature...")
-        self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self._render)
-        layout.addWidget(self.search)
+        self.lbl_found = QLabel(self._found_text())
+        self.lbl_found.setWordWrap(True)
+        layout.addWidget(self.lbl_found)
 
-        self.view = QTextBrowser()
-        self.view.setOpenLinks(False)
-        self.view.setStyleSheet("QTextBrowser { border: 1px solid #3f3f46; "
-                                "border-radius: 6px; padding: 6px; }")
-        palette = self.view.palette()
-        palette.setColor(QPalette.ColorRole.Base, QColor("#1f1f23"))
-        palette.setColor(QPalette.ColorRole.Text, QColor("#f4f4f5"))
-        self.view.setPalette(palette)
-        self.view.document().setDefaultFont(QFont("Segoe UI", 10))
-        layout.addWidget(self.view, 1)
+        enc_box = QGroupBox("Video files (encoding)")
+        enc_column = QVBoxLayout(enc_box)
+        self.combo_encoder = QComboBox()
+        enc_column.addWidget(self.combo_encoder)
+        self.lbl_encoder = QLabel("")
+        self.lbl_encoder.setWordWrap(True)
+        self.lbl_encoder.setStyleSheet("color: #a1a1aa;")
+        enc_column.addWidget(self.lbl_encoder)
+        layout.addWidget(enc_box)
+        self.enc_box = enc_box
 
-        row = QHBoxLayout()
-        self.count = QLabel("")
-        self.count.setStyleSheet("color: #a1a1aa;")
-        row.addWidget(self.count)
-        row.addStretch()
-        close_btn = QPushButton("Close")
-        close_btn.setObjectName("primary")
-        close_btn.clicked.connect(self.accept)
-        row.addWidget(close_btn)
-        layout.addLayout(row)
+        render_box = QGroupBox("Picture work (rendering)")
+        render_column = QVBoxLayout(render_box)
+        self.render_buttons = []
+        group = QButtonGroup(self)
+        for label, key in (
+                ("Automatic - the card for big pictures, the CPU for small ones",
+                 "auto"),
+                ("Graphics card for every picture (uses more memory)", "gpu"),
+                ("CPU only", "cpu")):
+            radio = QRadioButton(label)
+            radio.setProperty("mode", key)
+            if key == "gpu" and not card_ready():
+                radio.setEnabled(False)
+            group.addButton(radio)
+            render_column.addWidget(radio)
+            self.render_buttons.append(radio)
+        current = GPU_RENDER_MODE.get("mode", "auto")
+        chosen = False
+        for radio in self.render_buttons:
+            if radio.property("mode") == current and radio.isEnabled():
+                radio.setChecked(True)
+                chosen = True
+        if not chosen:
+            self.render_buttons[0].setChecked(True)
+        self.lbl_torch = QLabel(self._torch_text())
+        self.lbl_torch.setWordWrap(True)
+        self.lbl_torch.setStyleSheet("color: #a1a1aa;")
+        render_column.addWidget(self.lbl_torch)
+        layout.addWidget(render_box)
+        self.render_box = render_box
 
-        self._render()
-        self.search.setFocus()
+        card_box = QGroupBox("Cards on this computer")
+        card_column = QVBoxLayout(card_box)
+        self.lbl_cards = QLabel(card_report())
+        self.lbl_cards.setWordWrap(True)
+        self.lbl_cards.setStyleSheet("color: #a1a1aa;")
+        card_column.addWidget(self.lbl_cards)
+        layout.addWidget(card_box)
 
-    def _fit_to_screen(self):
-        """Pick a size that fits the screen, with room to spare."""
-        width, height = 1140, 840
-        screen = QApplication.primaryScreen()
-        if screen is not None:
-            area = screen.availableGeometry()
-            width = max(720, min(width, area.width() - 70))
-            height = max(430, min(height, area.height() - 80))
-        self.resize(width, height)
+        buttons = QHBoxLayout()
+        self.btn_test = QPushButton("Test Again")
+        self.btn_test.setToolTip("Ask the graphics card again, for example after a "
+                                 "driver update")
+        self.btn_test.clicked.connect(self._test_again)
+        buttons.addWidget(self.btn_test)
+        buttons.addStretch()
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                               QDialogButtonBox.StandardButton.Cancel)
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        buttons.addWidget(box)
+        layout.addLayout(buttons)
+        self._fill_encoders()
+        already_off = (str(VIDEO_ENCODER_CHOICE.get("name") or "auto") == "cpu"
+                       and str(GPU_RENDER_MODE.get("mode") or "auto") == "cpu")
+        self.chk_no_accel.setChecked(already_off)
+        self.chk_no_accel.toggled.connect(self._accel_toggled)
+        self._accel_toggled(already_off)
 
-    def _render(self, *_args):
-        query = self.search.text().strip().lower()
-        parts = [
-            "<html><body>",
-            "<p style='color:#a1a1aa; margin:0;'>OmniPixel Studio &mdash; 28 tools, "
-            "26 blend modes, masks, layer styles, adjustments, filters, pen paths "
-            "and PSD export.</p>",
-        ]
-        shown = 0
-        for title, intro, rows in HELP_SECTIONS:
-            hits = rows
-            if query:
-                hits = [r for r in rows
-                        if query in r[0].lower() or query in r[1].lower()]
-                if not hits and (query in title.lower() or query in intro.lower()):
-                    hits = rows
-                if not hits:
-                    continue
-            shown += len(hits)
-            parts.append("<h2 style='color:#60a5fa; font-size:13pt; "
-                         f"margin:15px 0 2px 0;'>{title}</h2>")
-            if intro:
-                parts.append(f"<p style='color:#d4d4d8; margin:0 0 6px 0;'>{intro}</p>")
-            parts.append("<table width='100%' cellspacing='0' cellpadding='4' border='0'>")
-            for keys, text in hits:
-                parts.append("<tr><td width='160' valign='top' "
-                             "style='color:#fbbf24; font-weight:bold;'>"
-                             f"{keys}</td><td valign='top'>{text}</td></tr>")
-            parts.append("</table>")
-        if shown == 0:
-            parts.append("<p style='color:#fca5a5; margin-top:16px;'>No match. "
-                         "Try a shorter word, such as brush, mask or zoom.</p>")
-            self.count.setText("No match")
-        elif query:
-            self.count.setText(f"{shown} entries match")
-        else:
-            self.count.setText(f"{shown} entries")
-        parts.append("</body></html>")
-        self.view.setHtml("".join(parts))
+    def _accel_toggled(self, off):
+        """Grey the two boxes while hardware acceleration is off."""
+        self.enc_box.setEnabled(not off)
+        self.render_box.setEnabled(not off)
+
+    def accel_off(self):
+        """True when the box to turn off hardware acceleration is ticked."""
+        return bool(self.chk_no_accel.isChecked())
+
+    def _fill_encoders(self):
+        """List the encoder choices the test says this computer has."""
+        results = HARDWARE_RESULTS.get("encoders") or {}
+        keep = self.combo_encoder.currentData() or VIDEO_ENCODER_CHOICE.get("name")
+        self.combo_encoder.clear()
+        self.combo_encoder.addItem("Automatic - the best this computer can do", "auto")
+        for name, label in VIDEO_GPU_CANDIDATES:
+            if results.get(name):
+                self.combo_encoder.addItem(label, name)
+        self.combo_encoder.addItem("CPU only (libx264)", "cpu")
+        index = self.combo_encoder.findData(str(keep or "auto"))
+        self.combo_encoder.setCurrentIndex(max(0, index))
+        self.lbl_encoder.setText(self._choice_text())
+
+    def _choice_text(self):
+        choice = str(self.combo_encoder.currentData() or "auto")
+        if choice == "auto":
+            return ("The first card that answers makes the files. The CPU takes over "
+                    "when no card answers.")
+        if choice == "cpu":
+            return "The CPU always works, and needs no graphics card."
+        return "The app uses this card when it answers, and the CPU when it does not."
+
+    @staticmethod
+    def _found_text():
+        """What the test said about each card on this computer."""
+        if not find_ffmpeg():
+            return ("ffmpeg is missing, so the CPU makes video files. Install it "
+                    "with: pip install imageio-ffmpeg")
+        results = HARDWARE_RESULTS.get("encoders") or {}
+        if not results:
+            return "The card test has not run yet. Press Test Again."
+        works, silent = [], []
+        for name, label in VIDEO_GPU_CANDIDATES:
+            if name not in results:
+                continue
+            (works if results[name] else silent).append(label)
+        text = ("This computer: " + ", ".join(works) + " works." if works
+                else "No graphics card answered.")
+        if silent:
+            text += " " + ", ".join(silent) + " did not answer."
+        return text
+
+    @staticmethod
+    def _torch_text():
+        """What the picture work can use right now."""
+        return "Picture work: " + picture_work_text()
+
+    def _test_again(self):
+        """Ask every card encoder again and show the new answers."""
+        if not find_ffmpeg():
+            self.lbl_found.setText(self._found_text())
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            test_card_encoders(again=True)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._fill_encoders()
+        self.lbl_found.setText(self._found_text())
+
+    def render_mode(self):
+        for radio in self.render_buttons:
+            if radio.isChecked():
+                return str(radio.property("mode"))
+        return "auto"
+
+    def apply(self):
+        """Keep the two choices and use them at once."""
+        if self.accel_off():
+            # One tick sends both the video files and the picture work to the CPU.
+            VIDEO_ENCODER_CHOICE["name"] = "cpu"
+            VIDEO_GPU_ON["on"] = False
+            VIDEO_GPU_INFO["checked"] = False
+            GPU_RENDER_MODE["mode"] = "cpu"
+            GPU_COLOUR_ON["on"] = False
+            find_video_encoder()
+            return
+        VIDEO_ENCODER_CHOICE["name"] = str(self.combo_encoder.currentData() or "auto")
+        VIDEO_GPU_ON["on"] = VIDEO_ENCODER_CHOICE["name"] != "cpu"
+        VIDEO_GPU_INFO["checked"] = False
+        mode = self.render_mode()
+        GPU_RENDER_MODE["mode"] = mode
+        GPU_COLOUR_ON["on"] = mode != "cpu"
+        find_video_encoder()
 
 
 OBJECT_HEIGHT_SOURCES = [
@@ -18191,6 +19160,7 @@ class DocumentState:
         self.fit_mode = True
         self.pan = QPointF(0.0, 0.0)
         self.rotation = 0.0
+        self.pixel_grid = False
         self.frame_mode = None
         self.frame_items = []
         self.video_index = 0
@@ -18206,6 +19176,8 @@ class DocumentState:
         self.kind = "image"
         self.scene = None
         self.audio = None
+        self.video_project = None
+        self.video_playhead = 0
         self.timeline = AnimationTimeline()
 
     def title(self):
@@ -18245,10 +19217,8 @@ class LayerListWidget(QListWidget):
 # Audio editor
 # ---------------------------------------------------------------------------
 AUDIO_OPEN_FILTER = ("Sound files (*.wav *.mp3 *.flac *.ogg *.opus *.m4a *.aac "
-                     "*.aiff *.aif *.wma *.mp4 *.mov *.mkv *.webm);;All Files (*)")
-AUDIO_SAVE_TYPES = (("WAV (no compression)", ".wav"), ("MP3", ".mp3"),
-                    ("FLAC (lossless)", ".flac"), ("OGG Vorbis", ".ogg"),
-                    ("M4A (AAC)", ".m4a"))
+                     "*.aiff *.aif *.wma *.mp4 *.mov *.mkv *.webm "
+                     "*.mod *.xm *.it);;All Files (*)")
 _AUDIO_CLIP = {"data": None, "rate": 44100}
 
 
@@ -18290,18 +19260,28 @@ def _read_wav(path):
     return np.ascontiguousarray(data, dtype=np.float32), int(rate)
 
 
-def write_wav(path, data, rate):
-    """Write samples as a 16 bit PCM wave file."""
+def write_wav(path, data, rate, bit_depth=16):
+    """Write samples as a PCM wave file. 16 bit by default, 24 bit on request."""
     import wave
     data = np.asarray(data, dtype=np.float32)
     if data.ndim == 1:
         data = data[:, None]
-    pcm = (np.clip(data, -1.0, 1.0) * 32767.0).astype("<i2")
+    depth = 24 if int(bit_depth) == 24 else 16
     with wave.open(path, "wb") as handle:
         handle.setnchannels(max(1, int(data.shape[1])))
-        handle.setsampwidth(2)
+        handle.setsampwidth(3 if depth == 24 else 2)
         handle.setframerate(max(1, int(rate)))
-        handle.writeframes(pcm.tobytes())
+        if depth == 24:
+            values = np.clip(data, -1.0, 1.0) * 8388607.0
+            flat = np.round(values).astype(np.int32).reshape(-1)
+            raw = np.empty(flat.size * 3, dtype=np.uint8)
+            raw[0::3] = (flat & 0xFF).astype(np.uint8)
+            raw[1::3] = ((flat >> 8) & 0xFF).astype(np.uint8)
+            raw[2::3] = ((flat >> 16) & 0xFF).astype(np.uint8)
+            handle.writeframes(raw.tobytes())
+        else:
+            pcm = (np.clip(data, -1.0, 1.0) * 32767.0).astype("<i2")
+            handle.writeframes(pcm.tobytes())
 
 
 def read_audio_file(path):
@@ -18313,7 +19293,7 @@ def read_audio_file(path):
         try:
             run = subprocess.run(
                 [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-                 "-i", path, "-vn", "-acodec", "pcm_s16le", out],
+                 "-i", path, "-vn", "-acodec", "pcm_s24le", out],
                 capture_output=True, text=True, timeout=3600)
             if run.returncode == 0 and os.path.isfile(out):
                 return _read_wav(out)
@@ -18324,26 +19304,22 @@ def read_audio_file(path):
     return _read_wav(path)
 
 
-def export_audio_file(path, data, rate):
-    """Write the samples to a file. Non-wave types go through ffmpeg."""
-    ffmpeg = find_ffmpeg()
-    ext = os.path.splitext(path)[1].lower()
-    if not ffmpeg or ext == ".wav":
-        write_wav(path, data, rate)
-        return
-    temp_dir = tempfile.mkdtemp(prefix="omnipixel_export_")
-    source = os.path.join(temp_dir, "source.wav")
-    try:
-        write_wav(source, data, rate)
-        run = subprocess.run(
-            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-             "-i", source, "-vn", "-b:a", "192k", path],
-            capture_output=True, text=True, timeout=3600)
-        if run.returncode != 0:
-            lines = [line for line in (run.stderr or "").splitlines() if line.strip()]
-            raise RuntimeError(lines[-1] if lines else "ffmpeg could not write this file")
-    finally:
-        shutil.rmtree(temp_dir, ignore_errors=True)
+def read_any_audio(path):
+    """Read a sound file, or a tracker module, or the sound of a video."""
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext in audio_formats.TRACKER_EXTS:
+        return audio_formats.read_tracker(path)
+    return read_audio_file(path)
+
+
+def export_audio_file(path, data, rate, bit_depth=16, bitrate="192k",
+                      kind=None, tags=None, cover=None, chapters=None,
+                      title=""):
+    """Write the samples to a file, with tags, a cover and chapters."""
+    return audio_formats.export_audio(
+        path, data, rate, kind=kind, bit_depth=bit_depth, bitrate=bitrate,
+        tags=tags, cover=cover, chapters=chapters, ffmpeg=find_ffmpeg(),
+        title=title)
 
 
 def audio_gain(data, db):
@@ -18476,10 +19452,538 @@ def audio_change_speed(data, factor):
     return out
 
 
+# --- sound analysis: key, tempo and chords -------------------------------
+NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A",
+              "A#", "B"]
+KEY_PROFILES = {
+    "major": (6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66,
+              2.29, 2.88),
+    "minor": (6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69,
+              3.34, 3.17),
+}
+CHORDS_BY_BAR = {"maj": (0, 4, 7), "min": (0, 3, 7), "dim": (0, 3, 6),
+                 "sus4": (0, 5, 7)}
+CHORD_SUFFIXES = {"maj": "", "min": "m", "dim": "°", "sus4": "sus4"}
+
+
+def audio_chroma(data, rate, start=0, end=None):
+    """How strong each pitch class (C to B) is in a part of a sound."""
+    samples = np.asarray(data, dtype=np.float32)
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1)
+    start = max(0, int(start))
+    end = len(samples) if end is None else min(len(samples), int(end))
+    part = samples[start:end]
+    chroma = np.zeros(12, dtype=np.float64)
+    if len(part) < 64:
+        return chroma
+    size = 4096
+    if len(part) < size:
+        part = np.pad(part, (0, size - len(part)))
+    window = np.hanning(size)
+    freqs = np.fft.rfftfreq(size, 1.0 / max(1, int(rate)))
+    band = (freqs >= 55.0) & (freqs <= 2000.0)
+    if not np.any(band):
+        return chroma
+    pcs = np.round(12.0 * np.log2(freqs[band] / 440.0) + 69.0).astype(int) % 12
+    hop = size // 2
+    for offset in range(0, len(part) - size + 1, hop):
+        piece = part[offset:offset + size] * window
+        if not np.any(piece):
+            continue
+        power = np.abs(np.fft.rfft(piece))[band]
+        chroma += np.bincount(pcs, weights=power, minlength=12)
+    return chroma
+
+
+def _key_chroma(data, rate, start=0, end=None, frame=8192, lo=55.0, hi=700.0):
+    """Pitch-class strength from the chord range of a sound."""
+    mono = np.asarray(data, dtype=np.float32)
+    if mono.ndim > 1:
+        mono = mono.mean(axis=1)
+    first = max(0, int(start))
+    last = len(mono) if end is None else min(len(mono), int(end))
+    part = mono[first:last]
+    chroma = np.zeros(12, dtype=np.float64)
+    if len(part) < 64:
+        return chroma
+    frame = max(64, min(frame, len(part)))
+    hop = max(1, frame // 2)
+    window = np.hanning(frame)
+    freqs = np.fft.rfftfreq(frame, 1.0 / max(1, int(rate)))
+    idx = np.where((freqs >= lo) & (freqs <= hi))[0]
+    if not len(idx):
+        return chroma
+    pcs = np.round(12.0 * np.log2(freqs[idx] / 440.0) + 69.0).astype(int) % 12
+    for offset in range(0, len(part) - frame + 1, hop):
+        piece = part[offset:offset + frame] * window
+        mag = np.abs(np.fft.rfft(piece))[idx]
+        chroma += np.bincount(pcs, weights=mag, minlength=12)
+    return chroma
+
+
+def _key_profile_scores(chroma):
+    """Every key (root, mode) with its pitch-class profile score."""
+    scores = []
+    for root in range(12):
+        for mode, profile in KEY_PROFILES.items():
+            shifted = np.roll(np.asarray(profile, np.float64), root)
+            score = float(np.corrcoef(chroma, shifted)[0, 1])
+            scores.append((score, root, mode))
+    scores.sort(key=lambda item: -item[0])
+    return scores
+
+
+def _relative_key(root, mode):
+    """The relative key: the other key that uses the same notes."""
+    if mode == "major":
+        return (root + 9) % 12, "minor"
+    return (root + 3) % 12, "major"
+
+
+def _triad_fit(chroma, root, mode):
+    """How well the tonic chord of a key fits a chroma vector."""
+    norm = float(np.linalg.norm(chroma))
+    if norm <= 1e-9:
+        return 0.0
+    third = 4 if mode == "major" else 3
+    weights = {root % 12: 1.0, (root + third) % 12: 1.0,
+               (root + 7) % 12: 0.8}
+    total = sum(weight * float(chroma[pc]) for pc, weight in weights.items())
+    return total / norm
+
+
+def detect_key(chroma=None, early=None, bars=0, first=None, bass=None,
+               scores=None):
+    """The key of a sound: (root pitch class, mode).
+
+    A pitch-class profile gives the best key. A key and its relative key
+    (C major and A minor, for example) use the same notes, so the bass
+    decides: it plays the roots of the chords, and the root of a key is its
+    tonic. When the bass gives no answer, the first bars decide: when their
+    tonic chord clearly fits the relative key better, the relative key is
+    the answer.
+    """
+    if scores is None:
+        chroma = np.asarray(chroma, dtype=np.float64)
+        if not np.any(chroma):
+            return 0, "major"
+        scores = _key_profile_scores(chroma)
+    if not scores:
+        return 0, "major"
+    _score, root, mode = scores[0]
+    rel_root, rel_mode = _relative_key(root, mode)
+    if bass is not None:
+        bass = np.asarray(bass, dtype=np.float64)
+        if np.any(bass):
+            fit_top = _triad_fit(bass, root, mode)
+            fit_rel = _triad_fit(bass, rel_root, rel_mode)
+            if fit_top > 0 and fit_rel > 1.1 * fit_top:
+                return rel_root, rel_mode
+            if fit_top > 0 or fit_rel > 0:
+                return root, mode
+    if early is not None and bars > 0:
+        fit_top = _triad_fit(early, root, mode)
+        fit_rel = _triad_fit(early, rel_root, rel_mode)
+        switch = fit_top > 0 and fit_rel > 1.2 * fit_top
+        if not switch and first is not None and fit_top > 0:
+            # The first bar alone can show the tonic chord better than the
+            # two-bar average, when the second bar moves to another chord.
+            first_top = _triad_fit(first, root, mode)
+            first_rel = _triad_fit(first, rel_root, rel_mode)
+            switch = first_rel > first_top and fit_rel > 1.1 * fit_top
+        if switch:
+            return rel_root, rel_mode
+    return root, mode
+
+
+def _onset_flux(data, rate, frame=2048, hop=256):
+    """How much the loudness of each pitch band grows, frame by frame."""
+    mono = np.asarray(data, dtype=np.float32)
+    if mono.ndim > 1:
+        mono = mono.mean(axis=1)
+    frame = max(64, min(frame, len(mono)))
+    hop = max(1, min(hop, max(1, frame // 2)))
+    if len(mono) < frame:
+        return np.zeros(1), float(max(1, int(rate))) / hop
+    window = np.hanning(frame).astype(np.float32)
+    freqs = np.fft.rfftfreq(frame, 1.0 / max(1, int(rate)))
+    edges = np.geomspace(40.0, 12000.0, 31)
+    bands = []
+    for low, high in zip(edges[:-1], edges[1:]):
+        idx = np.where((freqs >= low) & (freqs < high))[0]
+        if len(idx):
+            bands.append(idx)
+    if not bands:
+        return np.zeros(1), float(max(1, int(rate))) / hop
+    starts = np.arange(0, len(mono) - frame + 1, hop)
+    loud = np.empty((len(starts), len(bands)), dtype=np.float32)
+    for i, offset in enumerate(starts):
+        piece = mono[offset:offset + frame] * window
+        spectrum = np.abs(np.fft.rfft(piece))
+        for b, idx in enumerate(bands):
+            loud[i, b] = float(np.sqrt(np.mean(spectrum[idx] ** 2)))
+    feat = np.log1p(50.0 * loud)
+    flux = np.maximum(0.0, np.diff(feat, axis=0)).sum(axis=1)
+    return flux, float(max(1, int(rate))) / hop
+
+
+def _autocorr(x):
+    """How much a curve agrees with a later copy of itself, for each lag."""
+    x = np.asarray(x, dtype=np.float64)
+    x = x - x.mean()
+    n = len(x)
+    if n < 4:
+        return np.zeros(max(1, n))
+    size = 1 << (2 * n - 1).bit_length()
+    spectrum = np.fft.rfft(x, size)
+    out = np.fft.irfft(spectrum * np.conj(spectrum), size)[:n]
+    lags = np.arange(n, dtype=np.float64)
+    if out[0] <= 0:
+        return np.zeros(n)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        values = np.where(lags < n - 1,
+                          out * n / ((n - lags) * out[0]), 0.0)
+    values[0] = 0.0
+    return values
+
+
+def _curve_at(curve, index):
+    """The value of a curve at a lag that can fall between two points."""
+    if index <= 0 or index >= len(curve) - 1:
+        return 0.0
+    i = int(np.floor(index))
+    return float((1.0 - (index - i)) * curve[i] + (index - i) * curve[i + 1])
+
+
+def _tempo_scores(data, rate):
+    """A score for each tempo from 50 to 180 BPM, in steps of 0.1 BPM."""
+    flux, fps = _onset_flux(data, rate)
+    scores = {}
+    if len(flux) < 8 or not np.any(flux > 0):
+        return scores
+    corr = _autocorr(flux)
+    for bpm10 in range(500, 1801):
+        bpm = bpm10 / 10.0
+        lag = 60.0 * fps / bpm
+        score = 0.0
+        for k, weight in ((1, 1.0), (2, 0.5), (3, 0.25), (4, 0.125)):
+            score += weight * max(0.0, _curve_at(corr, lag * k))
+        # Favour the middle of the tempo range: most music sits near 120 BPM.
+        score *= float(np.exp(-0.5 * (np.log2(bpm / 120.0)) ** 2))
+        scores[bpm10] = score
+    return scores
+
+
+def _chroma_frames(data, rate, lo, hi, frame=8192, step=0.05):
+    """Pitch-class strength frame by frame, each frame scaled to one length."""
+    mono = np.asarray(data, dtype=np.float32)
+    if mono.ndim > 1:
+        mono = mono.mean(axis=1)
+    hop = max(1, int(round(rate * step)))
+    frame = max(64, min(frame, len(mono)))
+    if len(mono) < frame:
+        return np.zeros((0, 12), dtype=np.float32), step
+    window = np.hanning(frame).astype(np.float32)
+    freqs = np.fft.rfftfreq(frame, 1.0 / max(1, int(rate)))
+    idx = np.where((freqs >= lo) & (freqs <= hi))[0]
+    if not len(idx):
+        return np.zeros((0, 12), dtype=np.float32), step
+    pcs = np.round(12.0 * np.log2(freqs[idx] / 440.0) + 69.0).astype(int) % 12
+    starts = np.arange(0, len(mono) - frame + 1, hop)
+    out = np.empty((len(starts), 12), dtype=np.float32)
+    for i, offset in enumerate(starts):
+        piece = mono[offset:offset + frame] * window
+        mag = np.abs(np.fft.rfft(piece))[idx]
+        chroma = np.bincount(pcs, weights=mag, minlength=12)
+        norm = float(np.linalg.norm(chroma))
+        out[i] = chroma / norm if norm > 1e-9 else 0.0
+    return out, step
+
+
+def _chord_change_curve(frames, step=0.05, half=0.45):
+    """How much the harmony changes at each moment: before against after."""
+    n = len(frames)
+    curve = np.zeros(n, dtype=np.float32)
+    h = max(1, int(round(half / step)))
+    if n < 2 * h + 2:
+        return curve
+    total = np.vstack([np.zeros(12), np.cumsum(frames, axis=0,
+                                               dtype=np.float64)])
+    for t in range(h, n - h):
+        before = total[t] - total[t - h]
+        after = total[t + h] - total[t]
+        na = float(np.linalg.norm(before))
+        nb = float(np.linalg.norm(after))
+        if na > 1e-9 and nb > 1e-9:
+            curve[t] = 1.0 - float(np.dot(before, after) / (na * nb))
+    return curve
+
+
+def _bar_period(data, rate):
+    """The bar length in seconds, from the rate of chord changes.
+
+    Returns (strength, seconds). A piece with one chord and no changes, or
+    with no clear repeating harmony, gives strength 0.
+    """
+    best = (0.0, 0.0)
+    for lo, hi in ((40.0, 260.0), (55.0, 2000.0)):
+        frames, step = _chroma_frames(data, rate, lo, hi)
+        if len(frames) < 40:
+            continue
+        curve = _chord_change_curve(frames, step)
+        corr = _autocorr(curve)
+        for i in range(2, len(corr) - 2):
+            lag = i * step
+            if lag < 1.2 or lag > 4.6:
+                continue
+            if not (corr[i] >= corr[i - 1] and corr[i] > corr[i + 1]):
+                continue
+            if corr[i] <= best[0]:
+                continue
+            denom = corr[i - 1] - 2 * corr[i] + corr[i + 1]
+            shift = (0.5 * (corr[i - 1] - corr[i + 1]) / denom
+                     if abs(denom) > 1e-12 else 0.0)
+            lag = (i + max(-0.5, min(0.5, shift))) * step
+            best = (float(corr[i]), float(lag))
+    return best
+
+
+def detect_tempo(data, rate):
+    """The tempo in beats per minute, from the beat of the sound.
+
+    The beat comes from the drum and note onsets. When the chord changes
+    give a clear bar length, they pick the right octave (half or double).
+    When the beat gives no clear answer, the bars give the tempo: four
+    beats to a bar.
+    """
+    mono = np.asarray(data, dtype=np.float32)
+    if mono.ndim > 1:
+        mono = mono.mean(axis=1)
+    if len(mono) < rate:
+        return 0.0
+    scores = _tempo_scores(mono, rate)
+    if not scores:
+        return 0.0
+    top_key = max(scores, key=scores.get)
+    if scores[top_key] <= 0:
+        return 0.0
+    top_bpm = top_key / 10.0
+
+    def near(target, reach=0.5):
+        low = max(500, int(np.floor((target - reach) * 10)))
+        high = min(1800, int(np.ceil((target + reach) * 10)))
+        found = None
+        for key in range(low, high + 1):
+            if key in scores and (found is None or scores[key] > found[0]):
+                found = (scores[key], key)
+        return found
+
+    def local_peak(target):
+        low = max(500, int(np.ceil(target * 0.98 * 10)))
+        high = min(1800, int(np.floor(target * 1.02 * 10)))
+        found = None
+        for key in range(low, high + 1):
+            if key in scores and (found is None or scores[key] > found[0]):
+                found = (scores[key], key)
+        return None if found is None else found[1] / 10.0
+
+    top_score = float(scores[top_key])
+
+    def score_at(bpm):
+        key = int(round(bpm * 10))
+        return max(scores.get(key + step, 0.0) for step in (-1, 0, 1))
+
+    strength, period = _bar_period(mono, rate)
+    if strength >= 0.25 and period > 0:
+        anchor = 240.0 / period
+        family = [anchor * (2.0 ** power) for power in (-1, 0, 1)
+                  if 60.0 <= anchor * (2.0 ** power) <= 185.0]
+        related = [bpm for bpm in family
+                   if abs(bpm - top_bpm) <= top_bpm * 0.04]
+        if not related:
+            # The beat and the bars do not agree. A clear beat wins. A weak
+            # beat leaves the tempo to the bars.
+            if top_score >= 0.35:
+                chosen = top_bpm
+            else:
+                chosen = anchor if 60.0 <= anchor <= 185.0 else top_bpm
+        else:
+            chosen = None
+            weighted = None
+            for target in family:
+                found = near(target)
+                if found is None:
+                    continue
+                value = found[0] * (1.2 if abs(target - anchor) < 0.01 else 1.0)
+                if weighted is None or value > weighted:
+                    weighted = value
+                    chosen = target
+            if chosen is None:
+                chosen = top_bpm
+        peak = local_peak(chosen)
+        if peak is not None:
+            chosen = peak
+    else:
+        chosen = top_bpm
+        if chosen < 62.0 and chosen * 2.0 <= 170.0:
+            found = near(chosen * 2.0)
+            if found is not None and found[0] >= 0.8 * scores[top_key]:
+                chosen = found[1] / 10.0
+    # A tempo well above 140 BPM is often the double of the real beat: when
+    # the half tempo sits in the usual range and scores almost as high, use it.
+    if chosen >= 145.0:
+        half = near(chosen / 2.0)
+        if (half is not None and 60.0 <= half[1] / 10.0 <= 100.0
+                and half[0] >= 0.9 * score_at(chosen)):
+            chosen = half[1] / 10.0
+            peak = local_peak(chosen)
+            if peak is not None:
+                chosen = peak
+    return float(chosen)
+
+
+def _bar_chord(chroma):
+    """The best chord of a chroma vector: (root, quality), or None."""
+    norm = float(np.linalg.norm(chroma))
+    if norm <= 1e-9:
+        return None
+    best = None
+    for root in range(12):
+        for quality, tones in CHORDS_BY_BAR.items():
+            template = np.zeros(12)
+            for tone in tones:
+                template[(root + tone) % 12] = 1.0
+            score = float(np.dot(chroma, template)) / norm
+            if best is None or score > best[0]:
+                best = (score, root, quality)
+    return best[1], best[2]
+
+
+def detect_chords_by_bar(data, rate, bpm, beats_per_bar=4):
+    """The chord name of each bar, from the sound and its tempo."""
+    samples = np.asarray(data, dtype=np.float32)
+    if bpm <= 0 or len(samples) < 64:
+        return []
+    bar_seconds = 60.0 / float(bpm) * int(beats_per_bar)
+    total = len(samples) / float(max(1, rate))
+    bars = max(1, int(round(total / max(0.01, bar_seconds))))
+    chords = []
+    for bar in range(bars):
+        begin = int(bar * bar_seconds * rate)
+        end = int((bar + 1) * bar_seconds * rate)
+        found = _bar_chord(audio_chroma(samples, rate, begin, end))
+        if found is None:
+            chords.append("—")
+            continue
+        chords.append(NOTE_NAMES[found[0]] + CHORD_SUFFIXES.get(found[1], ""))
+    return chords
+
+
+def analyse_audio(data, rate):
+    """Key, tempo and the chord of each bar of a sound."""
+    samples = np.asarray(data, dtype=np.float32)
+    if samples.size == 0:
+        return {"key": "", "root": 0, "mode": "major", "bpm": 0.0,
+                "chords": [], "seconds": 0.0}
+    mono = samples.mean(axis=1) if samples.ndim > 1 else samples
+    # Two bands, added together: the chord band holds the bass, which can
+    # drown the chords, and the mid band leaves the bass out, which can
+    # hide the tonic. The sub-bass band then names the roots for the
+    # choice between a key and its relative key.
+    weights = {}
+    for lo, hi in ((55.0, 700.0), (130.0, 700.0)):
+        band = _key_chroma(mono, rate, lo=lo, hi=hi)
+        for score, root_pc, key_mode in _key_profile_scores(band):
+            pair = (root_pc, key_mode)
+            weights[pair] = weights.get(pair, 0.0) + score
+    ranked = sorted(((score, pair[0], pair[1])
+                     for pair, score in weights.items()),
+                    key=lambda item: -item[0])
+    bass = _key_chroma(mono, rate, lo=60.0, hi=100.0)
+    chroma = _key_chroma(mono, rate)
+    bpm = detect_tempo(samples, rate)
+    early = None
+    early_bars = 0
+    first_bar = None
+    if bpm > 0:
+        two_bars = int(2.0 * 240.0 / bpm * rate)
+        if two_bars >= rate and len(mono) >= int(two_bars * 1.5):
+            early = _key_chroma(mono[:two_bars], rate)
+            early_bars = 2
+            one_bar = int(240.0 / bpm * rate)
+            if one_bar >= rate // 2:
+                first_bar = _key_chroma(mono[:one_bar], rate)
+    root, mode = detect_key(chroma, early, early_bars, first=first_bar,
+                            bass=bass, scores=ranked)
+    chords = detect_chords_by_bar(samples, rate, bpm) if bpm > 0 else []
+    return {"key": "%s %s" % (NOTE_NAMES[root], mode), "root": root,
+            "mode": mode, "bpm": round(float(bpm), 1), "chords": chords,
+            "seconds": len(samples) / float(max(1, rate))}
+
+
+def _ffmpeg_filter_audio(data, rate, filters):
+    """Run a sound through an ffmpeg filter. Returns (samples, rate) or None."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+    temp_dir = tempfile.mkdtemp(prefix="omnipixel_match_")
+    src = os.path.join(temp_dir, "in.wav")
+    out = os.path.join(temp_dir, "out.wav")
+    try:
+        write_wav(src, data, rate, bit_depth=24)
+        run = subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-i", src, "-af", ",".join(filters),
+             "-acodec", "pcm_s24le", out],
+            capture_output=True, text=True, timeout=3600)
+        if run.returncode == 0 and os.path.isfile(out):
+            samples, new_rate = _read_wav(out)
+            if samples is not None and len(samples):
+                return samples, int(new_rate or rate)
+        return None
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def audio_tempo_change(data, rate, factor):
+    """Make the sound faster or slower (factor above 1 is faster) and keep the
+    pitch. Without ffmpeg it falls back to a plain speed change."""
+    factor = float(factor)
+    samples = np.asarray(data, np.float32)
+    if abs(factor - 1.0) < 1e-3 or len(samples) < 2:
+        return samples, int(rate)
+    chain = atempo_chain(factor)
+    if chain:
+        result = _ffmpeg_filter_audio(samples, rate, chain)
+        if result is not None:
+            return result
+    return audio_change_speed(samples, factor), int(rate)
+
+
+def audio_pitch_shift(data, rate, semitones):
+    """Move the sound up or down by semitones and keep the length."""
+    semitones = float(semitones)
+    samples = np.asarray(data, np.float32)
+    if abs(semitones) < 1e-3 or len(samples) < 2:
+        return samples, int(rate)
+    factor = 2.0 ** (semitones / 12.0)
+    new_rate = int(round(rate * factor))
+    filters = [f"asetrate={new_rate}", f"aresample={rate}"]
+    filters += atempo_chain(1.0 / factor)
+    result = _ffmpeg_filter_audio(samples, rate, filters)
+    if result is not None:
+        return result
+    return audio_change_speed(samples, factor), int(rate)
+
+
 class AudioWaveform(QWidget):
     """The sound on screen: a time ruler, the wave shape, the selection and the playhead."""
 
-    RULER = 22
+    RULER = 26
+    HEADER = 150
 
     def __init__(self, editor):
         super().__init__()
@@ -18489,21 +19993,50 @@ class AudioWaveform(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setToolTip("Drag to select part of the sound. Click to move the playhead. "
+                        "Drag the knob at the top of the red line to move the "
+                        "playhead and keep the highlight. "
+                        "Right click a track for its menu: rename, level, "
+                        "mute, solo, and the edits on the highlighted part. "
                         "Use the wheel to zoom, and the middle button to move the view.")
         self._anchor = None
         self._pan_x = None
         self._pan_start = 0
+        self._drag_playhead = False
 
     # --- mapping --------------------------------------------------------
-    def _sample_at(self, x):
-        width = max(1, self.width())
+    def header_width(self):
+        """The width of the name strip at the left, or 0 for one track."""
+        if len(self.editor.tracks) <= 1:
+            return 0
+        return int(min(self.HEADER, max(70, self.width() * 0.30)))
+
+    def wave_width(self):
+        return max(1.0, self.width() - self.header_width())
+
+    def row_height(self):
+        return max(1.0, (self.height() - self.RULER) /
+                   float(max(1, len(self.editor.tracks))))
+
+    def _row_at(self, y):
+        """The track of the row under a point, or None in the ruler."""
         ed = self.editor
-        return int(ed.view_start + max(0.0, min(float(width), float(x))) /
-                   width * ed.view_span)
+        if not ed.tracks or y <= self.RULER:
+            return None
+        index = int(max(0.0, min(len(ed.tracks) - 1.0,
+                                 (y - self.RULER) / self.row_height())))
+        return ed.tracks[index]
+
+    def _sample_at(self, x):
+        header = self.header_width()
+        width = self.wave_width()
+        ed = self.editor
+        ratio = max(0.0, min(1.0, (float(x) - header) / width))
+        return int(ed.view_start + ratio * ed.view_span)
 
     def _x_of(self, sample):
-        width = max(1, self.width())
-        return (sample - self.editor.view_start) / max(1, self.editor.view_span) * width
+        header = self.header_width()
+        return (header + (sample - self.editor.view_start) /
+                max(1, self.editor.view_span) * self.wave_width())
 
     # --- painting -------------------------------------------------------
     def paintEvent(self, _event):
@@ -18511,45 +20044,49 @@ class AudioWaveform(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         width, height = self.width(), self.height()
         painter.fillRect(self.rect(), QColor("#101012"))
+        painter.fillRect(QRectF(0, 0, width, self.RULER), QColor("#18181b"))
         ed = self.editor
-        painter.setPen(QColor("#3f3f46"))
-        painter.drawLine(0, self.RULER, width, self.RULER)
-        if ed.data is None or len(ed.data) == 0:
-            painter.setPen(QColor("#71717a"))
-            font = QFont("Segoe UI", 11)
-            painter.setFont(font)
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter,
-                             "No sound open.\nClick Open Sound to choose a file.")
-            return
-        total = len(ed.data)
-        channels = ed.data.shape[1]
+        header = self.header_width()
+        wave_w = self.wave_width()
         span = max(1, ed.view_span)
         start = max(0, int(ed.view_start))
+        painter.setPen(QColor("#3f3f46"))
+        painter.drawLine(int(header), self.RULER, width, self.RULER)
+        if header:
+            painter.drawLine(int(header), 0, int(header), height)
 
-        # Time ruler. Pick a step that leaves room for each label.
-        per_pixel = span / max(1, width)
+        # Time ruler: a timestamp at the top of the wave. The step is in
+        # seconds, so it must be compared with the seconds in one pixel.
+        seconds_per_pixel = span / float(max(1, ed.rate)) / wave_w
         step = next((candidate for candidate in
                      (0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10,
                       15, 30, 60, 120, 300, 600, 1800)
-                     if candidate / per_pixel >= 86), 3600)
-        first = int(start / ed.rate / step) * step
-        last = (start + span) / ed.rate + step
-        painter.setFont(QFont("Segoe UI", 8))
-        mark = first
-        while mark <= last:
-            x = (mark * ed.rate - start) / span * width
-            if -40 <= x <= width + 40:
+                     if candidate / max(1e-9, seconds_per_pixel) >= 86), 3600)
+        half = step / 2.0
+        first_index = int((start / ed.rate) / half)
+        last_index = int((start + span) / ed.rate / half) + 2
+        painter.setFont(QFont("Segoe UI", 9))
+        for index in range(first_index, last_index + 1):
+            mark = index * half
+            x = header + (mark * ed.rate - start) / span * wave_w
+            if x < header - 40 or x > width + 40:
+                continue
+            if index % 2:
                 painter.setPen(QColor("#3f3f46"))
-                painter.drawLine(int(x), self.RULER - 4, int(x), self.RULER)
-                painter.setPen(QColor("#a1a1aa"))
-                painter.drawText(int(x) + 3, self.RULER - 7,
-                                 fmt_clock(mark, 3 if step < 1 else 0))
-            mark += step
+                painter.drawLine(int(x), self.RULER - 5, int(x), self.RULER)
+                continue
+            painter.setPen(QColor("#71717a"))
+            painter.drawLine(int(x), self.RULER - 9, int(x), self.RULER)
+            painter.setPen(QColor("#e4e4e7"))
+            painter.drawText(int(x) + 4, self.RULER - 7,
+                             fmt_clock(mark, 3 if step < 1 else 0))
 
-        # Selection.
+        # Selection, behind the waves.
         begin, end = ed.sel
         if end > begin:
             x1, x2 = self._x_of(begin), self._x_of(end)
+            x1 = max(x1, float(header))
+            x2 = max(x1, x2)
             painter.fillRect(QRectF(x1, self.RULER, max(1.0, x2 - x1),
                                     height - self.RULER),
                              QColor(34, 211, 238, 42))
@@ -18557,59 +20094,207 @@ class AudioWaveform(QWidget):
             painter.drawLine(QPointF(x1, self.RULER), QPointF(x1, height))
             painter.drawLine(QPointF(x2, self.RULER), QPointF(x2, height))
 
-        # Wave shape, one lane for each channel.
-        lane_h = (height - self.RULER - 6) / max(1, channels)
-        columns = max(1, min(width, 2600))
-        for channel in range(channels):
-            top = self.RULER + channel * lane_h
-            middle = top + lane_h / 2.0
-            painter.setPen(QColor("#27272a"))
-            painter.drawLine(0, int(middle), width, int(middle))
-            painter.setPen(QPen(QColor("#38bdf8" if channel == 0 else "#4ade80"), 1))
-            amplitude = (lane_h / 2.0 - 4.0) * ed.view_gain
-            for column in range(columns):
-                s0 = start + int(column * span / columns)
-                s1 = start + int((column + 1) * span / columns)
-                s0 = max(0, min(total - 1, s0))
-                s1 = max(s0 + 1, min(total, s1))
-                piece = ed.data[s0:s1, channel]
-                if piece.size == 0:
-                    continue
-                low = float(np.min(piece)) * amplitude
-                high = float(np.max(piece)) * amplitude
-                x = column * width / columns
-                painter.drawLine(QPointF(x, middle - high), QPointF(x, middle - low))
-            label = "L" if channel == 0 else ("R" if channel == 1 else f"C{channel + 1}")
-            painter.setPen(QColor("#52525b"))
-            painter.drawText(6, int(top) + 12, label)
+        # One row for each track, one above the other.
+        has_sound = bool(ed.timeline_frames())
+        if has_sound:
+            row_h = self.row_height()
+            for index, track in enumerate(ed.tracks):
+                self._paint_row(painter, track, self.RULER + index * row_h,
+                                row_h, header, wave_w, start, span)
+        else:
+            painter.setPen(QColor("#71717a"))
+            painter.setFont(QFont("Segoe UI", 11))
+            painter.drawText(QRectF(header + 1, self.RULER, wave_w - 2,
+                                    height - self.RULER),
+                             Qt.AlignmentFlag.AlignCenter,
+                             "No sound open.\nClick Open Sound to choose a file.")
 
-        # Playhead.
+        # Playhead, with its time at the top of the wave.
         x = self._x_of(ed.playhead)
-        if -2 <= x <= width + 2:
+        if has_sound and header - 2 <= x <= width + 2:
             painter.setPen(QPen(QColor("#f43f5e"), 1.6))
-            painter.drawLine(QPointF(x, self.RULER - 10), QPointF(x, height))
-            painter.setBrush(QColor("#f43f5e"))
+            painter.drawLine(QPointF(x, self.RULER), QPointF(x, height))
+            stamp = fmt_clock(ed.playhead / ed.rate, 3)
+            font = QFont("Segoe UI", 9)
+            font.setBold(True)
+            painter.setFont(font)
+            box_w = painter.fontMetrics().horizontalAdvance(stamp) + 10
+            box_h = 17
+            left = min(max(float(header), x + 3.0),
+                       max(0.0, width - box_w))
+            top = float(self.RULER + 3)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawPolygon(QPolygonF([QPointF(x - 5, self.RULER - 11),
-                                           QPointF(x + 5, self.RULER - 11),
-                                           QPointF(x, self.RULER - 3)]))
+            painter.setBrush(QColor(244, 63, 94, 220))
+            painter.drawRoundedRect(QRectF(left, top, box_w, box_h), 3, 3)
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(QRectF(left, top, box_w, box_h),
+                             Qt.AlignmentFlag.AlignCenter, stamp)
+            # A small knob at the top of the line: drag it to move the
+            # playhead and keep the highlight as it is.
+            knob_w, knob_h = 14.0, 11.0
+            left = min(max(float(header), x - knob_w / 2.0),
+                       max(0.0, width - knob_w))
+            top = float(self.RULER - knob_h - 1)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor("#f43f5e"))
+            painter.drawRoundedRect(QRectF(left, top, knob_w, knob_h), 3, 3)
+            painter.setPen(QPen(QColor("#ffffff"), 1))
+            painter.drawLine(QPointF(left + 5, top + 3),
+                             QPointF(left + 5, top + knob_h - 3))
+            painter.drawLine(QPointF(left + 9, top + 3),
+                             QPointF(left + 9, top + knob_h - 3))
+
+    def _paint_row(self, painter, track, top, row_h, header, wave_w, start,
+                   span):
+        """One track as a full waveform row, with its name at the left."""
+        ed = self.editor
+        active = track is ed._track()
+        painter.fillRect(QRectF(0, top, header, row_h),
+                         QColor("#1b1b20") if active else QColor("#16161a"))
+        if active and header:
+            painter.fillRect(QRectF(0, top, 3, row_h), QColor("#22d3ee"))
+        painter.setPen(QColor("#232327"))
+        painter.drawLine(0, int(top + row_h - 1), self.width(),
+                         int(top + row_h - 1))
+        if header:
+            painter.setPen(QColor("#2b2b31"))
+            painter.drawLine(int(header) - 1, int(top), int(header) - 1,
+                             int(top + row_h))
+            font = QFont("Segoe UI", 9)
+            font.setBold(active)
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            name = metrics.elidedText(str(track["name"]),
+                                      Qt.TextElideMode.ElideRight,
+                                      max(20, header - 22))
+            state = []
+            if track["mute"]:
+                state.append("muted")
+            if track["solo"]:
+                state.append("solo")
+            if int(track["level"]) != 100:
+                state.append("%d %%" % int(track["level"]))
+            block = 34 if (state and row_h >= 52) else 18
+            text_top = top + max(4.0, (row_h - block) / 2.0)
+            painter.setPen(QColor("#f4f4f5" if active else "#a1a1aa"))
+            painter.drawText(QRectF(12, text_top, header - 18, 16),
+                             Qt.AlignmentFlag.AlignVCenter |
+                             Qt.AlignmentFlag.AlignLeft, name)
+            if state and row_h >= 52:
+                painter.setFont(QFont("Segoe UI", 8))
+                painter.setPen(QColor("#8b8f98"))
+                painter.drawText(QRectF(12, text_top + 16, header - 18, 14),
+                                 Qt.AlignmentFlag.AlignVCenter |
+                                 Qt.AlignmentFlag.AlignLeft,
+                                 " - ".join(state))
+        data = track["data"]
+        wave_top = top + 3
+        wave_h = max(6.0, row_h - 6)
+        if data is None or not len(data):
+            painter.setPen(QColor("#27272a"))
+            painter.drawLine(int(header), int(top + row_h / 2),
+                             self.width(), int(top + row_h / 2))
+            if row_h >= 30:
+                painter.setFont(QFont("Segoe UI", 9))
+                painter.setPen(QColor("#71717a"))
+                painter.drawText(
+                    QRectF(header + 8, top, wave_w - 16, row_h),
+                    Qt.AlignmentFlag.AlignVCenter |
+                    Qt.AlignmentFlag.AlignLeft,
+                    "No sound in this track.")
+            return
+        total = len(data)
+        channels = data.shape[1]
+        lane_h = wave_h / max(1, channels)
+        columns = max(1, min(int(wave_w), 2400))
+        solo_on = any(other["solo"] for other in ed.tracks)
+        dim = bool(track["mute"]) or (solo_on and not track["solo"])
+        if dim:
+            painter.setOpacity(0.38)
+        for channel in range(channels):
+            lane_top = wave_top + channel * lane_h
+            middle = lane_top + lane_h / 2.0
+            painter.setPen(QColor("#27272a"))
+            painter.drawLine(int(header), int(middle), self.width(),
+                             int(middle))
+            painter.setPen(QPen(QColor("#38bdf8" if channel == 0
+                                       else "#4ade80"), 1))
+            amplitude = (lane_h / 2.0 - 2.0) * ed.view_gain
+            xs, low, high = self._peaks(track, channel, start, span,
+                                        columns, wave_w)
+            points = []
+            for index in range(xs.size):
+                x = header + float(xs[index])
+                points.append(QPointF(x, middle - float(high[index]) * amplitude))
+                points.append(QPointF(x, middle - float(low[index]) * amplitude))
+            if points:
+                painter.drawLines(points)
+            if lane_h >= 22 and channel < 3:
+                label = "L" if channel == 0 else (
+                    "R" if channel == 1 else "C%d" % (channel + 1))
+                painter.setPen(QColor("#52525b"))
+                painter.drawText(int(header + 6), int(lane_top) + 12, label)
+        painter.setOpacity(1.0)
+
+    def _peaks(self, track, channel, start, span, columns, wave_w):
+        """The low and high sample of each column, kept until the view moves."""
+        data = track["data"]
+        cache = track.get("_peaks") or {}
+        if (cache.get("data") is not data or cache.get("channel") != channel
+                or cache.get("start") != start or cache.get("span") != span
+                or cache.get("width") != int(wave_w)):
+            total = len(data)
+            first = max(0, min(total - 1, int(start)))
+            last = max(first + 1, min(total, int(start) + int(span) + 1))
+            block = max(1, -(-(last - first) // int(columns)))
+            edges = np.arange(first, last, block, dtype=np.int64)
+            if edges.size == 0:
+                edges = np.array([first], np.int64)
+            edges = np.append(edges, last)
+            piece = np.asarray(data[first:last, channel], np.float32)
+            starts = (edges[:-1] - first).astype(np.int64)
+            cache = {"data": data, "channel": channel, "start": start,
+                     "span": span, "width": int(wave_w),
+                     "xs": (edges[:-1] - start) / float(max(1, span)) * wave_w,
+                     "low": np.minimum.reduceat(piece, starts),
+                     "high": np.maximum.reduceat(piece, starts)}
+            track["_peaks"] = cache
+        return cache["xs"], cache["low"], cache["high"]
 
     # --- mouse ----------------------------------------------------------
     def mousePressEvent(self, event):
         ed = self.editor
-        if ed.data is None:
+        if not ed.timeline_frames():
             return
-        position = event.position().x()
+        point = event.position()
+        position = point.x()
         sample = self._sample_at(position)
         if event.button() == Qt.MouseButton.MiddleButton:
             self._pan_x = position
             self._pan_start = ed.view_start
             return
+        if (event.button() in (Qt.MouseButton.LeftButton,
+                               Qt.MouseButton.RightButton)
+                and point.y() > self.RULER):
+            row = self._row_at(point.y())
+            if row is not None and row is not ed._track():
+                ed.set_active(ed.tracks.index(row))
+                self.update()
         if event.button() == Qt.MouseButton.RightButton:
             self._menu(event)
             return
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
+            if self._on_knob(point):
+                self._drag_playhead = True
+                self._anchor = None
+                ed.set_playhead(sample, select=False)
+                self.update()
+                return
+            if point.y() > self.RULER and position < self.header_width():
+                # The name strip picks the track and nothing else.
+                self.update()
+                return
             if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier
                     and ed.sel[1] > ed.sel[0]):
                 self._anchor = ed.sel[0]
@@ -18619,10 +20304,26 @@ class AudioWaveform(QWidget):
                 ed.set_selection(sample, sample)
             self.update()
 
+    def _on_knob(self, point):
+        """True when the mouse is on the playhead knob at the top."""
+        if not self.editor.timeline_frames():
+            return False
+        if point.y() > self.RULER + 4:
+            return False
+        return abs(point.x() - self._x_of(self.editor.playhead)) <= 9
+
     def mouseMoveEvent(self, event):
         ed = self.editor
-        if ed.data is None:
+        if not ed.timeline_frames():
             return
+        if self._drag_playhead:
+            ed.set_playhead(self._sample_at(event.position().x()), select=False)
+            self.update()
+            return
+        if self._anchor is None and self._pan_x is None:
+            self.setCursor(Qt.CursorShape.SizeHorCursor
+                           if self._on_knob(event.position())
+                           else Qt.CursorShape.CrossCursor)
         if self._anchor is not None:
             sample = self._sample_at(event.position().x())
             ed.set_selection(min(self._anchor, sample), max(self._anchor, sample))
@@ -18630,7 +20331,7 @@ class AudioWaveform(QWidget):
             return
         if self._pan_x is not None:
             shift = int((self._pan_x - event.position().x()) *
-                        ed.view_span / max(1, self.width()))
+                        ed.view_span / max(1.0, self.wave_width()))
             ed.view_start = self._pan_start + shift
             ed.clamp_view()
             self.update()
@@ -18639,35 +20340,120 @@ class AudioWaveform(QWidget):
     def mouseReleaseEvent(self, _event):
         self._anchor = None
         self._pan_x = None
+        self._drag_playhead = False
 
     def mouseDoubleClickEvent(self, _event):
         self.editor.select_all()
 
     def wheelEvent(self, event):
-        if self.editor.data is None:
+        if not self.editor.timeline_frames():
             return
         delta = event.angleDelta().y()
         if delta == 0:
             return
         self.editor.zoom_at(event.position().x(), 1 / 1.25 if delta > 0 else 1.25)
 
-    def _menu(self, event):
+    def _build_menu(self):
+        """The right-click menu. Every edit changes only the highlighted part."""
         ed = self.editor
+        if not ed.timeline_frames():
+            return None
+        begin, end = ed.sel
+        highlighted = end > begin
         menu = QMenu(self)
-        menu.addAction("Select All", ed.select_all)
-        menu.addAction("Clear Selection", ed.clear_selection)
-        menu.addAction("Play / Pause", ed.toggle_play)
+        if highlighted:
+            title = menu.addAction(
+                "Highlight: %s to %s" % (fmt_clock(begin / ed.rate),
+                                         fmt_clock(end / ed.rate)))
+        else:
+            title = menu.addAction("No highlight. Drag on the wave to pick part.")
+        title.setEnabled(False)
+        track = ed._track()
+        track_menu = menu.addMenu("Track: %s" % track["name"])
+        track_menu.addAction("Rename Track...",
+                             lambda: ed.rename_track(ed.active))
+        track_menu.addAction("Track Level...",
+                             lambda: ed.set_track_level(ed.active))
+        mute = track_menu.addAction("Mute Track",
+                                    lambda: ed.toggle_track_mute(ed.active))
+        mute.setCheckable(True)
+        mute.setChecked(bool(track["mute"]))
+        solo = track_menu.addAction("Solo Track",
+                                    lambda: ed.toggle_track_solo(ed.active))
+        solo.setCheckable(True)
+        solo.setChecked(bool(track["solo"]))
+        track_menu.addSeparator()
+        track_menu.addAction("New Track", ed.new_track)
+        track_menu.addAction("Add Files...", ed.add_tracks_from_files)
+        track_menu.addAction("Duplicate Track",
+                             lambda: ed.duplicate_track())
+        track_menu.addAction("Remove Track",
+                             lambda: ed.remove_track(ed.active))
+        track_menu.addAction("Move Track Up",
+                             lambda: ed.move_track(-1))
+        track_menu.addAction("Move Track Down",
+                             lambda: ed.move_track(1))
+        track_menu.addSeparator()
+        track_menu.addAction("Mix Down", ed.mix_down)
+        track_menu.addAction("Export Stems...", ed.export_stems)
+        part = menu.addMenu("Change the Highlighted Part Only")
+        for label, slot in (
+                ("Cut", ed.cut),
+                ("Copy", ed.copy),
+                ("Delete", ed.delete_selection),
+                ("Keep Only the Highlight", ed.trim_to_selection),
+                ("Silence", ed.silence),
+                ("Gain", ed.apply_gain),
+                ("Fade In", ed.fade_in),
+                ("Fade Out", ed.fade_out),
+                ("Normalize", ed.normalize),
+                ("Reverse", ed.reverse),
+                ("Invert Phase", ed.invert),
+                (None, None),
+                ("Low-pass", ed.low_pass),
+                ("High-pass", ed.high_pass),
+                ("Bass", ed.bass),
+                ("Treble", ed.treble),
+                ("Noise Gate", ed.noise_gate),
+                ("Compressor", ed.compress),
+                ("Echo", ed.echo),
+                ("Reverb", ed.reverb),
+                ("Change Speed", ed.change_speed)):
+            if label is None:
+                part.addSeparator()
+                continue
+            part.addAction(label, slot)
+        part.setEnabled(highlighted)
+        menu.addAction("Paste at the Playhead", ed.paste)
+        menu.addAction("Insert Silence at the Playhead", ed.insert_silence)
+        menu.addSeparator()
+        menu.addAction("Play the Highlight" if highlighted else "Play",
+                       ed.toggle_play)
         menu.addAction("Stop", ed.stop)
         menu.addSeparator()
-        menu.addAction("Zoom In", lambda: ed.zoom_at(self.width() / 2, 1 / 1.5))
-        menu.addAction("Zoom Out", lambda: ed.zoom_at(self.width() / 2, 1.5))
+        menu.addAction("Select All", ed.select_all)
+        menu.addAction("Clear Selection", ed.clear_selection)
+        menu.addAction("Undo", ed.undo)
+        menu.addAction("Redo", ed.redo)
+        menu.addSeparator()
+        centre = self.header_width() + self.wave_width() / 2.0
+        menu.addAction("Zoom In", lambda: ed.zoom_at(centre, 1 / 1.5))
+        menu.addAction("Zoom Out", lambda: ed.zoom_at(centre, 1.5))
         menu.addAction("Fit the Whole Sound", ed.fit_view)
+        return menu
+
+    def _menu(self, event):
+        """Open the right-click menu. The highlight stays as it is."""
+        menu = self._build_menu()
+        if menu is None:
+            return
         menu.exec(event.globalPosition().toPoint())
         menu.deleteLater()
 
     def event(self, event):
         """Keep the editor keys when a menu shortcut uses the same keys."""
-        if event.type() == QEvent.Type.ShortcutOverride and self.editor.data is not None:
+        if (event.type() == QEvent.Type.ShortcutOverride
+                and self.editor.timeline_frames()):
             control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             key = event.key()
             if key in (Qt.Key.Key_Space, Qt.Key.Key_Delete, Qt.Key.Key_Home,
@@ -18761,24 +20547,139 @@ def wav_bytes(samples, rate):
     return buffer.getvalue()
 
 
+def record_dbfs(value):
+    """A level between 0 and 1 as dBFS. -inf becomes -60."""
+    value = max(1e-3, abs(float(value)))
+    return float(max(-60.0, 20.0 * np.log10(value)))
+
+
+def apply_record_gain(samples, db):
+    """Scale a take by a gain in dB and keep it inside the range of the ear."""
+    data = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if not data.size or not db:
+        return np.ascontiguousarray(np.clip(data, -1.0, 1.0), dtype=np.float32)
+    factor = float(10.0 ** (float(db) / 20.0))
+    return np.ascontiguousarray(np.clip(data * factor, -1.0, 1.0), dtype=np.float32)
+
+
+def audio_input_devices(module=None):
+    """Every input device the microphone library lists.
+
+    Each entry is a dict: index, name, channels, rate, api and default. The list
+    is empty when no library is installed or the library finds no microphone.
+    """
+    backend = getattr(module, "__name__", None) or audio_input_backend()
+    devices = []
+    if backend is None:
+        return devices
+    if module is None:
+        try:
+            module = __import__(backend)
+        except Exception:
+            return devices
+    try:
+        if backend == "sounddevice":
+            built_in = getattr(module, "default", None)
+            default_in = -1
+            try:
+                default_in = int(built_in.device[0])
+            except Exception:
+                default_in = -1
+            apis = list(module.query_hostapis())
+            for index, info in enumerate(module.query_devices()):
+                channels = int(info.get("max_input_channels", 0) or 0)
+                if channels < 1:
+                    continue
+                api = ""
+                try:
+                    api = str(apis[int(info.get("hostapi", 0))].get("name", ""))
+                except Exception:
+                    api = ""
+                try:
+                    rate = int(round(float(info.get("default_samplerate", 44100) or 44100)))
+                except Exception:
+                    rate = 44100
+                devices.append({"index": index,
+                                "name": str(info.get("name", "")) or f"Input {index}",
+                                "channels": channels, "rate": rate, "api": api,
+                                "default": index == default_in})
+        else:
+            audio = module.PyAudio()
+            try:
+                default_in = -1
+                try:
+                    default_in = int(audio.get_default_input_device_info().get("index", -1))
+                except Exception:
+                    default_in = -1
+                for index in range(int(audio.get_device_count())):
+                    info = audio.get_device_info_by_index(index)
+                    channels = int(info.get("maxInputChannels", 0) or 0)
+                    if channels < 1:
+                        continue
+                    api = ""
+                    try:
+                        api = str(audio.get_host_api_info_by_index(
+                            int(info.get("hostApi", 0))).get("name", ""))
+                    except Exception:
+                        api = ""
+                    try:
+                        rate = int(round(float(info.get("defaultSampleRate", 44100) or 44100)))
+                    except Exception:
+                        rate = 44100
+                    devices.append({"index": index,
+                                    "name": str(info.get("name", "")) or f"Input {index}",
+                                    "channels": channels, "rate": rate, "api": api,
+                                    "default": index == default_in})
+            finally:
+                try:
+                    audio.terminate()
+                except Exception:
+                    pass
+    except Exception:
+        return devices
+    devices.sort(key=lambda item: (not item["default"], item["name"].lower(), item["index"]))
+    return devices
+
+
+def device_label(device):
+    """The line the device list shows for one input device."""
+    device = device or {}
+    text = str(device.get("name") or "Input")
+    extra = []
+    if device.get("api"):
+        extra.append(str(device["api"]))
+    if device.get("rate"):
+        extra.append(f"{int(device['rate']):,} Hz")
+    if extra:
+        text += "  -  " + ", ".join(extra)
+    return ("* " if device.get("default") else "") + text
+
+
 class AudioRecorder:
-    """Take sound from the default microphone.
+    """Take sound from a microphone.
 
     It uses the `sounddevice` package, or `pyaudio` when that is the one that is
-    installed. Pass `module` in a test to give it a stand-in library.
+    installed. `device` picks the input device by its index. Pass `module` in a
+    test to give it a stand-in library.
     """
 
     MAX_SECONDS = 600.0
 
-    def __init__(self, rate=44100, channels=1, module=None):
+    def __init__(self, rate=44100, channels=1, module=None, device=None,
+                 max_seconds=None):
         self.rate = max(1000, int(rate))
         self.channels = max(1, int(channels))
         self.module = module
+        self.device = device
+        self.max_seconds = float(max_seconds or self.MAX_SECONDS)
         self.backend = None
         self.chunks = []
         self.frames = 0
         self.level = 0.0
+        self.peak = 0.0
+        self.clipped = 0
         self.recording = False
+        self.paused = False
         self.error = None
         self._stream = None
 
@@ -18792,6 +20693,9 @@ class AudioRecorder:
         self.chunks = []
         self.frames = 0
         self.level = 0.0
+        self.peak = 0.0
+        self.clipped = 0
+        self.paused = False
         self.error = None
         module = self.module
         if module is None:
@@ -18805,18 +20709,22 @@ class AudioRecorder:
             self.backend = getattr(module, "__name__", "test")
         try:
             if self.backend == "sounddevice":
-                stream = module.InputStream(samplerate=self.rate,
-                                            channels=self.channels,
-                                            dtype="float32",
-                                            callback=self._on_block)
+                settings = {"samplerate": self.rate, "channels": self.channels,
+                            "dtype": "float32", "callback": self._on_block}
+                if self.device is not None:
+                    settings["device"] = self.device
+                stream = module.InputStream(**settings)
                 stream.start()
                 self._stream = ("sounddevice", stream)
             else:
+                settings = {"format": module.paFloat32, "channels": self.channels,
+                            "rate": self.rate, "input": True,
+                            "frames_per_buffer": 1024,
+                            "stream_callback": self._on_pyaudio}
+                if self.device is not None:
+                    settings["input_device_index"] = int(self.device)
                 audio = module.PyAudio()
-                stream = audio.open(format=module.paFloat32, channels=self.channels,
-                                    rate=self.rate, input=True,
-                                    frames_per_buffer=1024,
-                                    stream_callback=self._on_pyaudio)
+                stream = audio.open(**settings)
                 stream.start_stream()
                 self._stream = ("pyaudio", audio, stream)
         except Exception as exc:
@@ -18842,16 +20750,44 @@ class AudioRecorder:
                 pass
         self._stream = None
         self.recording = False
+        self.paused = False
         self.level = 0.0
         return self.samples()
 
+    def pause(self):
+        """Keep the microphone open but drop the sound until `resume`."""
+        self.paused = bool(self.recording)
+        self.level = 0.0
+        return self.paused
+
+    def resume(self):
+        self.paused = False
+
     def samples(self):
-        """The take so far as one mono float32 array."""
+        """The take so far. Mono stays 1D; stereo comes back as frames x 2."""
         if not self.chunks:
             return np.zeros(0, dtype=np.float32)
         data = np.concatenate(self.chunks, axis=0)
+        if data.ndim == 2 and data.shape[1] > 1:
+            return np.ascontiguousarray(np.clip(data, -1.0, 1.0), dtype=np.float32)
         mono = data.mean(axis=1) if data.ndim == 2 else data
         return np.ascontiguousarray(np.clip(mono, -1.0, 1.0), dtype=np.float32)
+
+    def tail(self, seconds=3.0):
+        """Only the last few seconds, for the wave view in the window."""
+        if not self.chunks:
+            return np.zeros(0, dtype=np.float32)
+        want = max(64, int(self.rate * max(0.2, float(seconds))))
+        picked = []
+        total = 0
+        for chunk in reversed(self.chunks):
+            picked.append(chunk)
+            total += int(chunk.shape[0])
+            if total >= want:
+                break
+        data = np.concatenate(picked[::-1], axis=0)[-want:]
+        mono = data.mean(axis=1) if data.ndim == 2 else data
+        return np.ascontiguousarray(mono, dtype=np.float32)
 
     def seconds(self):
         return float(self.frames) / float(self.rate)
@@ -18860,12 +20796,15 @@ class AudioRecorder:
         block = np.asarray(block, np.float32)
         if block.ndim == 1:
             block = block.reshape(-1, 1)
-        if not block.size:
+        if not block.size or self.paused:
             return
-        if self.frames > self.rate * self.MAX_SECONDS:
+        if self.frames >= self.rate * self.max_seconds:
             return
+        if float(np.abs(block).max()) >= 0.999:
+            self.clipped += 1
         self.chunks.append(block)
         self.frames += int(block.shape[0])
+        self.peak = max(self.peak, float(np.abs(block).max()))
         self.level = float(np.clip(np.abs(block).max(), 0.0, 1.0))
 
     def _on_block(self, indata, frames, time_info, status):
@@ -18877,120 +20816,653 @@ class AudioRecorder:
         return (None, 0)
 
 
-class RecordDialog(QDialog):
-    """Record a take from the microphone and hand it to the audio editor."""
+RECORD_DIALOG_QSS = """
+    QDialog { background-color: #18181b; color: #f4f4f5; }
+    QLabel { color: #f4f4f5; }
+    QLabel#hint { color: #a1a1aa; }
+    QLabel#clock { font-family: Consolas, monospace; font-size: 26px;
+        font-weight: bold; color: #f4f4f5; }
+    QLabel#clip { color: #ef4444; font-weight: bold; }
+    QGroupBox { border: 1px solid #27272a; border-radius: 6px; margin-top: 10px;
+        padding: 8px 6px 6px 6px; color: #a1a1aa; }
+    QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
+    QComboBox, QLineEdit { background-color: #27272a; border: 1px solid #3f3f46;
+        border-radius: 4px; padding: 4px; color: #f4f4f5; }
+    QPushButton { background-color: #27272a; border: 1px solid #3f3f46;
+        padding: 6px 10px; border-radius: 5px; color: #f4f4f5; }
+    QPushButton:hover { background-color: #3f3f46; }
+    QPushButton:disabled { color: #52525b; }
+    QPushButton:checked { background-color: #dc2626; border-color: #ef4444;
+        color: white; font-weight: bold; }
+    QPushButton#primary { background-color: #2563eb; border: none;
+        color: white; font-weight: bold; }
+    QPushButton#primary:hover { background-color: #1d4ed8; }
+    QPushButton#primary:disabled { background-color: #27272a; color: #52525b; }
+    QSlider::groove:horizontal { height: 6px; background: #27272a;
+        border-radius: 3px; }
+    QSlider::handle:horizontal { width: 14px; margin: -5px 0;
+        background: #2563eb; border-radius: 7px; }
+"""
+
+
+class RecordMeter(QWidget):
+    """A level bar with coloured blocks and a peak hold mark."""
+
+    SEGMENTS = 30
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setMinimumHeight(20)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolTip("Input level. Green is quiet, yellow is loud, red is too loud.")
+        self.level = 0.0
+        self.hold = 0.0
+        self.clipped = False
+        self._hold_timer = 0
+
+    def reset(self):
+        self.level = 0.0
+        self.hold = 0.0
+        self.clipped = False
+        self.update()
+
+    def set_level(self, level, clipped=False):
+        self.level = float(max(0.0, min(1.0, level)))
+        if self.level >= self.hold:
+            self.hold = self.level
+            self._hold_timer = 25
+        elif self._hold_timer > 0:
+            self._hold_timer -= 1
+        else:
+            self.hold = max(0.0, self.hold - 0.02)
+        self.clipped = bool(clipped)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        rect = self.rect()
+        painter.fillRect(rect, QColor("#111113"))
+        gap = 2
+        width = max(1.0, (rect.width() - gap * (self.SEGMENTS - 1))
+                    / float(self.SEGMENTS))
+        height = max(4.0, rect.height() - 4.0)
+        hold_index = int(round(min(1.0, self.hold) * self.SEGMENTS)) - 1
+        for index in range(self.SEGMENTS):
+            left = index * (width + gap)
+            share = (index + 1) / float(self.SEGMENTS)
+            if share > 0.9:
+                colour = QColor("#ef4444")
+            elif share > 0.72:
+                colour = QColor("#f59e0b")
+            else:
+                colour = QColor("#22c55e")
+            if share > self.level + 1e-9:
+                colour = QColor("#27272a")
+            painter.fillRect(QRectF(left, 2.0, width, height), colour)
+        if hold_index >= 0:
+            left = hold_index * (width + gap)
+            painter.fillRect(QRectF(left, 0.0, width, 2.0), QColor("#f4f4f5"))
+        painter.end()
+
+
+class RecordScope(QWidget):
+    """The shape of the take, or of the last seconds while it records."""
+
+    COLUMNS = 480
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setMinimumHeight(120)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.samples = np.zeros(0, dtype=np.float32)
+        self.rate = 44100
+        self.message = "Press Record to start."
+        self.high = None
+        self.low = None
+
+    def set_message(self, text):
+        self.message = str(text or "")
+        self.samples = np.zeros(0, dtype=np.float32)
+        self.high = None
+        self.low = None
+        self.update()
+
+    def set_samples(self, samples, rate):
+        data = np.asarray(samples, dtype=np.float32).reshape(-1)
+        self.rate = max(1, int(rate))
+        self.samples = data
+        columns = self.COLUMNS
+        if data.size >= columns:
+            usable = (data.size // columns) * columns
+            blocks = data[:usable].reshape(columns, -1)
+            self.low = blocks.min(axis=1)
+            self.high = blocks.max(axis=1)
+        elif data.size:
+            self.low = data
+            self.high = data
+        else:
+            self.low = None
+            self.high = None
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        rect = self.rect()
+        painter.fillRect(rect, QColor("#111113"))
+        painter.setPen(QPen(QColor("#27272a"), 1))
+        middle = rect.center().y()
+        painter.drawLine(rect.left(), middle, rect.right(), middle)
+        for share in (0.25, 0.75):
+            y = int(rect.top() + rect.height() * share)
+            painter.drawLine(rect.left(), y, rect.right(), y)
+        if self.high is None or self.low is None or not len(self.high):
+            painter.setPen(QPen(QColor("#52525b"), 1))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.message)
+            painter.end()
+            return
+        count = len(self.high)
+        scale = (rect.height() / 2.0) - 4.0
+        painter.setPen(QPen(QColor("#3b82f6"), 1))
+        for x in range(count):
+            px = rect.left() + (x / float(max(1, count - 1))) * (rect.width() - 1)
+            top = middle - float(self.high[x]) * scale
+            bottom = middle - float(self.low[x]) * scale
+            if bottom - top < 1.0:
+                bottom = top + 1.0
+            painter.drawLine(QPointF(px, top), QPointF(px, bottom))
+        painter.setPen(QPen(QColor("#a1a1aa"), 1))
+        painter.drawText(rect.adjusted(8, 4, -8, -4), Qt.AlignmentFlag.AlignRight |
+                         Qt.AlignmentFlag.AlignTop,
+                         f"{fmt_clock(self.samples.size / float(self.rate))} at {self.rate:,} Hz")
+        painter.end()
+
+
+class RecordDialog(QDialog):
+    """Record a take: pick the device, watch the level, then use the take."""
+
+    def __init__(self, parent=None, rate=None, name="Recording"):
+        super().__init__(parent)
         self.setWindowTitle("Record from the Microphone")
-        self.setMinimumWidth(420)
+        self.setMinimumSize(600, 540)
+        self.setStyleSheet(RECORD_DIALOG_QSS)
         self.take = None
         self.recorder = None
+        self.devices = []
+        self._player = None
+        self._out = None
+        self._playing_take = False
+        self._temp_dir = None
+        self._gain_db = 0.0
+        self._countdown_left = 0
+        self._wanted_rate = int(rate or 0)
+        self._default_name = str(name or "Recording")
+
         layout = QVBoxLayout(self)
+        layout.setSpacing(8)
 
-        row = QHBoxLayout()
-        row.addWidget(QLabel("Rate:"))
+        # --- the input device and its settings
+        box = QGroupBox("Input")
+        grid = QGridLayout(box)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        self.combo_device = QComboBox()
+        self.combo_device.setMinimumWidth(300)
+        self.combo_device.setToolTip("Pick the microphone or the sound card input.")
+        self.combo_device.currentIndexChanged.connect(self._device_changed)
+        self.btn_refresh = QPushButton("Find devices again")
+        self.btn_refresh.setToolTip("Look for a microphone that was plugged in after "
+                                    "this window opened.")
+        self.btn_refresh.clicked.connect(lambda: self.refresh_devices())
+        grid.addWidget(QLabel("Microphone:"), 0, 0)
+        grid.addWidget(self.combo_device, 0, 1, 1, 2)
+        grid.addWidget(self.btn_refresh, 0, 3)
+
         self.combo_rate = QComboBox()
-        for rate in RECORD_RATES:
-            self.combo_rate.addItem(f"{rate:,} Hz", rate)
-        row.addWidget(self.combo_rate)
-        row.addWidget(QLabel("Channels:"))
+        self.combo_rate.setToolTip("Sample rate of the take. Most microphones use "
+                                   "44,100 or 48,000 Hz.")
         self.combo_channels = QComboBox()
-        self.combo_channels.addItem("Mono", 1)
-        self.combo_channels.addItem("Stereo", 2)
-        row.addWidget(self.combo_channels)
-        layout.addLayout(row)
+        self.combo_channels.setToolTip("Mono or stereo. Stereo needs a stereo input.")
+        self.slider_gain = QSlider(Qt.Orientation.Horizontal)
+        self.slider_gain.setRange(-24, 24)
+        self.slider_gain.setValue(0)
+        self.slider_gain.setTickInterval(6)
+        self.slider_gain.setSingleStep(1)
+        self.slider_gain.valueChanged.connect(self._gain_changed)
+        self.label_gain = QLabel("0.0 dB")
+        self.label_gain.setMinimumWidth(64)
+        self.label_gain.setObjectName("hint")
+        grid.addWidget(QLabel("Rate:"), 1, 0)
+        grid.addWidget(self.combo_rate, 1, 1)
+        grid.addWidget(QLabel("Channels:"), 1, 2)
+        grid.addWidget(self.combo_channels, 1, 3)
+        grid.addWidget(QLabel("Input gain:"), 2, 0)
+        grid.addWidget(self.slider_gain, 2, 1, 1, 2)
+        grid.addWidget(self.label_gain, 2, 3)
+        layout.addWidget(box)
 
+        # --- the level and the wave
+        level_row = QHBoxLayout()
+        self.meter = RecordMeter()
+        self.led_clip = QLabel("CLIP")
+        self.led_clip.setFixedWidth(38)
+        self.led_clip.setStyleSheet("color: #3f3f46; font-weight: bold;")
+        level_row.addWidget(self.meter, 1)
+        level_row.addWidget(self.led_clip)
+        layout.addLayout(level_row)
+
+        self.scope = RecordScope()
+        self.scope.setToolTip("The sound you record shows here as a wave.")
+        layout.addWidget(self.scope, 1)
+
+        clock_row = QHBoxLayout()
+        self.clock = QLabel("0:00.00")
+        self.clock.setObjectName("clock")
+        self.label_state = QLabel("Ready")
+        self.label_state.setObjectName("hint")
+        clock_row.addWidget(self.clock)
+        clock_row.addStretch(1)
+        clock_row.addWidget(self.label_state)
+        layout.addLayout(clock_row)
+
+        # --- the controls
+        buttons = QHBoxLayout()
         self.btn_record = QPushButton("Start Recording")
         self.btn_record.setCheckable(True)
+        self.btn_record.setMinimumWidth(150)
+        self.btn_record.setToolTip("Start or stop the take. Space does the same.")
         self.btn_record.clicked.connect(self._toggle)
-        layout.addWidget(self.btn_record)
+        self.btn_pause = QPushButton("Pause")
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setToolTip("Stop for a moment and go on in the same take.")
+        self.btn_pause.clicked.connect(self._toggle_pause)
+        self.btn_play = QPushButton("Play the take")
+        self.btn_play.setEnabled(False)
+        self.btn_play.clicked.connect(self._play_take)
+        self.btn_save = QPushButton("Save take...")
+        self.btn_save.setEnabled(False)
+        self.btn_save.setToolTip("Write the take to a WAV file on the disk.")
+        self.btn_save.clicked.connect(self._save_take)
+        buttons.addWidget(self.btn_record, 1)
+        buttons.addWidget(self.btn_pause)
+        buttons.addWidget(self.btn_play)
+        buttons.addWidget(self.btn_save)
+        layout.addLayout(buttons)
 
-        self.meter = QProgressBar()
-        self.meter.setRange(0, 100)
-        self.meter.setValue(0)
-        self.meter.setFormat("Level %p%")
-        layout.addWidget(self.meter)
+        options = QHBoxLayout()
+        options.addWidget(QLabel("Start after:"))
+        self.combo_countdown = QComboBox()
+        for seconds in (0, 3, 5, 10):
+            self.combo_countdown.addItem("no wait" if not seconds else f"{seconds} s",
+                                         seconds)
+        options.addWidget(self.combo_countdown)
+        options.addSpacing(10)
+        options.addWidget(QLabel("Take name:"))
+        self.edit_name = QLineEdit(self._default_name)
+        self.edit_name.setToolTip("The name the take gets in the audio editor.")
+        options.addWidget(self.edit_name, 1)
+        layout.addLayout(options)
 
-        self.clock = QLabel("0:00.00 recorded")
-        self.clock.setStyleSheet("color: #a1a1aa; font-family: Consolas;")
-        layout.addWidget(self.clock)
-
-        backend = audio_input_backend()
-        if backend is None:
-            self.message = QLabel("No microphone library is installed, so this window "
-                                  "cannot record yet. Run: pip install sounddevice")
-        else:
-            self.message = QLabel(f"Microphone library: {backend}. The app records "
-                                  "from the default input device.")
+        self.message = QLabel("")
         self.message.setWordWrap(True)
-        self.message.setStyleSheet("color: #a1a1aa;")
+        self.message.setObjectName("hint")
         layout.addWidget(self.message)
 
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
-                                   QDialogButtonBox.StandardButton.Cancel)
-        self.btn_ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        box_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                       QDialogButtonBox.StandardButton.Cancel)
+        self.btn_ok = box_buttons.button(QDialogButtonBox.StandardButton.Ok)
         self.btn_ok.setText("Use This Take")
+        self.btn_ok.setObjectName("primary")
         self.btn_ok.setEnabled(False)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
+        box_buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancel")
+        box_buttons.accepted.connect(self.accept)
+        box_buttons.rejected.connect(self.reject)
+        layout.addWidget(box_buttons)
 
         self.timer = QTimer(self)
-        self.timer.setInterval(80)
+        self.timer.setInterval(50)
         self.timer.timeout.connect(self._tick)
+        self.count_timer = QTimer(self)
+        self.count_timer.setInterval(1000)
+        self.count_timer.timeout.connect(self._countdown_tick)
 
+        self.refresh_devices()
+
+    # --- the device list --------------------------------------------------
+    def refresh_devices(self):
+        """Look for the input devices again and keep the pick when it is there."""
+        self.devices = audio_input_devices()
+        wanted = self.combo_device.currentData() or {}
+        wanted_index = wanted.get("index") if isinstance(wanted, dict) else None
+        self.combo_device.blockSignals(True)
+        self.combo_device.clear()
+        for device in self.devices:
+            self.combo_device.addItem(device_label(device), device)
+        if wanted_index is not None:
+            for row in range(self.combo_device.count()):
+                data = self.combo_device.itemData(row) or {}
+                if data.get("index") == wanted_index:
+                    self.combo_device.setCurrentIndex(row)
+                    break
+        self.combo_device.blockSignals(False)
+
+        backend = audio_input_backend()
+        if not self.devices:
+            if backend is None:
+                self.message.setText(
+                    "No microphone library is installed, so this window cannot "
+                    "record yet. Run: pip install sounddevice")
+            else:
+                self.message.setText(
+                    f"Microphone library: {backend}. No input device was found. "
+                    "Plug in a microphone, then press Find devices again.")
+            self.combo_device.setEnabled(False)
+            self.btn_record.setEnabled(False)
+            self.btn_refresh.setText("Look again")
+            self.scope.set_message("No microphone found.")
+            self.label_state.setText("No microphone")
+            return
+        self.combo_device.setEnabled(True)
+        self.btn_record.setEnabled(True)
+        self.label_state.setText("Ready")
+        self.scope.set_message("Press Record to start.")
+        self._device_changed()
+        self.btn_refresh.setText("Find devices again")
+
+    def _device_changed(self, *args):
+        device = self.combo_device.currentData() or {}
+        backend = audio_input_backend() or "no library"
+        rate = int(device.get("rate") or 44100)
+        self.combo_rate.clear()
+        wanted = [rate] + [r for r in RECORD_RATES if r != rate]
+        if self._wanted_rate and self._wanted_rate not in wanted:
+            wanted.insert(0, self._wanted_rate)
+        for item in wanted:
+            self.combo_rate.addItem(f"{item:,} Hz", int(item))
+        if self._wanted_rate:
+            row = self.combo_rate.findData(self._wanted_rate)
+            if row >= 0:
+                self.combo_rate.setCurrentIndex(row)
+        channels = max(1, int(device.get("channels") or 1))
+        self.combo_channels.clear()
+        if channels >= 2:
+            self.combo_channels.addItem("Stereo", 2)
+        self.combo_channels.addItem("Mono", 1)
+        self.message.setText(
+            f"Microphone library: {backend}. Recording from {device_label(device)}.")
+
+    def selected_device(self):
+        """The device the window will open, as the dict from the device list."""
+        return self.combo_device.currentData() or {}
+
+    # --- gain -------------------------------------------------------------
+    def _gain_changed(self, value):
+        self._gain_db = float(value)
+        self.label_gain.setText(f"{self._gain_db:+.1f} dB")
+
+    # --- record, pause, stop ---------------------------------------------
     def _toggle(self, on):
-        if on:
-            self._begin()
-        else:
+        if not on:
+            if self.count_timer.isActive():
+                self.count_timer.stop()
+                self.clock.setText("0:00.00")
+                self.label_state.setText("Ready")
+                return
             self._finish()
+            return
+        wait = int(self.combo_countdown.currentData() or 0)
+        if wait > 0:
+            self._countdown_left = wait
+            self.clock.setText(str(wait))
+            self.label_state.setText("Starting")
+            self.count_timer.start()
+            return
+        self._begin()
+
+    def _countdown_tick(self):
+        self._countdown_left -= 1
+        if self._countdown_left > 0:
+            self.clock.setText(str(self._countdown_left))
+            return
+        self.count_timer.stop()
+        self._begin()
 
     def _begin(self):
-        rate = int(self.combo_rate.currentData() or 44100)
+        device = self.selected_device()
+        rate = int(self.combo_rate.currentData() or device.get("rate") or 44100)
         channels = int(self.combo_channels.currentData() or 1)
-        self.recorder = AudioRecorder(rate, channels)
+        self.take = None
+        self.btn_ok.setEnabled(False)
+        self.btn_play.setEnabled(False)
+        self.btn_save.setEnabled(False)
+        self.meter.reset()
+        self.recorder = AudioRecorder(rate, channels, device=device.get("index"))
         if not self.recorder.start():
             self.btn_record.blockSignals(True)
             self.btn_record.setChecked(False)
             self.btn_record.blockSignals(False)
             self.btn_record.setText("Start Recording")
             self.message.setText(self.recorder.error or "The microphone did not open.")
+            self.label_state.setText("The microphone did not open")
             self.recorder = None
             return
         self.btn_record.setText("Stop Recording")
-        self.btn_ok.setEnabled(False)
+        self.btn_pause.setEnabled(True)
+        self.btn_pause.setText("Pause")
+        self.label_state.setText("Recording")
+        self.scope.set_message("Listening...")
         self.timer.start()
 
-    def _finish(self):
+    def _toggle_pause(self):
+        if self.recorder is None:
+            return
+        if self.recorder.paused:
+            self.recorder.resume()
+            self.btn_pause.setText("Pause")
+            self.label_state.setText("Recording")
+            self.message.setText("Recording again.")
+        else:
+            self.recorder.pause()
+            self.btn_pause.setText("Resume")
+            self.label_state.setText("Paused")
+            self.message.setText("Paused. Press Resume or P to go on.")
+
+    def _finish(self, why=""):
         self.timer.stop()
+        self.count_timer.stop()
         self.btn_record.blockSignals(True)
         self.btn_record.setChecked(False)
         self.btn_record.blockSignals(False)
         self.btn_record.setText("Start Recording")
-        self.meter.setValue(0)
-        if self.recorder is None:
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setText("Pause")
+        self.meter.set_level(0.0)
+        recorder = self.recorder
+        self.recorder = None
+        if recorder is None:
             return
-        samples = self.recorder.stop()
-        if samples.size:
-            self.take = (samples, self.recorder.rate)
-            self.btn_ok.setEnabled(True)
-            self.clock.setText(f"{fmt_clock(self.recorder.seconds())} ready to use")
-            self.message.setText("Press Use This Take to put it in the audio editor.")
-        else:
-            self.message.setText("Nothing was recorded. Check the microphone and try again.")
+        samples = apply_record_gain(recorder.stop(), self._gain_db)
+        rate = recorder.rate
+        if not samples.size:
+            self.message.setText(why or "Nothing was recorded. Check the microphone "
+                                        "and the input device, then try again.")
+            self.label_state.setText("Nothing recorded")
+            self.scope.set_message("Nothing was recorded.")
+            return
+        self.take = (samples, rate)
+        peak = float(np.abs(samples).max())
+        self.scope.set_samples(samples, rate)
+        self.clock.setText(fmt_clock(len(samples) / float(rate)))
+        self.btn_ok.setEnabled(True)
+        self.btn_play.setEnabled(True)
+        self.btn_save.setEnabled(True)
+        clipped = recorder.clipped > 0 or peak >= 0.999
+        self.led_clip.setStyleSheet("color: #ef4444; font-weight: bold;"
+                                    if clipped else
+                                    "color: #3f3f46; font-weight: bold;")
+        self.label_state.setText("Ready to use")
+        bits = [why] if why else []
+        bits.append(f"{fmt_clock(len(samples) / float(rate))} of sound at {rate:,} Hz.")
+        bits.append(f"Peak {record_dbfs(peak):.1f} dB.")
+        if self._gain_db:
+            bits.append(f"Input gain {self._gain_db:+.1f} dB.")
+        if clipped:
+            bits.append("The top of the wave is flat. Lower the input level and "
+                        "record again, or turn the input gain down.")
+        bits.append("Press Use This Take to put it in the audio editor.")
+        self.message.setText(" ".join(bits))
 
     def _tick(self):
         if self.recorder is None:
             return
-        self.meter.setValue(int(round(self.recorder.level * 100.0)))
-        self.clock.setText(f"{fmt_clock(self.recorder.seconds())} recorded")
+        self.meter.set_level(self.recorder.level, self.recorder.clipped > 0)
+        self.led_clip.setStyleSheet("color: #ef4444; font-weight: bold;"
+                                    if self.recorder.clipped > 0 else
+                                    "color: #3f3f46; font-weight: bold;")
+        self.clock.setText(fmt_clock(self.recorder.seconds()))
+        self.scope.set_samples(self.recorder.tail(3.0), self.recorder.rate)
+        if self.recorder.seconds() >= self.recorder.max_seconds - 0.05:
+            self._finish("The take reached the length limit and stopped.")
+
+    # --- the take ---------------------------------------------------------
+    def take_name(self):
+        return (self.edit_name.text() or "").strip() or "Recording"
+
+    def _play_take(self):
+        if self.take is None:
+            return
+        if self._playing_take:
+            self._stop_take_play()
+            return
+        samples, rate = self.take
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
+        except Exception as exc:
+            self.message.setText(f"The sound player is not ready: {exc}")
+            return
+        if self._temp_dir is None:
+            self._temp_dir = tempfile.mkdtemp(prefix="omnipixel_record_")
+        path = os.path.join(self._temp_dir, "take.wav")
+        try:
+            write_wav(path, samples, rate)
+            if self._player is None:
+                self._player = QMediaPlayer(self)
+                self._out = QAudioOutput(self)
+                self._player.setAudioOutput(self._out)
+            self._out.setVolume(0.9)
+            self._player.stop()
+            self._player.setSource(QUrl.fromLocalFile(path))
+            self._player.play()
+            self._playing_take = True
+            self.btn_play.setText("Stop the take")
+            self.message.setText("Playing the take...")
+        except Exception as exc:
+            self.message.setText(f"The take did not play: {exc}")
+
+    def _stop_take_play(self):
+        if self._player is not None:
+            try:
+                self._player.stop()
+            except Exception:
+                pass
+        self._playing_take = False
+        self.btn_play.setText("Play the take")
+
+    def _save_take(self):
+        if self.take is None:
+            return
+        samples, rate = self.take
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save the take",
+            os.path.join(data_subfolder("recordings"), self.take_name() + ".wav"),
+            "Wave sound (*.wav)")
+        if not path:
+            return
+        try:
+            write_wav(path, samples, rate, 24)
+        except Exception as exc:
+            self.message.setText(f"Could not save the take: {exc}")
+            return
+        self.message.setText(f"Saved {os.path.basename(path)}.")
+
+    def _cleanup(self):
+        self.timer.stop()
+        self.count_timer.stop()
+        if self.recorder is not None:
+            try:
+                self.recorder.stop()
+            except Exception:
+                pass
+            self.recorder = None
+        self._stop_take_play()
+        if self._player is not None:
+            try:
+                self._player.setSource(QUrl())
+            except Exception:
+                pass
+        if self._temp_dir is not None:
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            self._temp_dir = None
+
+    def accept(self):
+        if self.recorder is not None:
+            self._finish()
+        if self.take is None:
+            return
+        self._cleanup()
+        super().accept()
 
     def reject(self):
-        if self.recorder is not None and self.recorder.recording:
-            self.recorder.stop()
-        self.timer.stop()
+        self._cleanup()
         super().reject()
+
+    def closeEvent(self, event):
+        self._cleanup()
+        super().closeEvent(event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key.Key_Space:
+            self.btn_record.click()
+            return
+        if key == Qt.Key.Key_P and self.btn_pause.isEnabled():
+            self._toggle_pause()
+            return
+        if key == Qt.Key.Key_R and self.btn_play.isEnabled():
+            self._play_take()
+            return
+        super().keyPressEvent(event)
+
+def mix_audio_tracks(tracks, begin=None, end=None):
+    """Add track dicts together, with the level of each one.
+
+    A muted track stays out of the mix. When a track is solo, only the solo
+    tracks are heard. Each track dict holds ``data``, ``level`` (0 to 150),
+    ``mute`` and ``solo``. Returns None when no track can be heard.
+    """
+    with_sound = [track for track in tracks
+                  if track.get("data") is not None and len(track["data"])]
+    solo = [track for track in with_sound if track.get("solo")]
+    usable = solo or [track for track in with_sound if not track.get("mute")]
+    if not usable:
+        return None
+    total = max(int(len(track["data"])) for track in usable)
+    begin = 0 if begin is None else int(max(0, begin))
+    end = total if end is None else int(min(total, end))
+    if end <= begin:
+        return None
+    channels = max(int(np.asarray(track["data"]).shape[-1]) for track in usable)
+    mix = np.zeros((end - begin, channels), np.float32)
+    for track in usable:
+        data = np.asarray(track["data"][begin:end], np.float32)
+        if data.ndim == 1:
+            data = data[:, None]
+        if data.shape[1] == 1 and channels > 1:
+            data = np.repeat(data, channels, axis=1)
+        elif data.shape[1] < channels:
+            data = np.pad(data, ((0, 0), (0, channels - data.shape[1])))
+        level = max(0.0, float(track.get("level", 100)) / 100.0)
+        mix[:data.shape[0]] += data * level
+    return np.ascontiguousarray(np.clip(mix, -1.0, 1.0), np.float32)
 
 
 class AudioEditor(QWidget):
@@ -18999,10 +21471,11 @@ class AudioEditor(QWidget):
     def __init__(self, app_ref=None):
         super().__init__()
         self.app = app_ref
-        self.data = None
+        self.tracks = [self._blank_track("Track 1")]
+        self.active = 0
         self.rate = 44100
-        self.path = None
         self.name = "Audio"
+        self.linked_video = ""
         self.sel = (0, 0)
         self.playhead = 0
         self.view_start = 0
@@ -19013,12 +21486,18 @@ class AudioEditor(QWidget):
         self.dirty = False
         self.loop = False
         self.volume = 80
+        self.export_bitrate = "192k"
+        self._save_bit_depth = 16
+        self._save_kind = None
+        self.chapters = []
         self._player = None
         self._out = None
+        self._output_devices = []
         self._play_origin = 0
         self._play_end = 0
         self._looping = False
         self._pending_seek = None
+        self._play_grace = 0
         self._temp_dir = None
         self._play_file = None
         self._timer = QTimer(self)
@@ -19028,6 +21507,70 @@ class AudioEditor(QWidget):
         # The sound tools must not make the picture workspace any wider.
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self._build_ui()
+
+    # --- tracks ----------------------------------------------------------
+    # A tab holds one or more tracks. The tools work on the active track,
+    # and the wave view draws every track as its own row. All tracks in a
+    # tab share one sample rate, so the rows line up in time.
+    MAX_TRACKS = 12
+
+    def _blank_track(self, name):
+        return {"name": name or "Track", "data": None, "path": None,
+                "undo": [], "redo": [], "mute": False, "solo": False,
+                "level": 100}
+
+    def _track(self):
+        """The track that the tools change."""
+        if not self.tracks:
+            self.tracks = [self._blank_track("Track 1")]
+        self.active = max(0, min(int(getattr(self, "active", 0)),
+                                 len(self.tracks) - 1))
+        return self.tracks[self.active]
+
+    @property
+    def data(self):
+        return self._track()["data"]
+
+    @data.setter
+    def data(self, value):
+        self._track()["data"] = value
+
+    @property
+    def path(self):
+        return self._track()["path"]
+
+    @path.setter
+    def path(self, value):
+        self._track()["path"] = value
+
+    @property
+    def undo_stack(self):
+        return self._track()["undo"]
+
+    @undo_stack.setter
+    def undo_stack(self, value):
+        self._track()["undo"] = list(value)
+
+    @property
+    def redo_stack(self):
+        return self._track()["redo"]
+
+    @redo_stack.setter
+    def redo_stack(self, value):
+        self._track()["redo"] = list(value)
+
+    def _has_sound(self):
+        """True when at least one track holds samples."""
+        return any(track["data"] is not None and len(track["data"])
+                   for track in self.tracks)
+
+    def timeline_frames(self):
+        """The length of the longest track, in samples."""
+        total = 0
+        for track in self.tracks:
+            if track["data"] is not None:
+                total = max(total, int(len(track["data"])))
+        return total
 
     # --- building --------------------------------------------------------
     def _build_ui(self):
@@ -19049,6 +21592,18 @@ class AudioEditor(QWidget):
         self.btn_export = QPushButton("Export Selection...")
         self.btn_export.setToolTip("Write only the selected part to a file")
         self.btn_export.clicked.connect(self.export_selection)
+        self.btn_studio = QPushButton("Music Studio...")
+        self.btn_studio.setToolTip(
+            "Open the Music Studio and put the sample in a new sound tab")
+        self.btn_studio.clicked.connect(self.open_music_studio)
+        self.btn_session = QPushButton("Session...")
+        self.btn_session.setToolTip(
+            "Open a session of tracks and clips, or open the mix in a tab")
+        self.btn_session.clicked.connect(self.open_session)
+        self.btn_publish = QPushButton("Publish...")
+        self.btn_publish.setToolTip(
+            "Write an audiobook or a podcast episode with tags, chapters and a feed")
+        self.btn_publish.clicked.connect(self.publish_audio)
         self.btn_play = QPushButton("Play")
         self.btn_play.setToolTip("Play the sound (Space)")
         self.btn_play.clicked.connect(self.toggle_play)
@@ -19058,13 +21613,19 @@ class AudioEditor(QWidget):
         self.chk_loop = QCheckBox("Loop Selection")
         self.chk_loop.setToolTip("Play the selected part again and again")
         self.chk_loop.toggled.connect(self._set_loop)
-        self.combo_rate = QComboBox()
-        for label, value in (("1.0x Speed", 1.0), ("0.5x Speed", 0.5),
-                             ("0.75x Speed", 0.75), ("1.5x Speed", 1.5),
-                             ("2.0x Speed", 2.0)):
-            self.combo_rate.addItem(label, value)
-        self.combo_rate.setToolTip("Play faster or slower without changing the pitch")
-        self.combo_rate.currentIndexChanged.connect(self._set_playback_rate)
+        self.slider_rate = QSlider(Qt.Orientation.Horizontal)
+        self.slider_rate.setRange(25, 200)
+        self.slider_rate.setSingleStep(5)
+        self.slider_rate.setPageStep(25)
+        self.slider_rate.setValue(100)
+        self.slider_rate.setFixedWidth(110)
+        self.slider_rate.setToolTip("Play faster or slower without changing the "
+                                    "pitch. 100 is normal speed.")
+        self.slider_rate.valueChanged.connect(self._set_playback_rate)
+        self.lbl_rate = QLabel("1.00x")
+        self.lbl_rate.setStyleSheet("color: #a1a1aa; font-family: Consolas;")
+        self.lbl_rate.setMinimumWidth(42)
+        self.lbl_rate.setToolTip("The speed the slider sets")
         self.slider_volume = QSlider(Qt.Orientation.Horizontal)
         self.slider_volume.setRange(0, 100)
         self.slider_volume.setValue(self.volume)
@@ -19083,8 +21644,12 @@ class AudioEditor(QWidget):
         for widget in (self.btn_open, self.btn_record, self.btn_save, self.btn_export):
             top.addWidget(widget)
         top.addSpacing(8)
-        for widget in (self.btn_play, self.btn_stop, self.chk_loop, self.combo_rate):
+        for widget in (self.btn_studio, self.btn_session, self.btn_publish,
+                       self.btn_play, self.btn_stop, self.chk_loop):
             top.addWidget(widget)
+        top.addWidget(QLabel("Speed:"))
+        top.addWidget(self.slider_rate)
+        top.addWidget(self.lbl_rate)
         top.addWidget(QLabel("Vol:"))
         top.addWidget(self.slider_volume)
         top.addWidget(self.lbl_clock)
@@ -19092,6 +21657,21 @@ class AudioEditor(QWidget):
         top.addWidget(self.btn_undo)
         top.addWidget(self.btn_redo)
         root.addLayout(top)
+
+        output_row = QHBoxLayout()
+        output_row.setSpacing(4)
+        output_row.addWidget(QLabel("Listen through:"))
+        self.combo_output = QComboBox()
+        self.combo_output.setMinimumWidth(190)
+        self.combo_output.setMaximumWidth(300)
+        self.combo_output.setToolTip(
+            "Pick the speakers or headphones for playback. The list is read "
+            "again each time an audio tab opens.")
+        self.refresh_output_devices()
+        self.combo_output.currentIndexChanged.connect(self._output_changed)
+        output_row.addWidget(self.combo_output)
+        output_row.addStretch(1)
+        root.addLayout(output_row)
 
         edit_row = QHBoxLayout()
         edit_row.setSpacing(4)
@@ -19141,8 +21721,13 @@ class AudioEditor(QWidget):
 
         center = QVBoxLayout()
         center.setSpacing(3)
+        center.addWidget(self._build_track_panel())
         self.wave = AudioWaveform(self)
         center.addWidget(self.wave, stretch=1)
+        self.scroll_wave = QScrollBar(Qt.Orientation.Horizontal)
+        self.scroll_wave.setToolTip("Move the view along the whole sound")
+        self.scroll_wave.valueChanged.connect(self._scroll_wave_moved)
+        center.addWidget(self.scroll_wave)
         self.lbl_hint = QLabel("Drag on the wave to select part of the sound. "
                                "Click to move the playhead. Wheel to zoom.")
         self.lbl_hint.setStyleSheet("color: #71717a; font-size: 11px;")
@@ -19154,11 +21739,66 @@ class AudioEditor(QWidget):
 
         body.addWidget(self._build_effect_panel())
         root.addLayout(body, stretch=1)
-        self._needs_audio += [self.btn_save, self.btn_export, self.btn_play, self.btn_stop,
+        self._needs_audio += [self.btn_save, self.btn_export, self.btn_publish,
+                              self.btn_play, self.btn_stop,
                               self.btn_cut, self.btn_copy, self.btn_paste, self.btn_delete,
                               self.btn_trim, self.btn_zero, self.btn_loud,
                               self.btn_reverse, self.btn_invert]
+        self._fill_tracks()
         self._sync_buttons()
+
+    def _build_track_panel(self):
+        """The track buttons: new, add, copy, remove, move, mix and stems."""
+        box = QGroupBox("TRACKS")
+        outer = QVBoxLayout(box)
+        outer.setContentsMargins(6, 4, 6, 4)
+        outer.setSpacing(3)
+        box.setToolTip(
+            "Click a track in the wave to work on its sound. Right-click a "
+            "track to rename it, set its level, mute it or solo it.")
+
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.btn_track_new = QPushButton("New Track")
+        self.btn_track_new.setToolTip(
+            "Add an empty track, ready for a recording or a paste")
+        self.btn_track_new.clicked.connect(self.new_track)
+        self.btn_track_add = QPushButton("Add Files...")
+        self.btn_track_add.setToolTip(
+            "Add one or more sound files to this tab, one track for each")
+        self.btn_track_add.clicked.connect(self.add_tracks_from_files)
+        self.btn_track_copy = QPushButton("Duplicate")
+        self.btn_track_copy.setToolTip("Add a copy of the active track")
+        self.btn_track_copy.clicked.connect(self.duplicate_track)
+        self.btn_track_del = QPushButton("Remove")
+        self.btn_track_del.setToolTip("Take the active track out of the tab")
+        self.btn_track_del.clicked.connect(self.remove_track)
+        self.btn_track_up = QPushButton("Up")
+        self.btn_track_up.setToolTip("Move the active track up the list")
+        self.btn_track_up.clicked.connect(lambda: self.move_track(-1))
+        self.btn_track_down = QPushButton("Down")
+        self.btn_track_down.setToolTip("Move the active track down the list")
+        self.btn_track_down.clicked.connect(lambda: self.move_track(1))
+        self.btn_track_mix = QPushButton("Mix Down")
+        self.btn_track_mix.setToolTip(
+            "Add every track that is on together as one new track")
+        self.btn_track_mix.clicked.connect(self.mix_down)
+        self.btn_track_stems = QPushButton("Export Stems...")
+        self.btn_track_stems.setToolTip("Write one WAV file for each track")
+        self.btn_track_stems.clicked.connect(self.export_stems)
+        self._track_buttons = [self.btn_track_new, self.btn_track_add,
+                               self.btn_track_copy, self.btn_track_del,
+                               self.btn_track_up, self.btn_track_down,
+                               self.btn_track_mix, self.btn_track_stems]
+        rows = (QHBoxLayout(), QHBoxLayout())
+        for line in rows:
+            line.setSpacing(4)
+        for index, widget in enumerate(self._track_buttons):
+            rows[0 if index < 4 else 1].addWidget(widget)
+        for line in rows:
+            line.addStretch(1)
+            outer.addLayout(line)
+        return box
 
     def _build_tool_panel(self):
         scroll = QScrollArea()
@@ -19269,6 +21909,23 @@ class AudioEditor(QWidget):
         fade_row.addWidget(self.btn_fade_in)
         fade_row.addWidget(self.btn_fade_out)
         level_box.addLayout(fade_row)
+        self.spin_loudness = QDoubleSpinBox()
+        self.spin_loudness.setRange(-30.0, -5.0)
+        self.spin_loudness.setDecimals(1)
+        self.spin_loudness.setValue(-14.0)
+        self.spin_loudness.setSuffix(" LUFS")
+        self.spin_loudness.setToolTip("The loudness YouTube and TikTok expect: about -14 LUFS")
+        btn_loudness = QPushButton("Normalize")
+        btn_loudness.setToolTip("Bring the sound to this loudness, then stop the peak from clipping")
+        btn_loudness.clicked.connect(self.apply_loudness)
+        row = QHBoxLayout()
+        row.addWidget(self.spin_loudness)
+        row.addWidget(btn_loudness)
+        level_box.addLayout(row)
+        self.lbl_loudness = QLabel("Loudness: press Measure")
+        self.lbl_loudness.setStyleSheet("color: #a1a1aa;")
+        self.lbl_loudness.setWordWrap(True)
+        level_box.addWidget(self.lbl_loudness)
         column.addWidget(level)
 
         filters = QGroupBox("FILTERS && TONE")
@@ -19391,6 +22048,34 @@ class AudioEditor(QWidget):
         dyn_box.addLayout(row)
         column.addWidget(dynamics)
 
+        creator = QGroupBox("CREATOR TOOLS")
+        creator_box = QVBoxLayout(creator)
+        btn_music = QPushButton("Music Bed...")
+        btn_music.setToolTip("Put music under this sound and duck it when the voice is loud")
+        btn_music.clicked.connect(self.open_music_bed)
+        btn_mix = QPushButton("Mix Tracks...")
+        btn_mix.setToolTip("Mix several sounds with a level for each one")
+        btn_mix.clicked.connect(self.open_mix_tracks)
+        btn_measure = QPushButton("Measure Loudness")
+        btn_measure.clicked.connect(self.measure_current_loudness)
+        for widget in (btn_music, btn_mix, btn_measure):
+            creator_box.addWidget(widget)
+        quality_row = QHBoxLayout()
+        quality_row.addWidget(QLabel("Export quality:"))
+        self.combo_quality = QComboBox()
+        for label, value in (("128 kb/s", "128k"), ("192 kb/s", "192k"),
+                             ("256 kb/s", "256k"), ("320 kb/s", "320k")):
+            self.combo_quality.addItem(label, value)
+        self.combo_quality.setCurrentIndex(1)
+        self.combo_quality.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.combo_quality.setMinimumContentsLength(4)
+        self.combo_quality.setToolTip("Bit rate for MP3, OGG and M4A exports")
+        self.combo_quality.currentIndexChanged.connect(self._set_bitrate)
+        quality_row.addWidget(self.combo_quality, 1)
+        creator_box.addLayout(quality_row)
+        column.addWidget(creator)
+
         speed = QGroupBox("SPEED")
         speed_box = QVBoxLayout(speed)
         self.spin_speed = QDoubleSpinBox()
@@ -19407,6 +22092,45 @@ class AudioEditor(QWidget):
         row.addWidget(self.btn_speed)
         speed_box.addLayout(row)
         column.addWidget(speed)
+
+        match = QGroupBox("KEY && TEMPO MATCH")
+        match_box = QVBoxLayout(match)
+        self.btn_analyse = QPushButton("Analyse Sound")
+        self.btn_analyse.setToolTip(
+            "Find the key, the tempo and the chord of each bar of this track")
+        self.btn_analyse.clicked.connect(self.analyse_sound)
+        match_box.addWidget(self.btn_analyse)
+        self.lbl_analyse = QLabel("Key: —   Tempo: —   Chords: —")
+        self.lbl_analyse.setStyleSheet("color: #a1a1aa;")
+        self.lbl_analyse.setWordWrap(True)
+        match_box.addWidget(self.lbl_analyse)
+        row = QHBoxLayout()
+        self.spin_tempo = QSpinBox()
+        self.spin_tempo.setRange(40, 240)
+        self.spin_tempo.setValue(120)
+        self.spin_tempo.setSuffix(" BPM")
+        self.spin_tempo.setToolTip("The tempo this sound should match")
+        self.btn_tempo_match = QPushButton("Stretch to Tempo")
+        self.btn_tempo_match.setToolTip(
+            "Make the sound faster or slower to match this tempo, and keep "
+            "the pitch")
+        self.btn_tempo_match.clicked.connect(
+            lambda: self.stretch_to_tempo())
+        row.addWidget(self.spin_tempo)
+        row.addWidget(self.btn_tempo_match)
+        match_box.addLayout(row)
+        row = QHBoxLayout()
+        self.combo_target_key = QComboBox()
+        self.combo_target_key.addItems(NOTE_NAMES)
+        self.combo_target_key.setToolTip("The key this sound should match")
+        self.btn_key_match = QPushButton("Pitch to Key")
+        self.btn_key_match.setToolTip(
+            "Move the sound up or down to this key, and keep the length")
+        self.btn_key_match.clicked.connect(lambda: self.pitch_to_key())
+        row.addWidget(self.combo_target_key)
+        row.addWidget(self.btn_key_match)
+        match_box.addLayout(row)
+        column.addWidget(match)
 
         analyzer = QGroupBox("ANALYZER")
         an_box = QVBoxLayout(analyzer)
@@ -19435,9 +22159,316 @@ class AudioEditor(QWidget):
                               if w not in self._needs_audio]
         return scroll
 
+    # --- the tracks ------------------------------------------------------
+    def _fill_tracks(self):
+        """Keep the track buttons and the wave in step with the tracks."""
+        self._sync_track_buttons()
+        if hasattr(self, "wave"):
+            self.wave.update()
+
+    def _sync_track_buttons(self):
+        buttons = getattr(self, "_track_buttons", None)
+        if not buttons:
+            return
+        track = self._track()
+        only_one = len(self.tracks) <= 1
+        self.btn_track_copy.setEnabled(track["data"] is not None)
+        self.btn_track_del.setEnabled(not only_one)
+        self.btn_track_up.setEnabled(not only_one and self.active > 0)
+        self.btn_track_down.setEnabled(not only_one and
+                                       self.active < len(self.tracks) - 1)
+        self.btn_track_mix.setEnabled(len(self.tracks) > 1)
+        self.btn_track_stems.setEnabled(self._has_sound())
+
+    def _next_track_name(self):
+        used = {track["name"] for track in self.tracks}
+        number = 1
+        while "Track %d" % number in used:
+            number += 1
+        return "Track %d" % number
+
+    def add_track(self, data=None, rate=None, path=None, name=None,
+                  select=True):
+        """Add a track with its own sound. Returns the index of the track."""
+        if len(self.tracks) >= self.MAX_TRACKS:
+            self._say(f"A tab keeps {self.MAX_TRACKS} tracks.")
+            return None
+        if data is not None:
+            data = np.asarray(data, dtype=np.float32)
+            if data.ndim == 1:
+                data = data[:, None]
+            if data.ndim > 2:
+                data = data.reshape(data.shape[0], -1)
+            rate = int(rate or self.rate)
+            if not self._has_sound():
+                self.rate = max(1000, int(rate))
+            elif rate != self.rate:
+                data = resample_audio_data(data, rate, self.rate)
+            data = np.ascontiguousarray(data, dtype=np.float32)
+        track = self._blank_track(name or (os.path.basename(path) if path
+                                           else self._next_track_name()))
+        track["data"] = data
+        track["path"] = path
+        self.tracks.append(track)
+        if select:
+            self.set_active(len(self.tracks) - 1)
+        else:
+            self._fill_tracks()
+        self.mark_dirty(True)
+        return len(self.tracks) - 1
+
+    def set_active(self, index):
+        """Work on another track in this tab."""
+        if not self.tracks:
+            return
+        index = max(0, min(int(index), len(self.tracks) - 1))
+        changed = index != self.active
+        if changed:
+            self.stop()
+        self.active = index
+        self.sel = (0, 0)
+        self.clamp_sel()
+        self.clamp_view()
+        self._fill_tracks()
+        self.refresh()
+        track = self.tracks[index]
+        if changed:
+            length = (fmt_clock(len(track["data"]) / self.rate)
+                      if track["data"] is not None else "no sound yet")
+            self._say(f"Track {track['name']}: {length}.")
+
+    def new_track(self):
+        """Add an empty track, ready for a recording or a paste."""
+        index = self.add_track(None, None, None, None, select=True)
+        if index is None:
+            return None
+        self._say("Empty track %d is ready. Record into it, or paste a sound."
+                  % (index + 1))
+        return index
+
+    def add_tracks_from_files(self):
+        """Add one or more sound files to this tab, one track for each."""
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add tracks", "",
+                                                AUDIO_OPEN_FILTER)
+        if not paths:
+            return []
+        added = []
+        for path in paths:
+            try:
+                data, rate = read_any_audio(path)
+            except Exception as exc:
+                QMessageBox.critical(
+                    self, "Add tracks",
+                    f"Could not read {os.path.basename(path)}:\n{exc}")
+                continue
+            index = self.add_track(data, rate, path,
+                                   os.path.basename(path), select=False)
+            if index is not None:
+                added.append(index)
+        if added:
+            self.set_active(added[-1])
+            self._say(f"Added {len(added)} track(s). Drag on a lane to work "
+                      "on that track.")
+        return added
+
+    def duplicate_track(self):
+        """Add a copy of the active track."""
+        track = self._track()
+        if track["data"] is None:
+            self._say("Put a sound in this track first.")
+            return None
+        index = self.add_track(track["data"].copy(), None, None,
+                              track["name"] + " copy")
+        if index is None:
+            return None
+        self._say("Copied the track. Both tracks hold the same sound.")
+        return index
+
+    def remove_track(self, index=None, confirm=True):
+        """Take a track out of the tab."""
+        if len(self.tracks) <= 1:
+            self._say("A tab keeps at least one track. Use Cut or Delete "
+                      "to take the sound away.")
+            return False
+        index = self.active if index is None else int(index)
+        if not 0 <= index < len(self.tracks):
+            return False
+        if confirm:
+            answer = QMessageBox.question(
+                self, "Remove the track",
+                "Remove the track %s and its sound from this tab?"
+                % self.tracks[index]["name"],
+                QMessageBox.StandardButton.Yes |
+                QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        self.stop()
+        gone = self.tracks.pop(index)
+        self.active = max(0, min(index, len(self.tracks) - 1))
+        self.sel = (0, 0)
+        self.clamp_sel()
+        self.clamp_view()
+        self.mark_dirty(True)
+        self._fill_tracks()
+        self.refresh(f"Removed the track {gone['name']}.")
+        return True
+
+    def move_track(self, delta):
+        """Move the active track up or down the list."""
+        index = self.active
+        target = max(0, min(len(self.tracks) - 1, index + int(delta)))
+        if target == index:
+            return False
+        track = self.tracks.pop(index)
+        self.tracks.insert(target, track)
+        self.active = target
+        self.mark_dirty(True)
+        self._fill_tracks()
+        if hasattr(self, "wave"):
+            self.wave.update()
+        self._say(f"{track['name']} is now track {target + 1}.")
+        return True
+
+    def _audible_tracks(self):
+        """The tracks that the play and the mix use."""
+        with_sound = [track for track in self.tracks
+                      if track["data"] is not None and len(track["data"])]
+        solo = [track for track in with_sound if track["solo"]]
+        if solo:
+            return solo
+        return [track for track in with_sound if not track["mute"]]
+
+    def mix_audible(self, begin=None, end=None):
+        """The sound of every track that is on, added together."""
+        return mix_audio_tracks(self.tracks, begin, end)
+
+    def mix_down(self):
+        """Add the tracks that are on together as one new track."""
+        tracks = self._audible_tracks()
+        if len(tracks) < 2:
+            self._say("Turn on two or more tracks before a mix down.")
+            return None
+        mix = self.mix_audible()
+        if mix is None:
+            self._say("There is no sound to mix.")
+            return None
+        index = self.add_track(mix, None, None, "Mix")
+        if index is None:
+            return None
+        self._say(f"Mixed {len(tracks)} tracks into a new track with the "
+                  "level of each one.")
+        return index
+
+    def export_stems(self, folder=None):
+        """Write one WAV file for each track. Returns the paths."""
+        tracks = [track for track in self.tracks
+                  if track["data"] is not None and len(track["data"])]
+        if not tracks:
+            self._say("There is no sound to write.")
+            return []
+        if folder is None:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Where to put the stems", os.path.expanduser("~"))
+        if not folder:
+            return []
+        paths = []
+        try:
+            os.makedirs(folder, exist_ok=True)
+            for index, track in enumerate(tracks):
+                safe = "".join(ch if ch.isalnum() or ch in " -_" else "_"
+                               for ch in str(track["name"] or
+                                             "Track")).strip()
+                path = os.path.join(folder, "%02d_%s.wav" % (
+                    index + 1, safe or "Track"))
+                write_wav(path, track["data"], self.rate, bit_depth=24)
+                paths.append(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Export stems",
+                                 f"The stems were not written:\n{exc}")
+            return []
+        self._say(f"Wrote {len(paths)} stem(s) to {folder}.")
+        return paths
+
+    def _track_index(self, index=None):
+        """A track row that exists, or None."""
+        index = self.active if index is None else int(index)
+        if not 0 <= index < len(self.tracks):
+            return None
+        return index
+
+    def rename_track(self, index=None, name=None):
+        """Give a track a new name."""
+        index = self._track_index(index)
+        if index is None:
+            return None
+        track = self.tracks[index]
+        if name is None:
+            name, ok = QInputDialog.getText(
+                self, "Rename the track", "Track name:",
+                text=str(track["name"]))
+            if not ok:
+                return None
+        name = str(name).strip() or "Track %d" % (index + 1)
+        track["name"] = name
+        self.mark_dirty(True)
+        self._fill_tracks()
+        self._say(f"The track is now {name}.")
+        return name
+
+    def set_track_level(self, index=None, level=None):
+        """Set how loud a track is in the mix, in percent from 0 to 150."""
+        index = self._track_index(index)
+        if index is None:
+            return None
+        track = self.tracks[index]
+        if level is None:
+            level, ok = QInputDialog.getInt(
+                self, "Track level", "Level % for %s:" % track["name"],
+                int(track["level"]), 0, 150, 5)
+            if not ok:
+                return None
+        track["level"] = max(0, min(150, int(level)))
+        self.mark_dirty(True)
+        self._fill_tracks()
+        self._say("%s is at %d %% in the mix." % (track["name"], track["level"]))
+        return track["level"]
+
+    def toggle_track_mute(self, index=None):
+        """Keep a track out of the play and the mix, or put it back."""
+        index = self._track_index(index)
+        if index is None:
+            return False
+        track = self.tracks[index]
+        track["mute"] = not track["mute"]
+        self.mark_dirty(True)
+        self._fill_tracks()
+        self._say(f"{track['name']} is {'muted' if track['mute'] else 'on'}.")
+        return track["mute"]
+
+    def toggle_track_solo(self, index=None):
+        """Play one track alone, or stop the solo."""
+        index = self._track_index(index)
+        if index is None:
+            return False
+        track = self.tracks[index]
+        track["solo"] = not track["solo"]
+        self.mark_dirty(True)
+        self._fill_tracks()
+        self._say(f"{track['name']} is {'solo' if track['solo'] else 'no longer solo'}.")
+        return track["solo"]
+
     # --- small helpers ---------------------------------------------------
     def _frames(self):
         return 0 if self.data is None else int(len(self.data))
+
+    def export_sound(self):
+        """The sound to write or publish: the mix when there are several tracks."""
+        if len(self.tracks) > 1:
+            mix = self.mix_audible()
+            if mix is not None:
+                return mix
+        return self.data
 
     def _say(self, text):
         self.status.setText(text)
@@ -19466,9 +22497,10 @@ class AudioEditor(QWidget):
         if hasattr(self, "btn_undo"):
             self.btn_undo.setEnabled(bool(self.undo_stack))
             self.btn_redo.setEnabled(bool(self.redo_stack))
+        self._sync_track_buttons()
 
     def clamp_view(self):
-        total = self._frames()
+        total = self.timeline_frames()
         if total <= 0:
             self.view_start, self.view_span = 0, 1
             return
@@ -19481,13 +22513,15 @@ class AudioEditor(QWidget):
         begin = int(max(0, min(total, int(self.sel[0]))))
         end = int(max(0, min(total, int(self.sel[1]))))
         self.sel = (min(begin, end), max(begin, end))
-        self.playhead = int(max(0, min(max(0, total - 1), int(self.playhead))))
+        end_of_time = max(0, self.timeline_frames() - 1)
+        self.playhead = int(max(0, min(end_of_time, int(self.playhead))))
 
     def sync_info(self):
         total = self._frames()
         seconds = total / float(self.rate) if self.rate else 0.0
+        timeline = self.timeline_frames() / float(self.rate) if self.rate else 0.0
         position = self.playhead / float(self.rate) if self.rate else 0.0
-        self.lbl_clock.setText(f"{fmt_clock(position)} / {fmt_clock(seconds)}")
+        self.lbl_clock.setText(f"{fmt_clock(position)} / {fmt_clock(timeline)}")
         begin, end = self.sel
         if end > begin:
             part = f"{fmt_clock(begin / self.rate)} to {fmt_clock(end / self.rate)}"
@@ -19516,6 +22550,7 @@ class AudioEditor(QWidget):
             self.lbl_levels.setText("Peak: —   RMS: —")
             self.spectrum.set_audio(None, self.rate)
         self._sync_buttons()
+        self._sync_scroll()
         if hasattr(self, "wave"):
             self.wave.update()
 
@@ -19528,24 +22563,52 @@ class AudioEditor(QWidget):
 
     # --- view ------------------------------------------------------------
     def zoom_by(self, factor):
-        self.zoom_at(self.wave.width() / 2.0, factor)
+        header = self.wave.header_width()
+        self.zoom_at(header + self.wave.wave_width() / 2.0, factor)
 
     def zoom_at(self, x, factor):
-        if self.data is None:
+        if not self.timeline_frames():
             return
-        total = self._frames()
-        width = max(1, self.wave.width())
-        sample = self.view_start + max(0.0, min(float(width), float(x))) / width * self.view_span
+        total = self.timeline_frames()
+        header = self.wave.header_width()
+        width = max(1.0, self.wave.width() - header)
+        ratio = max(0.0, min(1.0, (float(x) - header) / width))
+        sample = self.view_start + ratio * self.view_span
         span = int(max(64, min(total, self.view_span * factor)))
         self.view_span = span
-        self.view_start = int(sample - (x / width) * span)
+        self.view_start = int(sample - ratio * span)
         self.clamp_view()
         self.sync_info()
 
     def fit_view(self):
-        total = self._frames()
+        total = self.timeline_frames()
         self.view_start = 0
         self.view_span = max(64, total)
+        self.sync_info()
+
+    def _sync_scroll(self):
+        """Put the wave view on the scroll bar under the wave."""
+        bar = getattr(self, "scroll_wave", None)
+        if bar is None:
+            return
+        total = self.timeline_frames()
+        span = max(1, int(self.view_span))
+        room = max(0, total - span)
+        bar.blockSignals(True)
+        bar.setRange(0, room)
+        bar.setPageStep(max(1, min(span, total or 1)))
+        bar.setSingleStep(max(1, span // 20))
+        bar.setValue(int(max(0, min(room, int(self.view_start)))))
+        bar.setEnabled(total > 0 and room > 0)
+        bar.blockSignals(False)
+
+    def _scroll_wave_moved(self, value):
+        """Move the wave view to the place the scroll bar shows."""
+        if self.data is None:
+            return
+        self.view_start = int(value)
+        self.clamp_view()
+        self.wave.update()
         self.sync_info()
 
     def _set_view_gain(self, value):
@@ -19555,7 +22618,8 @@ class AudioEditor(QWidget):
 
     # --- selection and playhead -----------------------------------------
     def set_playhead(self, sample, select=True):
-        sample = int(max(0, min(max(0, self._frames() - 1), int(sample))))
+        end_of_time = max(0, self.timeline_frames() - 1)
+        sample = int(max(0, min(end_of_time, int(sample))))
         self.playhead = sample
         if select:
             self.set_selection(sample, sample)
@@ -19572,9 +22636,9 @@ class AudioEditor(QWidget):
         self.sync_info()
 
     def select_all(self):
-        if self.data is None:
+        if not self.timeline_frames():
             return
-        self.sel = (0, self._frames())
+        self.sel = (0, self.timeline_frames())
         self.sync_info()
         self._say("The whole sound is selected.")
 
@@ -19600,7 +22664,7 @@ class AudioEditor(QWidget):
         if not path:
             return False
         try:
-            data, rate = read_audio_file(path)
+            data, rate = read_any_audio(path)
         except Exception as exc:
             QMessageBox.critical(self, "Open Sound",
                                  f"Could not read this sound file:\n{exc}")
@@ -19610,67 +22674,190 @@ class AudioEditor(QWidget):
 
     def open_record_dialog(self):
         """Record a take and put it in this sound."""
-        dialog = RecordDialog(self)
+        rate = self.rate if self.data is not None else 44100
+        dialog = RecordDialog(self, rate=rate)
         if dialog.exec() != QDialog.DialogCode.Accepted or dialog.take is None:
             return
-        samples, rate = dialog.take
-        self.insert_recording(samples, rate)
+        samples, take_rate = dialog.take
+        self.insert_recording(samples, take_rate, name=dialog.take_name())
+
+    def open_music_studio(self):
+        """Open the Music Studio. The sample opens in a new sound tab."""
+        app = self.app
+        if app is None or not hasattr(app, "open_music_studio"):
+            self._say("The Music Studio needs the main window.")
+            return
+        app.open_music_studio()
+
+    def open_session(self):
+        """Open the session of tracks and clips."""
+        app = self.app
+        if app is None or not hasattr(app, "open_audio_session"):
+            self._say("The session needs the main window.")
+            return
+        app.open_audio_session()
+
+    def publish_audio(self):
+        """Write an audiobook or a podcast episode."""
+        sound = self.export_sound()
+        if sound is None:
+            self._say("Open a sound file first.")
+            return
+        dialog = audio_dialogs.PublishAudioDialog(
+            self, playhead=self.playhead / float(self.rate),
+            chapters=self.chapters,
+            title=os.path.splitext(self.name or "Episode")[0])
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        tags = {"title": values["title"], "artist": values["artist"],
+                "album": values["album"], "comment": values["description"]}
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for target in (values["path"],
+                           values["feed_path"] if values["rss"] else ""):
+                folder = os.path.dirname(target)
+                if folder:
+                    os.makedirs(folder, exist_ok=True)
+            audio_formats.export_audio(
+                values["path"], sound, self.rate, kind=values["kind"],
+                bit_depth=24, bitrate=values["bitrate"], tags=tags,
+                cover=values["cover"] or None,
+                chapters=values["chapters"] or None,
+                ffmpeg=find_ffmpeg(), title=values["title"])
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Publish",
+                                 f"The sound was not written:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.chapters = values["chapters"]
+        if values["rss"]:
+            try:
+                self._write_podcast_feed(values)
+            except Exception as exc:
+                QMessageBox.critical(self, "Publish",
+                                     f"The feed was not written:\n{exc}")
+                return
+        self._say(f"Wrote {os.path.basename(values['path'])} — "
+                  f"{values['format']}.")
+
+    def _write_podcast_feed(self, values):
+        """Write the RSS feed and put the cover beside it."""
+        from datetime import datetime
+        from email.utils import format_datetime
+        folder = os.path.dirname(values["feed_path"]) or "."
+        os.makedirs(folder, exist_ok=True)
+        cover_url = values["feed_cover"]
+        cover = values["cover"]
+        if cover and os.path.isfile(cover):
+            copied = os.path.join(folder, "cover" +
+                                  os.path.splitext(cover)[1].lower())
+            shutil.copyfile(cover, copied)
+            cover_url = cover_url or os.path.basename(copied)
+        name = os.path.basename(values["path"])
+        link = values["feed_link"].rstrip("/")
+        url = (link + "/" + name) if link else name
+        mime = ("audio/mp4" if values["ext"] in (".m4b", ".m4a")
+                else "audio/mpeg")
+        episode = {
+            "title": values["title"],
+            "description": values["description"],
+            "url": url,
+            "bytes": os.path.getsize(values["path"]),
+            "mime": mime,
+            "date": format_datetime(datetime.now().astimezone()),
+            "seconds": len(sound) / float(self.rate),
+        }
+        feed = {
+            "title": values["feed_title"],
+            "link": values["feed_link"],
+            "description": values["description"],
+            "author": values["feed_author"] or values["artist"],
+            "cover_url": cover_url,
+        }
+        audio_formats.write_podcast_rss(values["feed_path"], feed, [episode])
 
     def insert_recording(self, samples, rate, name="Recording"):
         """Put a recorded take into this sound at the playhead.
 
-        A take with another sample rate is stretched to this sound's rate. A
-        selection is replaced, as a paste does.
+        Stereo takes stay stereo. A take with another sample rate is stretched
+        to this sound's rate. A selection is replaced, as a paste does.
         """
-        data = np.asarray(samples, dtype=np.float32).reshape(-1)
+        data = np.asarray(samples, dtype=np.float32)
+        if data.ndim == 1:
+            data = data[:, None]
+        if data.ndim > 2:
+            data = data.reshape(data.shape[0], -1)
         if not data.size:
             self._say("Nothing was recorded.")
             return 0
         rate = max(1000, int(rate))
         if self.data is None:
-            self.load_data(data.reshape(-1, 1), rate, None, name)
+            self.load_data(data, rate, None, name)
             self.mark_dirty(True)
             self.undo_stack = []
             self.redo_stack = []
             self._sync_buttons()
-            self._say(f"{name} in this tab: {fmt_clock(len(data) / rate)} at {rate:,} Hz.")
-            return len(data)
+            self._say(f"{name} in this tab: {fmt_clock(data.shape[0] / rate)} "
+                      f"at {rate:,} Hz, {data.shape[1]} channel(s).")
+            return data.shape[0]
         if rate != self.rate:
-            count = max(1, int(round(len(data) * self.rate / float(rate))))
-            source = np.arange(len(data), dtype=np.float64)
-            target = np.linspace(0.0, float(len(data) - 1), count)
-            data = np.interp(target, source, data).astype(np.float32)
-        data = data.reshape(-1, 1)
-        begin, end = self._target()
+            data = resample_audio_data(data, rate, self.rate)
+        current_channels = self.data.shape[1] if self.data.ndim == 2 else 1
+        if data.shape[1] == 1 and current_channels > 1:
+            data = np.repeat(data, current_channels, axis=1)
+        elif data.shape[1] > current_channels:
+            data = data[:, :current_channels]
+        begin, end = self._insert_span()
         self._begin_change()
         merged = np.concatenate([self.data[:begin], data, self.data[end:]], axis=0)
         self.sel = (begin, begin + len(data))
+        self.playhead = begin + len(data)
         self._commit(merged, f"Put {fmt_clock(len(data) / self.rate)} of recorded sound "
                              f"at {fmt_clock(begin / self.rate)}.")
         return len(data)
 
-    def load_data(self, data, rate, path=None, name=None):
+    def load_data(self, data, rate, path=None, name=None, linked_video=""):
         self.stop()
-        self.data = np.ascontiguousarray(data, dtype=np.float32)
-        self.rate = max(1, int(rate))
-        self.path = path
-        self.name = name or (os.path.basename(path) if path else "Audio")
+        rate = max(1, int(rate))
+        data = np.asarray(data, dtype=np.float32)
+        if data.ndim == 1:
+            data = data[:, None]
+        track = self._track()
+        others = [other for other in self.tracks if other is not track
+                  and other["data"] is not None and len(other["data"])]
+        if rate != self.rate:
+            if others:
+                data = resample_audio_data(data, rate, self.rate)
+            else:
+                self.rate = rate
+        track["data"] = np.ascontiguousarray(data, dtype=np.float32)
+        track["path"] = path
+        track["undo"] = []
+        track["redo"] = []
+        track["name"] = (name or (os.path.basename(path) if path else "")
+                         or track["name"])
+        if len(self.tracks) <= 1:
+            self.name = name or (os.path.basename(path) if path else "Audio")
+        self.linked_video = str(linked_video or "")
         self.sel = (0, 0)
         self.playhead = 0
-        self.undo_stack = []
-        self.redo_stack = []
         self.view_start = 0
         self.view_span = max(64, min(self._frames(), self.rate * 10))
         self.mark_dirty(False)
         self._notify_name()
+        self._fill_tracks()
         self.refresh(f"Opened {os.path.basename(path) if path else self.name}: "
                      f"{fmt_clock(self._frames() / self.rate)} at {self.rate:,} Hz.")
+        self._push_linked()
 
     def clear_all(self):
         self.stop()
-        self.data = None
-        self.path = None
+        self.tracks = [self._blank_track("Track 1")]
+        self.active = 0
         self.name = "Audio"
+        self.linked_video = ""
         self.sel = (0, 0)
         self.playhead = 0
         self.view_start = 0
@@ -19678,6 +22865,7 @@ class AudioEditor(QWidget):
         self.undo_stack = []
         self.redo_stack = []
         self.mark_dirty(False)
+        self._fill_tracks()
         self.status.setText("Open a sound file to start.")
         self.sync_info()
 
@@ -19686,21 +22874,28 @@ class AudioEditor(QWidget):
         return root + "_edited.wav"
 
     def _ask_save_path(self, title):
-        filters = ";;".join(f"{label} (*{ext})" for label, ext in AUDIO_SAVE_TYPES)
+        filters = ";;".join(f"{label} (*{ext})"
+                            for label, ext in audio_formats.AUDIO_SAVE_TYPES)
         path, chosen = QFileDialog.getSaveFileName(self, title, self._suggest_name(), filters)
         if not path:
             return None
-        ext = next((value for label, value in AUDIO_SAVE_TYPES if label == chosen),
-                   AUDIO_SAVE_TYPES[0][1])
-        known = [value for _label, value in AUDIO_SAVE_TYPES]
-        if os.path.splitext(path)[1].lower() not in known:
+        info = audio_formats.AUDIO_EXPORTS.get(chosen)
+        if not info:
+            info = next(iter(audio_formats.AUDIO_EXPORTS.values()))
+        ext, kind, depth = info
+        self._save_kind = kind
+        self._save_bit_depth = depth
+        if os.path.splitext(path)[1].lower() != ext:
             path = os.path.splitext(path)[0] + ext
         return path
 
     def _write_to(self, path, data, label):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            export_audio_file(path, data, self.rate)
+            export_audio_file(path, data, self.rate,
+                              bit_depth=getattr(self, "_save_bit_depth", 16),
+                              bitrate=getattr(self, "export_bitrate", "192k"),
+                              kind=getattr(self, "_save_kind", None))
         except Exception as exc:
             QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Save Sound", f"Could not write the file:\n{exc}")
@@ -19710,11 +22905,13 @@ class AudioEditor(QWidget):
         return True
 
     def save_as(self):
-        if self.data is None:
+        sound = self.export_sound()
+        if sound is None:
             self._say("Open a sound file first.")
             return
         path = self._ask_save_path("Save the Sound")
-        if not path or not self._write_to(path, self.data, fmt_clock(self._frames() / self.rate)):
+        if not path or not self._write_to(
+                path, sound, fmt_clock(len(sound) / self.rate)):
             return
         self.path = path
         self.name = os.path.basename(path)
@@ -19737,6 +22934,40 @@ class AudioEditor(QWidget):
                        fmt_clock((end - begin) / self.rate))
 
     # --- playback --------------------------------------------------------
+    def refresh_output_devices(self):
+        """Read the speakers and headphones again when an audio tab opens."""
+        combo = getattr(self, "combo_output", None)
+        if combo is None:
+            return
+        wanted = ""
+        if self.app is not None:
+            wanted = str(getattr(self.app, "audio_output_id", "") or "")
+        if not wanted:
+            wanted = create_audio.preferred_audio_output()
+        self._output_devices = create_audio.fill_audio_output_combo(
+            combo, wanted)
+        if self._out is not None:
+            create_audio.apply_audio_output(
+                self._out, str(combo.currentData() or ""))
+
+    def _output_changed(self, _index=None):
+        """Send sound playback to the picked speakers or headphones."""
+        device_id = str(self.combo_output.currentData() or "")
+        create_audio.remember_audio_output(device_id)
+        if self.app is not None and hasattr(self.app, "_remember_audio_output"):
+            try:
+                self.app._remember_audio_output(device_id)
+            except Exception:
+                pass
+        if self._out is not None:
+            create_audio.apply_audio_output(self._out, device_id)
+        name = self.combo_output.currentText() or "System default"
+        self._say(f"Playback will use {name}.")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_output_devices()
+
     def _ensure_player(self):
         if self._player is not None:
             return self._player
@@ -19744,6 +22975,8 @@ class AudioEditor(QWidget):
             from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
             player = QMediaPlayer(self)
             output = QAudioOutput(self)
+            create_audio.apply_audio_output(
+                output, str(self.combo_output.currentData() or ""))
             player.setAudioOutput(output)
             player.positionChanged.connect(self._on_position)
             player.mediaStatusChanged.connect(self._on_media_status)
@@ -19763,16 +22996,24 @@ class AudioEditor(QWidget):
             return False
 
     def _play_range(self):
-        begin, end = self._target()
-        if self.loop and self.sel[1] > self.sel[0]:
-            begin, end = self.sel
-        return int(begin), int(end)
+        if self.sel[1] > self.sel[0]:
+            return int(self.sel[0]), int(self.sel[1])
+        if len(self.tracks) > 1:
+            return 0, max(1, self.timeline_frames())
+        return self._target()
 
     def _write_play_file(self, begin, end):
         if self._temp_dir is None:
             self._temp_dir = tempfile.mkdtemp(prefix="omnipixel_play_")
         path = os.path.join(self._temp_dir, "play.wav")
-        write_wav(path, self.data[begin:end], self.rate)
+        sound = None
+        if len(self.tracks) > 1:
+            sound = self.mix_audible(begin, end)
+        if sound is None and self.data is not None:
+            sound = self.data[begin:end]
+        if sound is None:
+            sound = np.zeros((max(1, end - begin), 1), np.float32)
+        write_wav(path, sound, self.rate)
         return path
 
     def toggle_play(self):
@@ -19782,7 +23023,7 @@ class AudioEditor(QWidget):
             self.play()
 
     def play(self):
-        if self.data is None or self._frames() == 0:
+        if not self.timeline_frames():
             self._say("Open a sound file first.")
             return
         begin, end = self._play_range()
@@ -19801,18 +23042,21 @@ class AudioEditor(QWidget):
             player.stop()
             path = self._write_play_file(begin, end)
             player.setSource(QUrl.fromLocalFile(path))
-            player.setPlaybackRate(float(self.combo_rate.currentData() or 1.0))
+            player.setPlaybackRate(self.playback_speed())
             self._pending_seek = int((self.playhead - begin) / float(self.rate) * 1000)
             player.setPosition(self._pending_seek)
             self._out.setVolume(max(0.0, min(1.0, self.volume / 100.0)))
             player.play()
             self._timer.start()
+            # The player can need a moment to move from loading to playing.
+            self._play_grace = 25
             self.btn_play.setText("Pause")
             self._say(f"Playing {fmt_clock((end - begin) / self.rate)} of sound.")
         except Exception as exc:
             self._say(f"The sound player did not start: {exc}")
 
     def pause(self):
+        self._play_grace = 0
         self._timer.stop()
         if self._player and self._player is not False:
             self._player.pause()
@@ -19820,6 +23064,7 @@ class AudioEditor(QWidget):
         self._say("Paused. Press Play or Space to go on.")
 
     def stop(self):
+        self._play_grace = 0
         self._timer.stop()
         if self._player and self._player is not False:
             try:
@@ -19833,7 +23078,7 @@ class AudioEditor(QWidget):
     def _tick(self):
         player = self._player
         if not player or player is False:
-            step = int(self.rate * 0.04 * float(self.combo_rate.currentData() or 1.0))
+            step = int(self.rate * 0.04 * self.playback_speed())
             self.playhead += max(1, step)
             if self.playhead >= self._play_end:
                 if self.loop and self._play_end > self._play_origin:
@@ -19844,8 +23089,31 @@ class AudioEditor(QWidget):
             self.sync_info()
             return
         if not self._is_playing():
+            if self._play_grace > 0:
+                self._play_grace -= 1
+                return
+            # A player that is still loading or buffering is not stopped. The
+            # button must not say Play while the sound is on its way.
+            if self._media_is_waiting():
+                return
             self._timer.stop()
             self.btn_play.setText("Play")
+
+    def _media_is_waiting(self):
+        """True while the player loads or buffers the sound."""
+        player = self._player
+        if not player or player is False:
+            return False
+        try:
+            from PyQt6.QtMultimedia import QMediaPlayer
+            status = player.mediaStatus()
+            return status in (QMediaPlayer.MediaStatus.LoadingMedia,
+                              QMediaPlayer.MediaStatus.LoadedMedia,
+                              QMediaPlayer.MediaStatus.BufferingMedia,
+                              QMediaPlayer.MediaStatus.BufferedMedia,
+                              QMediaPlayer.MediaStatus.StalledMedia)
+        except Exception:
+            return False
 
     def _on_position(self, milliseconds):
         if not self._play_end:
@@ -19856,7 +23124,8 @@ class AudioEditor(QWidget):
             if self.loop and frame >= self._play_end - 1:
                 self._player.setPosition(0)
                 frame = self._play_origin
-            self.playhead = int(max(0, min(self._frames() - 1, frame)))
+            self.playhead = int(max(0, min(self.timeline_frames() - 1,
+                                           frame)))
             self.sync_info()
         finally:
             self._looping = False
@@ -19866,7 +23135,7 @@ class AudioEditor(QWidget):
             from PyQt6.QtMultimedia import QMediaPlayer
             if status == QMediaPlayer.MediaStatus.LoadedMedia and self._pending_seek is not None:
                 self._player.setPosition(int(self._pending_seek))
-                self._player.setPlaybackRate(float(self.combo_rate.currentData() or 1.0))
+                self._player.setPlaybackRate(self.playback_speed())
                 self._pending_seek = None
             if status == QMediaPlayer.MediaStatus.EndOfMedia:
                 if self.loop:
@@ -19885,10 +23154,18 @@ class AudioEditor(QWidget):
         if self._out is not None:
             self._out.setVolume(max(0.0, min(1.0, self.volume / 100.0)))
 
-    def _set_playback_rate(self, _index):
+    def playback_speed(self):
+        """The speed set on the slider: 0.25x to 2x, where 1.0x is normal."""
+        value = self.slider_rate.value() if hasattr(self, "slider_rate") else 100
+        return max(0.25, min(2.0, float(value) / 100.0))
+
+    def _set_playback_rate(self, _value=None):
+        speed = self.playback_speed()
+        if hasattr(self, "lbl_rate"):
+            self.lbl_rate.setText(f"{speed:.2f}x")
         if self._player and self._player is not False:
             try:
-                self._player.setPlaybackRate(float(self.combo_rate.currentData() or 1.0))
+                self._player.setPlaybackRate(speed)
             except Exception:
                 pass
 
@@ -19897,7 +23174,7 @@ class AudioEditor(QWidget):
         key = event.key()
         control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
         shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
-        if self.data is None:
+        if not self.timeline_frames():
             return False
         if key == Qt.Key.Key_Space:
             self.toggle_play()
@@ -19938,6 +23215,14 @@ class AudioEditor(QWidget):
             return int(begin), int(end)
         return 0, total
 
+    def _insert_span(self):
+        """Where new sound goes: over the selection, or at the cursor."""
+        begin, end = self.sel
+        if end > begin:
+            return int(begin), int(end)
+        point = int(max(0, min(self._frames(), self.playhead)))
+        return point, point
+
     def _begin_change(self):
         self.undo_stack.append((self.data, self.sel))
         if len(self.undo_stack) > 60:
@@ -19951,6 +23236,19 @@ class AudioEditor(QWidget):
         self.mark_dirty(True)
         self.refresh(message)
         self._sync_buttons()
+        self._push_linked()
+
+    def _push_linked(self):
+        """Send the edited sound to the video row that plays it."""
+        sound = self.export_sound()
+        if not self.linked_video or self.app is None or sound is None:
+            return False
+        try:
+            self.app._push_linked_sound(self.linked_video, sound, self.rate,
+                                        self.name)
+        except Exception:
+            return False
+        return True
 
     def _effect(self, func, message):
         if self.data is None:
@@ -20019,11 +23317,14 @@ class AudioEditor(QWidget):
         if _AUDIO_CLIP.get("rate") != self.rate:
             self._say("That copy has a different sample rate, so it cannot be pasted here.")
             return
-        begin, end = self._target()
+        begin, end = self._insert_span()
         self._begin_change()
         merged = np.concatenate([self.data[:begin], clip, self.data[end:]], axis=0)
         self.sel = (begin, begin + len(clip))
-        self._commit(merged, f"Pasted {fmt_clock(len(clip) / self.rate)} of sound.")
+        self.playhead = begin + len(clip)
+        where = ("over the selection" if end > begin
+                 else f"at {fmt_clock(begin / self.rate)}")
+        self._commit(merged, f"Pasted {fmt_clock(len(clip) / self.rate)} of sound {where}.")
 
     def delete_selection(self):
         if self.data is None:
@@ -20035,7 +23336,7 @@ class AudioEditor(QWidget):
         self._begin_change()
         merged = np.concatenate([self.data[:begin], self.data[end:]], axis=0)
         self.sel = (begin, begin)
-        self.playhead = min(self.playhead, max(0, len(merged) - 1))
+        self.playhead = min(begin, max(0, len(merged) - 1))
         self._commit(merged, f"Deleted {fmt_clock((end - begin) / self.rate)} of sound.")
 
     def trim_to_selection(self):
@@ -20088,6 +23389,19 @@ class AudioEditor(QWidget):
     def apply_gain(self):
         self._effect(lambda part: audio_gain(part, self.spin_gain.value()),
                      f"Applied {self.spin_gain.value():+.1f} dB of gain.")
+
+    def apply_gain_db(self, db):
+        """Apply a gain in decibels, for a level set on the video timeline."""
+        if self.data is None or not len(self.data):
+            return False
+        try:
+            db = float(db)
+        except (TypeError, ValueError):
+            return False
+        self._begin_change()
+        self._commit(self.data * (10.0 ** (db / 20.0)),
+                     f"Level from the video row: {db:+.1f} dB.")
+        return True
 
     def fade_in(self):
         seconds = self.spin_fade.value()
@@ -20148,14 +23462,212 @@ class AudioEditor(QWidget):
         self._effect(lambda part: audio_change_speed(part, factor),
                      f"Changed the speed to {factor:.2f}x.")
 
+    def analyse_sound(self, data=None):
+        """Find the key, the tempo and the chord of each bar of this sound."""
+        samples = self.data if data is None else data
+        if samples is None:
+            self._say("Open a sound file first.")
+            return None
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            info = analyse_audio(samples, self.rate)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"The analysis did not run: {exc}")
+            return None
+        QApplication.restoreOverrideCursor()
+        self._analysis = info
+        chords = " | ".join(info["chords"][:16]) or "—"
+        bpm = float(info.get("bpm") or 0.0)
+        text = (f"Key: {info['key']}. Tempo: about {bpm:.0f} BPM. "
+                f"Chords: {chords}")
+        self.lbl_analyse.setText(text)
+        self._say(text)
+        return info
+
+    def stretch_to_tempo(self, target_bpm=None):
+        """Make the sound faster or slower to match a tempo, and keep the
+        pitch. Returns True when the sound changed."""
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return False
+        target = float(self.spin_tempo.value() if target_bpm is None
+                       else target_bpm)
+        info = self.analyse_sound()
+        source = float((info or {}).get("bpm") or 0.0)
+        if source <= 0:
+            self._say("The tempo of this sound was not found. "
+                      "Use Change Speed by hand.")
+            return False
+        factor = target / source
+        if abs(factor - 1.0) < 0.01:
+            self._say("The sound is already at this tempo.")
+            return False
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            out, rate = audio_tempo_change(self.data, self.rate, factor)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"The tempo change did not run: {exc}")
+            return False
+        QApplication.restoreOverrideCursor()
+        self._begin_change()
+        self._commit(out, f"Stretched from about {source:.0f} to "
+                          f"{target:.0f} BPM and kept the pitch.")
+        return True
+
+    def pitch_to_key(self, target_pc=None):
+        """Move the sound up or down so it sits in the target key, and keep
+        the length. Returns True when the sound changed."""
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return False
+        target = (self.combo_target_key.currentIndex() if target_pc is None
+                  else int(target_pc)) % 12
+        info = self.analyse_sound()
+        shift = (target - int((info or {}).get("root", 0))) % 12
+        if shift > 6:
+            shift -= 12
+        if shift == 0:
+            self._say("The sound is already in this key.")
+            return False
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            out, rate = audio_pitch_shift(self.data, self.rate, shift)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"The pitch change did not run: {exc}")
+            return False
+        QApplication.restoreOverrideCursor()
+        self._begin_change()
+        self._commit(out, f"Moved {shift:+d} semitones to {NOTE_NAMES[target]} "
+                          "and kept the length.")
+        return True
+
+    def _set_bitrate(self, _index):
+        self.export_bitrate = self.combo_quality.currentData() or "192k"
+
+    def measure_current_loudness(self):
+        """Show how loud this sound is, in LUFS."""
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return
+        value = measure_lufs(self.data, self.rate)
+        self.lbl_loudness.setText(f"Loudness: {value:.1f} LUFS (about)")
+        self._say(f"This sound is about {value:.1f} LUFS. YouTube and TikTok "
+                  "like about -14 LUFS.")
+
+    def apply_loudness(self):
+        """Bring the whole sound to the chosen loudness and stop clipping."""
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return
+        target = float(self.spin_loudness.value())
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            out, before, after = normalize_loudness(self.data, self.rate, target)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"The loudness change did not run: {exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        if abs(after - before) < 0.05:
+            self._say("The sound is already at this loudness.")
+            return
+        self._begin_change()
+        self._commit(out, f"Loudness {before:.1f} to {after:.1f} LUFS, peak limited.")
+        self.lbl_loudness.setText(f"Loudness: {after:.1f} LUFS (about)")
+
+    def open_music_bed(self):
+        """Mix a music file under this sound, lower while the voice is loud."""
+        if self.data is None:
+            self._say("Open the voice or the main sound first.")
+            return
+        dialog = MusicBedDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        path, level, duck_db = dialog.values()
+        if not path or not os.path.isfile(path):
+            self._say("Pick a music file first.")
+            return
+        try:
+            music, music_rate = read_audio_file(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Music Bed", f"Could not read the music:\n{exc}")
+            return
+        music = resample_audio_data(music, music_rate, self.rate)
+        mixed = music_bed_mix(self.data, music, self.rate, level, float(duck_db))
+        self._begin_change()
+        self._commit(mixed, f"Added {os.path.basename(path)} at {level} % "
+                            f"with {abs(duck_db)} dB of ducking.")
+
+    def open_mix_tracks(self):
+        """Mix several sounds into a new audio tab."""
+        dialog = MixTracksDialog(self, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        rows = dialog.rows()
+        if not rows:
+            self._say("Add at least one sound to the mix.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            tracks = []
+            for row in rows:
+                path = row.get("path") or ""
+                if path:
+                    data, rate = read_audio_file(path)
+                    name = os.path.basename(path)
+                else:
+                    data, rate = self.data, self.rate
+                    name = self.name
+                if data is None or not len(data):
+                    continue
+                tracks.append({"data": data, "rate": rate,
+                               "gain_db": float(row.get("level", 0.0)),
+                               "duck": bool(row.get("duck"))})
+            result = mix_track_list(tracks)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Mix Tracks", f"Could not mix the sounds:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        if result is None:
+            self._say("There was no sound to mix.")
+            return
+        mixed, rate = result
+        if self.app is not None:
+            editor = self.app._open_audio_editor()
+            if editor is not None:
+                editor.load_data(mixed, rate, None, "Mix")
+                editor.mark_dirty(True)
+                editor._say(f"Mix of {len(tracks)} tracks, {fmt_clock(len(mixed) / rate)}.")
+        else:
+            self._begin_change()
+            self._commit(mixed, f"Mixed {len(tracks)} tracks.")
+
     # --- tab support -----------------------------------------------------
     def snapshot(self):
-        return {"data": self.data, "rate": self.rate, "path": self.path,
-                "name": self.name, "sel": tuple(self.sel),
-                "playhead": self.playhead, "view_start": self.view_start,
-                "view_span": self.view_span, "undo": list(self.undo_stack),
-                "redo": list(self.redo_stack), "dirty": self.dirty,
-                "loop": self.loop, "view_gain": self.view_gain}
+        tracks = []
+        for track in self.tracks:
+            tracks.append({"name": track["name"], "data": track["data"],
+                           "path": track["path"],
+                           "undo": list(track["undo"]),
+                           "redo": list(track["redo"]),
+                           "mute": bool(track["mute"]),
+                           "solo": bool(track["solo"]),
+                           "level": int(track["level"])})
+        state = {"tracks": tracks, "active": int(self.active),
+                 "data": self.data, "rate": self.rate, "path": self.path,
+                 "name": self.name, "linked_video": self.linked_video,
+                 "sel": tuple(self.sel),
+                 "playhead": self.playhead, "view_start": self.view_start,
+                 "view_span": self.view_span, "undo": list(self.undo_stack),
+                 "redo": list(self.redo_stack), "dirty": self.dirty,
+                 "loop": self.loop, "view_gain": self.view_gain}
+        if len(self.tracks) > 1:
+            state["sound"] = self.export_sound()
+        return state
 
     def restore(self, state):
         self.stop()
@@ -20163,16 +23675,40 @@ class AudioEditor(QWidget):
             self.clear_all()
             return
         self.stop()
-        self.data = state.get("data")
+        entries = state.get("tracks") or []
+        self.tracks = []
+        for entry in entries:
+            track = self._blank_track(entry.get("name") or "Track")
+            data = entry.get("data")
+            if data is not None:
+                data = np.asarray(data, dtype=np.float32)
+                if data.ndim == 1:
+                    data = data[:, None]
+                data = np.ascontiguousarray(data, dtype=np.float32)
+            track["data"] = data
+            track["path"] = entry.get("path")
+            track["undo"] = list(entry.get("undo") or [])
+            track["redo"] = list(entry.get("redo") or [])
+            track["mute"] = bool(entry.get("mute"))
+            track["solo"] = bool(entry.get("solo"))
+            track["level"] = int(entry.get("level", 100))
+            self.tracks.append(track)
+        if not self.tracks:
+            track = self._blank_track(state.get("name") or "Track 1")
+            track["data"] = state.get("data")
+            track["path"] = state.get("path")
+            track["undo"] = list(state.get("undo") or [])
+            track["redo"] = list(state.get("redo") or [])
+            self.tracks = [track]
+        self.active = max(0, min(int(state.get("active") or 0),
+                                 len(self.tracks) - 1))
         self.rate = int(state.get("rate") or 44100)
-        self.path = state.get("path")
         self.name = state.get("name") or "Audio"
+        self.linked_video = str(state.get("linked_video") or "")
         self.sel = tuple(state.get("sel") or (0, 0))
         self.playhead = int(state.get("playhead") or 0)
         self.view_start = int(state.get("view_start") or 0)
         self.view_span = int(state.get("view_span") or self.rate * 5)
-        self.undo_stack = list(state.get("undo") or [])
-        self.redo_stack = list(state.get("redo") or [])
         self.loop = bool(state.get("loop"))
         self.view_gain = float(state.get("view_gain") or 1.0)
         self.chk_loop.blockSignals(True)
@@ -20182,14 +23718,10525 @@ class AudioEditor(QWidget):
         self.slider_gain.setValue(int(self.view_gain * 100))
         self.slider_gain.blockSignals(False)
         self.dirty = bool(state.get("dirty"))
+        self._fill_tracks()
         self.refresh()
+
+
+def write_audio_recovery(path, state):
+    """Write the tracks of an audio tab to a recovery file."""
+    state = state or {}
+    meta = {"active": int(state.get("active") or 0),
+            "rate": int(state.get("rate") or 44100),
+            "path": state.get("path"),
+            "name": state.get("name") or "Audio",
+            "linked_video": str(state.get("linked_video") or ""),
+            "sel": list(state.get("sel") or (0, 0)),
+            "playhead": int(state.get("playhead") or 0),
+            "view_start": int(state.get("view_start") or 0),
+            "view_span": int(state.get("view_span") or 5 * 44100),
+            "loop": bool(state.get("loop")),
+            "view_gain": float(state.get("view_gain") or 1.0),
+            "dirty": False, "tracks": []}
+    payload = {}
+    for index, track in enumerate(state.get("tracks") or []):
+        data = track.get("data")
+        meta["tracks"].append({
+            "name": track.get("name") or f"Track {index + 1}",
+            "path": track.get("path"),
+            "mute": bool(track.get("mute")),
+            "solo": bool(track.get("solo")),
+            "level": int(track.get("level", 100)),
+            "has_data": data is not None})
+        if data is not None:
+            payload["track_%d" % index] = np.ascontiguousarray(
+                np.asarray(data, dtype=np.float32))
+    payload["__audio_meta__"] = np.array(json.dumps(meta))
+    with omp_support.atomic_binary_file(path) as fh:
+        np.savez_compressed(fh, **payload)
+
+
+def load_audio_recovery(path):
+    """Read an audio recovery file back into an audio tab state."""
+    with np.load(path, allow_pickle=False) as data:
+        meta = json.loads(str(data["__audio_meta__"]))
+        tracks = []
+        for index, item in enumerate(meta.get("tracks") or []):
+            entry = dict(item)
+            entry["undo"] = []
+            entry["redo"] = []
+            key = "track_%d" % index
+            entry["data"] = (data[key].astype(np.float32)
+                             if item.get("has_data") and key in data.files
+                             else None)
+            tracks.append(entry)
+    meta["tracks"] = tracks
+    meta["sel"] = tuple(meta.get("sel") or (0, 0))
+    return meta
+
+
+# ---------------------------------------------------------------------------
+# Creator studio: brand kit, video timeline and platform tools
+# ---------------------------------------------------------------------------
+BRAND_FILE = os.path.join(data_subfolder("config"), "brand.json")
+DEFAULT_BRAND = {
+    "studio": "Your Studio",
+    "handle": "@yourhandle",
+    "tagline": "Make something great",
+    "website": "yourstudio.example",
+    "primary": [37, 99, 235],
+    "accent": [250, 204, 21],
+    "background": [15, 17, 24],
+    "font": "segoeui.ttf",
+    "font_pair": "Segoe Clean",
+    "body_font": "segoeui.ttf",
+    "watermark_preset": "Bottom right, small",
+    "voice_title": "Your next video",
+    "voice_subtitle": "A short line under the title",
+    "voice_cta": "Follow for more",
+    "voice_hashtag": "#yourstudio",
+    "logo": "",
+    "enabled": True,
+}
+# The plain look that the studios use while the brand kit is off.
+BRAND_OFF = {
+    "studio": "",
+    "handle": "",
+    "tagline": "",
+    "website": "",
+    "primary": [37, 99, 235],
+    "accent": [250, 204, 21],
+    "background": [15, 17, 24],
+    "font": "segoeui.ttf",
+    "font_pair": "Segoe Clean",
+    "body_font": "segoeui.ttf",
+    "watermark_preset": "Bottom right, small",
+    "voice_title": "",
+    "voice_subtitle": "",
+    "voice_cta": "",
+    "voice_hashtag": "",
+    "logo": "",
+    "enabled": False,
+}
+
+
+def brand_in_use(brand):
+    """The brand for a template, a thumbnail or a video.
+
+    It is the kit itself while the kit is on, and the plain look while it is
+    off, so no handle, logo or brand colours reach the result.
+    """
+    if isinstance(brand, dict) and brand.get("enabled", True):
+        return brand
+    return dict(BRAND_OFF)
+
+
+def load_brand_kit(path=None):
+    """Read the saved brand kit, or the default one."""
+    brand = copy.deepcopy(DEFAULT_BRAND)
+    try:
+        with open(path or BRAND_FILE, "r", encoding="utf-8") as handle:
+            found = json.load(handle)
+        if isinstance(found, dict):
+            for key in ("handle", "tagline", "website", "font", "font_pair",
+                        "body_font", "watermark_preset", "voice_title",
+                        "voice_subtitle", "voice_cta", "voice_hashtag", "logo"):
+                if isinstance(found.get(key), str):
+                    brand[key] = found[key]
+            if found.get("studio"):
+                brand["studio"] = str(found["studio"])
+            if not brand.get("font"):
+                brand["font"] = DEFAULT_BRAND["font"]
+            if not brand.get("body_font"):
+                brand["body_font"] = DEFAULT_BRAND["body_font"]
+            if not brand.get("font_pair"):
+                brand["font_pair"] = DEFAULT_BRAND["font_pair"]
+            if brand.get("watermark_preset") not in [p[0] for p in WATERMARK_PRESETS]:
+                brand["watermark_preset"] = DEFAULT_BRAND["watermark_preset"]
+            for key in ("primary", "accent", "background"):
+                value = found.get(key)
+                if isinstance(value, (list, tuple)) and len(value) >= 3:
+                    brand[key] = [max(0, min(255, int(v))) for v in value[:3]]
+            enabled = found.get("enabled")
+            if isinstance(enabled, bool):
+                brand["enabled"] = enabled
+            elif isinstance(enabled, str):
+                brand["enabled"] = enabled.strip().lower() not in (
+                    "0", "false", "off", "no")
+    except Exception:
+        pass
+    return brand
+
+
+def save_brand_kit(brand, path=None):
+    """Write the brand kit so the templates and the video tab can use it."""
+    try:
+        omp_support.atomic_json_dump(path or BRAND_FILE, brand, indent=2)
+        return True
+    except Exception as exc:
+        omp_support.log_error("Save brand kit", exc)
+        return False
+
+
+# Colour names that the brand kit and its palettes use.
+BRAND_HARMONIES = ("Complementary", "Analogous", "Triadic", "Split",
+                   "Monochrome", "Shades")
+BRAND_PALETTES = (
+    ("Studio Blue", [37, 99, 235], [250, 204, 21], [15, 17, 24]),
+    ("Sunset", [234, 88, 12], [253, 224, 71], [26, 16, 20]),
+    ("Ocean", [8, 145, 178], [94, 234, 212], [10, 22, 32]),
+    ("Forest", [22, 163, 74], [190, 242, 100], [12, 24, 18]),
+    ("Berry", [190, 24, 93], [251, 207, 232], [26, 12, 20]),
+    ("Grape", [124, 58, 237], [253, 224, 71], [18, 14, 32]),
+    ("Coffee", [120, 76, 44], [233, 196, 142], [24, 18, 14]),
+    ("Neon", [6, 182, 212], [244, 63, 94], [8, 8, 16]),
+    ("Candy", [236, 72, 153], [56, 189, 248], [28, 14, 28]),
+    ("Slate", [71, 85, 105], [203, 213, 225], [15, 23, 42]),
+    ("Sand", [180, 83, 9], [254, 240, 138], [30, 24, 18]),
+    ("Ink", [24, 24, 27], [250, 204, 21], [245, 245, 245]),
+)
+
+# Watermark places. Each preset is (label, key, text size, opacity).
+WATERMARK_PRESETS = (
+    ("Bottom right, small", "bottom_right", 0.032, 0.60),
+    ("Bottom left, small", "bottom_left", 0.032, 0.60),
+    ("Top right, small", "top_right", 0.028, 0.55),
+    ("Top left, small", "top_left", 0.028, 0.55),
+    ("Centre, large", "center", 0.070, 0.50),
+    ("Bottom bar", "bottom_bar", 0.034, 0.78),
+    ("Tiled, faint", "tiled", 0.030, 0.20),
+)
+
+# Font pairs: a heading face and a body face that go together.
+BRAND_FONT_PAIRS = (
+    ("Segoe Clean", "segoeuib.ttf", "segoeui.ttf"),
+    ("Arial Bold", "arialbd.ttf", "arial.ttf"),
+    ("Impact Punch", "impact.ttf", "arial.ttf"),
+    ("Georgia Editorial", "georgiab.ttf", "georgia.ttf"),
+    ("Verdana Clear", "Verdana.ttf", "Verdana.ttf"),
+    ("Consolas Tech", "consolab.ttf", "consola.ttf"),
+)
+
+# Starter kits fill the colours, the fonts and the voice defaults.
+BRAND_PRESETS = (
+    ("Creator", {
+        "primary": [37, 99, 235], "accent": [250, 204, 21],
+        "background": [15, 17, 24], "font": "segoeuib.ttf",
+        "body_font": "segoeui.ttf", "font_pair": "Segoe Clean",
+        "voice_title": "Your next video",
+        "voice_subtitle": "A short line under the title",
+        "voice_cta": "Subscribe for more", "voice_hashtag": "#creator"}),
+    ("Podcaster", {
+        "primary": [124, 58, 237], "accent": [244, 114, 182],
+        "background": [18, 14, 32], "font": "georgiab.ttf",
+        "body_font": "georgia.ttf", "font_pair": "Georgia Editorial",
+        "voice_title": "New episode",
+        "voice_subtitle": "Listen to the latest show",
+        "voice_cta": "Follow the show", "voice_hashtag": "#podcast"}),
+    ("Business", {
+        "primary": [15, 76, 129], "accent": [56, 189, 248],
+        "background": [15, 23, 42], "font": "segoeuib.ttf",
+        "body_font": "segoeui.ttf", "font_pair": "Segoe Clean",
+        "voice_title": "Here is what is new",
+        "voice_subtitle": "Clear work, clear results",
+        "voice_cta": "Learn more", "voice_hashtag": "#business"}),
+    ("Gaming", {
+        "primary": [6, 182, 212], "accent": [244, 63, 94],
+        "background": [8, 8, 16], "font": "impact.ttf",
+        "body_font": "arial.ttf", "font_pair": "Impact Punch",
+        "voice_title": "New run",
+        "voice_subtitle": "Show the best moment",
+        "voice_cta": "Join the next stream", "voice_hashtag": "#gaming"}),
+    ("Teacher", {
+        "primary": [22, 163, 74], "accent": [250, 204, 21],
+        "background": [12, 24, 18], "font": "georgiab.ttf",
+        "body_font": "georgia.ttf", "font_pair": "Georgia Editorial",
+        "voice_title": "Today's lesson",
+        "voice_subtitle": "One idea at a time",
+        "voice_cta": "Try the activity", "voice_hashtag": "#learn"}),
+    ("Minimal", {
+        "primary": [24, 24, 27], "accent": [245, 245, 245],
+        "background": [250, 250, 250], "font": "arialbd.ttf",
+        "body_font": "arial.ttf", "font_pair": "Arial Bold",
+        "voice_title": "A simple title",
+        "voice_subtitle": "A short description",
+        "voice_cta": "Read more", "voice_hashtag": ""}),
+)
+
+# Colour vision types for the colour-blind preview.
+COLOUR_BLIND_TYPES = (
+    ("Normal", None),
+    ("Deuteranopia", ((0.625, 0.375, 0.0),
+                      (0.700, 0.300, 0.0),
+                      (0.000, 0.300, 0.700))),
+    ("Protanopia", ((0.567, 0.433, 0.0),
+                    (0.558, 0.442, 0.0),
+                    (0.000, 0.242, 0.758))),
+    ("Tritanopia", ((0.950, 0.050, 0.0),
+                    (0.000, 0.433, 0.567),
+                    (0.000, 0.475, 0.525))),
+    ("Achromatopsia", ((0.299, 0.587, 0.114),
+                       (0.299, 0.587, 0.114),
+                       (0.299, 0.587, 0.114))),
+)
+
+
+def brand_with_preset(brand, name):
+    """A copy of the kit with the colours, fonts and voice of a starter kit."""
+    result = (copy.deepcopy(brand) if isinstance(brand, dict)
+              else copy.deepcopy(DEFAULT_BRAND))
+    wanted = str(name or "").lower()
+    for label, preset in BRAND_PRESETS:
+        if label.lower() != wanted:
+            continue
+        for key, value in preset.items():
+            result[key] = list(value) if isinstance(value, list) else value
+        return result
+    return result
+
+
+def brand_fonts(brand):
+    """The heading and body font of the kit, with safe fallbacks."""
+    brand = brand if isinstance(brand, dict) else {}
+    heading = str(brand.get("font") or DEFAULT_BRAND["font"])
+    body = str(brand.get("body_font") or "")
+    if not body:
+        pair = str(brand.get("font_pair") or "")
+        for name, head_font, body_font in BRAND_FONT_PAIRS:
+            if name == pair or head_font == heading:
+                body = body_font
+                break
+    return heading, body or heading
+
+
+def brand_font_pair_name(brand):
+    """The font pair name that matches the two fonts, or Custom."""
+    heading, body = brand_fonts(brand)
+    pair = str((brand or {}).get("font_pair") or "")
+    for name, head_font, body_font in BRAND_FONT_PAIRS:
+        if name == pair and head_font == heading and body_font == body:
+            return name
+    for name, head_font, body_font in BRAND_FONT_PAIRS:
+        if head_font == heading and body_font == body:
+            return name
+    return "Custom"
+
+
+def brand_voice(brand):
+    """The default words that the templates and cards use for this brand."""
+    brand = brand if isinstance(brand, dict) else DEFAULT_BRAND
+    title = str(brand.get("voice_title") or "").strip() or "Your next video"
+    subtitle = (str(brand.get("voice_subtitle") or "").strip()
+                or str(brand.get("tagline") or "").strip()
+                or "A short line under the title")
+    cta = str(brand.get("voice_cta") or "").strip() or "Follow for more"
+    hashtag = str(brand.get("voice_hashtag") or "").strip()
+    lines = [title, subtitle, cta, hashtag]
+    return {"studio": str(brand.get("studio") or "Your Studio"),
+            "handle": str(brand.get("handle") or ""),
+            "website": str(brand.get("website") or ""),
+            "tagline": str(brand.get("tagline") or ""),
+            "title": title, "subtitle": subtitle, "cta": cta,
+            "hashtag": hashtag,
+            "caption": "  ".join(part for part in lines if part)}
+
+
+def watermark_preset(name):
+    """One watermark preset as a dict. Unknown names fall back to the first."""
+    if isinstance(name, dict):
+        label, key, size, opacity = WATERMARK_PRESETS[0]
+        return {"name": str(name.get("name") or label),
+                "key": str(name.get("key") or key),
+                "size": max(0.008, float(name.get("size") or size)),
+                "opacity": max(0.05, min(1.0, float(name.get("opacity") or opacity)))}
+    text = str(name or "")
+    for label, key, size, opacity in WATERMARK_PRESETS:
+        if text in (label, key):
+            return {"name": label, "key": key, "size": size, "opacity": opacity}
+    label, key, size, opacity = WATERMARK_PRESETS[0]
+    return {"name": label, "key": key, "size": size, "opacity": opacity}
+
+
+def brand_colour(brand, key):
+    """One colour of a brand kit, with the default when it is missing."""
+    default = list(DEFAULT_BRAND.get(key) or [128, 128, 128])
+    value = (brand or {}).get(key) if isinstance(brand, dict) else None
+    try:
+        if isinstance(value, (list, tuple)) and len(value) >= 3:
+            return [max(0, min(255, int(v))) for v in value[:3]]
+    except Exception:
+        pass
+    return default
+
+
+def rgb_to_hex(rgb):
+    """Turn three colour values into #rrggbb."""
+    r, g, b = [max(0, min(255, int(v))) for v in list(rgb)[:3]]
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def hex_to_rgb(text):
+    """Read #rgb or #rrggbb. Returns [r, g, b], or None for a bad value."""
+    text = str(text or "").strip().lstrip("#")
+    if len(text) == 3:
+        text = "".join(c * 2 for c in text)
+    if len(text) != 6:
+        return None
+    try:
+        return [int(text[i:i + 2], 16) for i in (0, 2, 4)]
+    except ValueError:
+        return None
+
+
+def colour_luminance(rgb):
+    """Relative brightness from the WCAG rule: 0 is black and 1 is white."""
+    def channel(value):
+        value = max(0, min(255, int(value))) / 255.0
+        return value / 12.92 if value <= 0.03928 else ((value + 0.055) / 1.055) ** 2.4
+    r, g, b = [channel(v) for v in list(rgb)[:3]]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast_ratio(rgb1, rgb2):
+    """Contrast between two colours: 1 for the same colour and 21 for black on white."""
+    a, b = colour_luminance(rgb1), colour_luminance(rgb2)
+    high, low = max(a, b), min(a, b)
+    return (high + 0.05) / (low + 0.05)
+
+
+def contrast_grade(ratio):
+    """The WCAG grade of a contrast ratio."""
+    if ratio >= 7.0:
+        return "AAA"
+    if ratio >= 4.5:
+        return "AA"
+    if ratio >= 3.0:
+        return "AA Large"
+    return "Low"
+
+
+def readable_ink(rgb):
+    """White or near-black, whichever reads better on the colour."""
+    white, black = (255, 255, 255), (18, 18, 20)
+    if contrast_ratio(rgb, white) >= contrast_ratio(rgb, black):
+        return white
+    return black
+
+
+def brand_harmony(primary, mode):
+    """A second colour that goes with the first, by a colour rule."""
+    r, g, b = [max(0, min(255, int(v))) / 255.0 for v in list(primary)[:3]]
+    h, s, v = colorsys.rgb_to_hsv(r, g, b)
+    if mode == "Complementary":
+        h = (h + 0.5) % 1.0
+    elif mode == "Analogous":
+        h = (h + 1.0 / 12.0) % 1.0
+    elif mode == "Triadic":
+        h = (h + 1.0 / 3.0) % 1.0
+    elif mode == "Split":
+        h = (h + 5.0 / 12.0) % 1.0
+    elif mode == "Monochrome":
+        s = max(0.0, s * 0.45)
+        v = min(1.0, v + (1.0 - v) * 0.55)
+    elif mode == "Shades":
+        s = min(1.0, s * 1.05)
+        v = max(0.0, v * 0.60)
+    else:
+        h = (h + 0.5) % 1.0
+    r2, g2, b2 = colorsys.hsv_to_rgb(h % 1.0, max(0.0, min(1.0, s)),
+                                      max(0.0, min(1.0, v)))
+    return [int(round(c * 255)) for c in (r2, g2, b2)]
+
+
+def resize_brand_logo(image, max_side):
+    """Scale a logo picture to fit a square box, with a 64 pixel minimum."""
+    logo = image if isinstance(image, Image.Image) else Image.fromarray(image)
+    logo = logo.convert("RGBA")
+    side = max(64, int(max_side))
+    logo.thumbnail((side, side))
+    return logo
+
+
+def load_brand_logo(brand, max_side):
+    """The brand logo as a small RGBA picture, or None when it does not load."""
+    path = str((brand or {}).get("logo") or "")
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        return resize_brand_logo(Image.open(path), max_side)
+    except Exception:
+        return None
+
+
+def pil_to_qpixmap(image):
+    """Turn a PIL picture into a QPixmap for a preview box."""
+    rgb = image.convert("RGB")
+    data = rgb.tobytes("raw", "RGB")
+    qimage = QImage(data, rgb.width, rgb.height, rgb.width * 3,
+                    QImage.Format.Format_RGB888).copy()
+    return QPixmap.fromImage(qimage)
+
+
+def build_brand_sheet(brand, width=1600, height=1000):
+    """Draw a brand sheet: name, colours with hex codes, type sample and notes."""
+    brand = brand_in_use(brand)
+    primary = tuple(brand_colour(brand, "primary"))
+    accent = tuple(brand_colour(brand, "accent"))
+    background = tuple(brand_colour(brand, "background"))
+    ink = readable_ink(background)
+    font = brand.get("font") or "segoeui.ttf"
+    studio = str(brand.get("studio") or "Your Studio")
+    handle = str(brand.get("handle") or "")
+    tagline = str(brand.get("tagline") or "")
+    website = str(brand.get("website") or "")
+    width, height = max(480, int(width)), max(300, int(height))
+    scale = width / 1600.0
+    image = Image.new("RGB", (width, height), background)
+    draw = ImageDraw.Draw(image)
+    margin = max(18, int(70 * scale))
+    logo = load_brand_logo(brand, int(height * 0.16))
+    x = margin
+    if logo is not None:
+        image.paste(logo, (margin, margin), logo)
+        x = margin + logo.width + max(10, int(24 * scale))
+    title_size = max(16, int(height * 0.080))
+    title_font = _creator_font(title_size, font, True)
+    room = max(100, width - margin - x)
+    while title_size > 14 and draw.textlength(studio, font=title_font) > room:
+        title_size = int(title_size * 0.88)
+        title_font = _creator_font(title_size, font, True)
+    draw.text((x, margin), studio, font=title_font, fill=ink)
+    small = max(11, int(height * 0.030))
+    info_font = _creator_font(small, font, False)
+    y = margin + int(height * (0.105 if logo is None else 0.10))
+    y = max(y, margin + logo.height + max(6, int(8 * scale))) if logo is not None else y
+    if tagline:
+        draw.text((x, y), tagline, font=info_font, fill=accent)
+        y += int(small * 1.45)
+    meta = "   ".join(part for part in (handle, website) if part)
+    if meta:
+        draw.text((x, y), meta, font=info_font, fill=ink)
+    band_y = int(height * 0.42)
+    swatch_h = int(height * 0.30)
+    gap = max(6, int(18 * scale))
+    swatch_w = int((width - margin * 2 - gap * 2) / 3)
+    label_font = _creator_font(max(11, int(height * 0.030)), font, True)
+    hex_font = _creator_font(max(11, int(height * 0.028)), font, False)
+    for index, (label, colour) in enumerate((("Primary", primary),
+                                             ("Accent", accent),
+                                             ("Background", background))):
+        left = margin + index * (swatch_w + gap)
+        box = [left, band_y, left + swatch_w, band_y + swatch_h]
+        radius = max(5, int(14 * scale))
+        if colour == background:
+            draw.rounded_rectangle(box, radius=radius, fill=colour,
+                                   outline=(120, 120, 128),
+                                   width=max(1, int(2 * scale)))
+        else:
+            draw.rounded_rectangle(box, radius=radius, fill=colour)
+        text_ink = readable_ink(colour)
+        draw.text((left + max(8, int(16 * scale)), band_y + max(6, int(12 * scale))),
+                  label, font=label_font, fill=text_ink)
+        draw.text((left + max(8, int(16 * scale)),
+                   band_y + swatch_h - max(14, int(height * 0.052))),
+                  rgb_to_hex(colour).upper(), font=hex_font, fill=text_ink)
+    sample_y = band_y + swatch_h + max(8, int(height * 0.05))
+    sample_font = _creator_font(max(12, int(height * 0.050)), font, True)
+    draw.text((margin, sample_y), "Aa Bb Cc 0123456789", font=sample_font, fill=ink)
+    foot_font = _creator_font(max(9, int(height * 0.022)), font, False)
+    notes = []
+    for label, colour in (("Primary", primary), ("Accent", accent)):
+        text_ink = readable_ink(colour)
+        ratio = contrast_ratio(colour, text_ink)
+        side = "white" if text_ink == (255, 255, 255) else "dark"
+        notes.append(f"{label} with {side} text: {ratio:.1f}:1 {contrast_grade(ratio)}")
+    ratio = contrast_ratio(primary, accent)
+    notes.append(f"Primary and accent: {ratio:.1f}:1 {contrast_grade(ratio)}")
+    line_h = max(11, int(height * 0.032))
+    for index, note in enumerate(notes):
+        y_line = (height - margin + max(2, int(height * 0.01))
+                  - (len(notes) - index) * line_h)
+        draw.text((margin, y_line), note, font=foot_font, fill=ink)
+    return image
+
+
+def build_brand_logo_mark(brand, size=1024):
+    """A square logo mark from the studio initials, in the brand colours. RGBA."""
+    brand = brand_in_use(brand)
+    primary = tuple(brand_colour(brand, "primary"))
+    accent = tuple(brand_colour(brand, "accent"))
+    font = brand.get("font") or "segoeuib.ttf"
+    studio = str(brand.get("studio") or "Your Studio")
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", studio) if w]
+    initials = "".join(w[0].upper() for w in words[:2]) or "OP"
+    size = max(64, int(size))
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle([0, 0, size - 1, size - 1],
+                           radius=int(size * 0.22), fill=primary + (255,))
+    draw.rounded_rectangle([int(size * 0.10), int(size * 0.80),
+                            int(size * 0.90), int(size * 0.87)],
+                           radius=int(size * 0.035), fill=accent + (255,))
+    font_obj = _creator_font(int(size * 0.40), font, True)
+    box = draw.textbbox((0, 0), initials, font=font_obj)
+    text_w, text_h = box[2] - box[0], box[3] - box[1]
+    draw.text(((size - text_w) / 2 - box[0], (size * 0.80 - text_h) / 2 - box[1]),
+              initials, font=font_obj, fill=readable_ink(primary) + (255,))
+    return image
+
+
+def watermark_overlay_rgba(width, height, brand, preset=None, text=None,
+                           logo_path=None, logo_image=None):
+    """A transparent watermark layer in RGBA float values from 0 to 1."""
+    width, height = max(16, int(width)), max(16, int(height))
+    raw = brand if isinstance(brand, dict) else DEFAULT_BRAND
+    brand = brand_in_use(raw) if "enabled" in raw else raw
+    chosen = watermark_preset(preset if preset is not None
+                              else brand.get("watermark_preset"))
+    primary = tuple(brand_colour(brand, "primary"))
+    accent = tuple(brand_colour(brand, "accent"))
+    background = tuple(brand_colour(brand, "background"))
+    if text is None:
+        text = str(brand.get("handle") or brand.get("studio") or "Your Studio")
+    else:
+        text = str(text or "")
+    if logo_path is None:
+        logo_path = str(brand.get("logo") or "")
+    else:
+        logo_path = str(logo_path or "")
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    size = max(10, int(min(width, height) * float(chosen["size"])))
+    font = _creator_font(size, brand.get("font") or "segoeuib.ttf", True)
+    alpha = max(0, min(255, int(round(255 * float(chosen["opacity"])))))
+    stroke = max(1, int(round(size * 0.06)))
+    margin = max(10, int(min(width, height) * 0.025))
+    logo = None
+    if logo_image is not None:
+        logo = (logo_image if logo_image.mode == "RGBA"
+                else logo_image.convert("RGBA"))
+    elif logo_path:
+        logo = load_brand_logo({"logo": logo_path},
+                               max(24, int(size * 2.6)))
+
+    def logo_at(x, y):
+        if logo is None:
+            return
+        mark = logo.copy()
+        logo_alpha = min(255, int(round(alpha * 1.4)))
+        if logo_alpha < 255:
+            values = np.asarray(mark, np.float32).copy()
+            values[:, :, 3] *= logo_alpha / 255.0
+            mark = Image.fromarray(np.clip(values, 0, 255).astype(np.uint8),
+                                   "RGBA")
+        x = max(0, min(width - mark.width, int(x)))
+        y = max(0, min(height - mark.height, int(y)))
+        overlay.alpha_composite(mark, (x, y))
+
+    def text_width(txt):
+        if not txt:
+            return 0, 0
+        try:
+            box = draw.textbbox((0, 0), txt, font=font, stroke_width=stroke)
+            return box[2] - box[0], box[3] - box[1]
+        except Exception:
+            return int(len(txt) * size * 0.6), size
+
+    tw, th = text_width(text)
+    lw, lh = logo.size if logo is not None else (0, 0)
+    gap = max(6, int(size * 0.35))
+    key = chosen["key"]
+    if key == "tiled":
+        step_x = max(120, int(tw + size * 4.0))
+        step_y = max(60, int(size * 3.2))
+        row = 0
+        for y in range(-th, height + step_y, step_y):
+            offset = 0 if row % 2 == 0 else step_x // 2
+            for x in range(-step_x, width + step_x, step_x):
+                if text:
+                    draw.text((x + offset, y), text, font=font,
+                              fill=(255, 255, 255, alpha), stroke_width=stroke,
+                              stroke_fill=(0, 0, 0, int(alpha * 0.80)))
+            row += 1
+        if not text and logo is not None:
+            logo_at(width - lw - margin, height - lh - margin)
+    elif key == "bottom_bar":
+        bar_h = max(int(min(width, height) * 0.11), lh + margin)
+        y0 = height - bar_h
+        draw.rectangle([0, y0, width, height],
+                       fill=background + (int(alpha * 0.72),))
+        draw.rectangle([0, y0, width, y0 + max(2, int(bar_h * 0.055))],
+                       fill=accent + (alpha,))
+        if logo is not None:
+            logo_at(margin, y0 + (bar_h - lh) // 2)
+            tx = margin + lw + gap
+        else:
+            tx = margin
+        if text:
+            ty = y0 + (bar_h - th) // 2 - max(0, int(size * 0.08))
+            draw.text((tx, ty), text, font=font,
+                      fill=(255, 255, 255, alpha), stroke_width=stroke,
+                      stroke_fill=(0, 0, 0, int(alpha * 0.75)))
+    elif key == "center":
+        if logo is not None:
+            lx = (width - lw) // 2
+            ly = (height - (lh + gap + th)) // 2
+            logo_at(lx, ly)
+            ty = ly + lh + gap
+        else:
+            ty = (height - th) // 2
+        if text:
+            draw.text(((width - tw) // 2, ty), text, font=font,
+                      fill=(255, 255, 255, alpha), stroke_width=stroke,
+                      stroke_fill=(0, 0, 0, int(alpha * 0.85)))
+    else:
+        total_w = tw + (gap + lw if logo is not None else 0)
+        block_h = max(th, lh)
+        x = (width - margin - total_w) if "right" in key else margin
+        y = margin if key.startswith("top") else height - margin - block_h
+        if logo is not None:
+            logo_at(x, y + (block_h - lh) // 2)
+            tx = x + lw + gap
+        else:
+            tx = x
+        if text:
+            ty = y + (block_h - th) // 2 - max(0, int(size * 0.07))
+            draw.text((tx, ty), text, font=font,
+                      fill=(255, 255, 255, alpha), stroke_width=stroke,
+                      stroke_fill=(0, 0, 0, int(alpha * 0.85)))
+    return np.asarray(overlay, np.float32) / 255.0
+
+
+def draw_brand_watermark(image, brand, preset=None, text=None, logo_path=None):
+    """Put a watermark on a picture. Returns a PIL RGBA or an RGB array."""
+    from_pil = isinstance(image, Image.Image)
+    if from_pil:
+        base = image.convert("RGBA")
+    else:
+        base = Image.fromarray(np.asarray(image).astype(np.uint8)).convert("RGBA")
+    overlay = watermark_overlay_rgba(base.width, base.height, brand, preset,
+                                     text, logo_path)
+    merged = Image.alpha_composite(
+        base, Image.fromarray(np.clip(overlay * 255.0, 0, 255).astype(np.uint8),
+                              "RGBA"))
+    if from_pil:
+        return merged
+    return np.asarray(merged.convert("RGB"), np.uint8)
+
+
+def build_brand_gradient(brand, width=1600, height=1000, style="Diagonal"):
+    """A background picture that blends the primary and accent colours."""
+    brand = brand_in_use(brand if isinstance(brand, dict) else DEFAULT_BRAND)
+    primary = np.array(brand_colour(brand, "primary"), np.float32)
+    accent = np.array(brand_colour(brand, "accent"), np.float32)
+    background = np.array(brand_colour(brand, "background"), np.float32)
+    width, height = max(16, int(width)), max(16, int(height))
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    nx = xx / max(1, width - 1)
+    ny = yy / max(1, height - 1)
+    style_key = str(style or "Diagonal").lower()
+    if style_key == "linear":
+        t = ny
+    elif style_key == "radial":
+        t = np.clip(np.sqrt((nx - 0.5) ** 2 + (ny - 0.5) ** 2) / 0.7071,
+                    0.0, 1.0)
+    elif style_key == "bands":
+        band = np.floor((nx * 0.6 + ny * 0.4) * 7.0)
+        t = np.clip((band % 2).astype(np.float32) * 0.85 + 0.075, 0.0, 1.0)
+    else:
+        t = np.clip(nx * 0.45 + ny * 0.55, 0.0, 1.0)
+    rgb = (primary[None, None, :] * (1.0 - t[..., None])
+           + accent[None, None, :] * t[..., None])
+    edge = (np.abs(t - 0.5) * 2.0)[..., None]
+    rgb = rgb * (1.0 - 0.18 * edge) + background[None, None, :] * (0.18 * edge)
+    return Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8), "RGB")
+
+
+def palette_from_image(image, colours=5):
+    """The main colours of a picture, from the most common to the least."""
+    if isinstance(image, (str, os.PathLike)):
+        picture = Image.open(image).convert("RGB")
+    elif isinstance(image, Image.Image):
+        picture = image.convert("RGB")
+    else:
+        picture = Image.fromarray(np.asarray(image).astype(np.uint8)).convert("RGB")
+    picture.thumbnail((160, 160))
+    count = max(2, min(32, int(colours)))
+    try:
+        quant = picture.quantize(colors=count, method=Image.Quantize.MEDIANCUT)
+    except Exception:
+        quant = picture.quantize(colors=count)
+    table = quant.getpalette() or []
+    found = []
+    for _amount, index in sorted(quant.getcolors() or [], reverse=True):
+        rgb = table[index * 3:index * 3 + 3]
+        if len(rgb) < 3:
+            continue
+        rgb = [int(v) for v in rgb]
+        if any(sum(abs(a - b) for a, b in zip(rgb, old)) < 24 for old in found):
+            continue
+        found.append(rgb)
+        if len(found) >= count:
+            break
+    return found
+
+
+def palette_to_brand(colours):
+    """Pick primary, accent and background from a list of colours."""
+    found = [list(int(v) for v in colour[:3]) for colour in (colours or [])
+             if isinstance(colour, (list, tuple)) and len(colour) >= 3]
+    if not found:
+        return {key: list(DEFAULT_BRAND[key])
+                for key in ("primary", "accent", "background")}
+
+    def saturation(colour):
+        return colorsys.rgb_to_hsv(*[v / 255.0 for v in colour])[1]
+
+    ordered = sorted(found, key=lambda c: saturation(c) * 0.7
+                     + colour_luminance(c) * 0.3, reverse=True)
+    primary = list(ordered[0])
+    rest = [c for c in found if c != primary]
+
+    def distance(a, b):
+        return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+    accent = (list(max(rest, key=lambda c: distance(c, primary)))
+              if rest else brand_harmony(primary, "Complementary"))
+    candidates = [c for c in found if c not in (primary, accent)] or found
+    background = list(min(candidates, key=colour_luminance))
+    if background in (primary, accent):
+        background = list(DEFAULT_BRAND["background"])
+    return {"primary": primary, "accent": accent, "background": background}
+
+
+def simulate_colour_blind(image, kind="Normal"):
+    """Show a picture as a person with a colour vision type may see it."""
+    from_pil = isinstance(image, Image.Image)
+    if from_pil:
+        base = image.convert("RGB")
+    else:
+        base = Image.fromarray(np.asarray(image).astype(np.uint8)).convert("RGB")
+    values = np.asarray(base, np.float32)
+    wanted = str(kind or "Normal").lower()
+    matrix = None
+    for label, table in COLOUR_BLIND_TYPES:
+        if label.lower() == wanted and table is not None:
+            matrix = np.array(table, np.float32)
+            break
+    if matrix is not None:
+        values = np.clip(values @ matrix.T, 0, 255)
+    out = values.astype(np.uint8)
+    return Image.fromarray(out) if from_pil else out
+
+
+def build_brand_pattern(brand, width=1600, height=1000):
+    """A tiled pattern of the logo mark on the brand background."""
+    brand = brand_in_use(brand if isinstance(brand, dict) else DEFAULT_BRAND)
+    width, height = max(64, int(width)), max(64, int(height))
+    background = tuple(brand_colour(brand, "background"))
+    accent = tuple(brand_colour(brand, "accent"))
+    image = Image.new("RGB", (width, height), background)
+    tile = max(48, int(min(width, height) * 0.16))
+    mark = build_brand_logo_mark(brand, tile).convert("RGBA")
+    values = np.asarray(mark, np.float32).copy()
+    values[:, :, 3] *= 0.16
+    mark = Image.fromarray(np.clip(values, 0, 255).astype(np.uint8), "RGBA")
+    step = max(tile + 24, int(tile * 1.9))
+    row = 0
+    for y in range(-tile, height + step, step):
+        offset = (step // 2) if row % 2 else 0
+        for x in range(-tile + offset, width + step, step):
+            image.paste(mark, (x, y), mark)
+        row += 1
+    draw = ImageDraw.Draw(image)
+    band = max(4, int(min(width, height) * 0.018))
+    draw.rectangle([0, 0, width, band], fill=accent)
+    draw.rectangle([0, height - band, width, height], fill=accent)
+    return image
+
+
+def build_brand_card(brand, width=1200, height=630):
+    """A contact card picture with the logo, name, tagline and links."""
+    brand = brand_in_use(brand if isinstance(brand, dict) else DEFAULT_BRAND)
+    width, height = max(480, int(width)), max(280, int(height))
+    primary = tuple(brand_colour(brand, "primary"))
+    accent = tuple(brand_colour(brand, "accent"))
+    background = tuple(brand_colour(brand, "background"))
+    ink = readable_ink(background)
+    heading, body = brand_fonts(brand)
+    scale = width / 1200.0
+    image = Image.new("RGB", (width, height), background)
+    draw = ImageDraw.Draw(image)
+    bar = max(8, int(18 * scale))
+    draw.rectangle([0, 0, bar, height], fill=accent)
+    margin = max(20, int(70 * scale))
+    mark = load_brand_logo(brand, int(height * 0.24))
+    if mark is None:
+        mark = build_brand_logo_mark(brand, max(48, int(height * 0.22)))
+    left = margin + bar
+    image.paste(mark, (left, margin), mark)
+    x = left + mark.width + max(14, int(24 * scale))
+    studio = str(brand.get("studio") or "Your Studio")
+    title_size = max(22, int(height * 0.105))
+    title_font = _creator_font(title_size, heading, True)
+    room = max(100, width - x - margin)
+    while title_size > 16 and draw.textlength(studio, font=title_font) > room:
+        title_size = int(title_size * 0.9)
+        title_font = _creator_font(title_size, heading, True)
+    draw.text((x, margin + max(0, (mark.height - title_size) // 2)), studio,
+              font=title_font, fill=ink)
+    y = max(margin + mark.height, margin + title_size) + int(38 * scale)
+    tagline = str(brand.get("tagline") or "")
+    if tagline:
+        tag_font = _creator_font(max(16, int(height * 0.055)), heading, True)
+        draw.text((left, y), tagline, font=tag_font, fill=accent)
+        y += int(height * 0.11)
+    meta = "   ".join(part for part in (str(brand.get("handle") or ""),
+                                        str(brand.get("website") or "")) if part)
+    if meta:
+        info_font = _creator_font(max(13, int(height * 0.040)), body, False)
+        room = max(100, width - left - margin)
+        while info_font.size > 10 and draw.textlength(meta, font=info_font) > room:
+            info_font = _creator_font(info_font.size - 1, body, False)
+        draw.text((left, min(y, height - margin - info_font.size)), meta,
+                  font=info_font, fill=ink)
+    line_y = height - margin - max(3, int(6 * scale))
+    draw.rectangle([left, line_y, width - margin, line_y + max(3, int(6 * scale))],
+                   fill=primary)
+    return image
+
+
+def build_brand_icon_pack(brand, folder):
+    """Write PNG app icons and a Windows ICO from the logo mark."""
+    folder = str(folder)
+    os.makedirs(folder, exist_ok=True)
+    mark = build_brand_logo_mark(brand, 512)
+    written = []
+    for size in (16, 32, 48, 64, 128, 256, 512):
+        out = os.path.join(folder, f"brand-icon-{size}.png")
+        mark.resize((size, size), Image.Resampling.LANCZOS).save(out)
+        written.append(out)
+    ico = os.path.join(folder, "brand-icon.ico")
+    try:
+        mark.resize((256, 256), Image.Resampling.LANCZOS).save(
+            ico, format="ICO",
+            sizes=[(16, 16), (32, 32), (48, 48), (64, 64),
+                   (128, 128), (256, 256)])
+        written.append(ico)
+    except Exception:
+        pass
+    return written
+
+
+def build_brand_title_card(brand, width=1920, height=1080, kind="intro"):
+    """A video intro or outro card made from the brand kit."""
+    brand = brand_in_use(brand if isinstance(brand, dict) else DEFAULT_BRAND)
+    width, height = max(320, int(width)), max(180, int(height))
+    base = build_brand_gradient(brand, width, height, "Diagonal").convert("RGBA")
+    background = tuple(brand_colour(brand, "background"))
+    accent = tuple(brand_colour(brand, "accent"))
+    ink = readable_ink(background)
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    card = [int(width * 0.07), int(height * 0.20),
+            int(width * 0.93), int(height * 0.82)]
+    draw.rounded_rectangle(card, radius=max(8, int(min(width, height) * 0.03)),
+                           fill=background + (176,))
+    line_h = max(4, int(height * 0.012))
+    draw.rectangle([card[0], card[3] - line_h,
+                    card[0] + max(24, int(width * 0.18)), card[3]],
+                   fill=accent + (255,))
+    base.alpha_composite(overlay)
+    image = base.convert("RGB")
+    draw = ImageDraw.Draw(image)
+    heading, body = brand_fonts(brand)
+    margin = int(width * 0.11)
+    mark = load_brand_logo(brand, int(height * 0.17))
+    if mark is None:
+        mark = build_brand_logo_mark(brand, int(height * 0.15))
+    y = int(height * 0.29)
+    image.paste(mark, (margin, y), mark)
+    x = margin + mark.width + int(width * 0.025)
+    title = (str(brand.get("studio") or "Your Studio")
+             if kind != "outro" else "Thanks for watching")
+    title_size = max(24, int(height * 0.105))
+    title_font = _creator_font(title_size, heading, True)
+    room = max(100, int(width * 0.93) - x - int(width * 0.02))
+    while title_size > 18 and draw.textlength(title, font=title_font) > room:
+        title_size = int(title_size * 0.9)
+        title_font = _creator_font(title_size, heading, True)
+    draw.text((x, y + max(0, (mark.height - title_size) // 2)), title,
+              font=title_font, fill=(255, 255, 255))
+    words = brand_voice(brand)
+    line = (str(brand.get("tagline") or words["subtitle"])
+            if kind != "outro" else (words["cta"] or words["subtitle"]))
+    if line:
+        line_font = _creator_font(max(16, int(height * 0.048)), heading, True)
+        draw.text((margin, int(height * 0.54)), line, font=line_font, fill=accent)
+    meta = "   ".join(part for part in (words["handle"], words["website"],
+                                        words["hashtag"]) if part)
+    if not meta and kind == "outro":
+        meta = str(brand.get("studio") or "")
+    if meta:
+        meta_size = max(12, int(height * 0.032))
+        meta_font = _creator_font(meta_size, body, False)
+        room = max(100, width - margin * 2)
+        while meta_size > 10 and draw.textlength(meta, font=meta_font) > room:
+            meta_size = int(meta_size * 0.9)
+            meta_font = _creator_font(meta_size, body, False)
+        draw.text((margin, int(height * 0.68)), meta, font=meta_font, fill=ink)
+    return image
+
+
+def brand_check(brand, image=None):
+    """A short list of brand problems and notes about a picture."""
+    brand = brand if isinstance(brand, dict) else DEFAULT_BRAND
+    notes = []
+    if not bool(brand.get("enabled", True)):
+        notes.append("The brand kit is off. Templates and watermarks use the plain look.")
+    for key, label in (("studio", "studio name"), ("handle", "handle"),
+                       ("tagline", "tagline"), ("website", "website"),
+                       ("logo", "logo")):
+        if not str(brand.get(key) or "").strip():
+            notes.append("Add a " + label + ".")
+    for key, label in (("primary", "Primary"), ("accent", "Accent"),
+                       ("background", "Background")):
+        colour = brand_colour(brand, key)
+        ink = readable_ink(colour)
+        ratio = contrast_ratio(colour, ink)
+        grade = contrast_grade(ratio)
+        if grade in ("Low", "AA Large"):
+            side = "white" if ink == (255, 255, 255) else "dark"
+            notes.append(f"{label} colour {rgb_to_hex(colour)}: {side} text is "
+                         f"only {ratio:.1f}:1 ({grade}).")
+    ratio = contrast_ratio(brand_colour(brand, "primary"),
+                           brand_colour(brand, "accent"))
+    if ratio < 3.0:
+        notes.append(f"Primary and accent are close: {ratio:.1f}:1. "
+                     "Use one for small text, not both.")
+    for font_file in brand_fonts(brand):
+        try:
+            ImageFont.truetype(font_file, 12)
+        except Exception:
+            notes.append(f"The font {font_file} was not found. "
+                         "The studio will use a fallback font.")
+    if image is not None:
+        if isinstance(image, Image.Image):
+            pixels = np.asarray(image.convert("RGB"), np.float32)
+        else:
+            pixels = np.asarray(image, np.float32)[:, :, :3]
+        flat = pixels.reshape(-1, 3)
+        if len(flat) > 20000:
+            flat = flat[::max(1, len(flat) // 20000)]
+        parts = []
+        for key, label in (("primary", "primary"), ("accent", "accent"),
+                           ("background", "background")):
+            colour = np.array(brand_colour(brand, key), np.float32)
+            close = np.abs(flat - colour).sum(axis=1) < 60
+            parts.append(f"{label} {100.0 * float(close.mean()):.0f}%")
+        notes.append("Colours in this picture: " + ", ".join(parts) + ".")
+    if not notes:
+        notes.append("The brand kit looks complete. The colours read well "
+                     "and the picture uses them.")
+    return notes
+
+
+def batch_watermark_folder(folder, out_folder=None, brand=None, preset=None,
+                           suffix="_wm"):
+    """Put the watermark on every picture in a folder. Returns the files."""
+    folder = str(folder or "")
+    if not os.path.isdir(folder):
+        return []
+    out_folder = str(out_folder or os.path.join(folder, "watermarked"))
+    os.makedirs(out_folder, exist_ok=True)
+    if not isinstance(brand, dict):
+        brand = load_brand_kit()
+    written = []
+    for name in sorted(os.listdir(folder)):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff",
+                       ".bmp"):
+            continue
+        try:
+            picture = load_any_image(path).convert("RGBA")
+            marked = draw_brand_watermark(picture, brand, preset)
+            out_ext = ".jpg" if ext in (".jpg", ".jpeg") else ext
+            out = os.path.join(out_folder,
+                               os.path.splitext(name)[0] + suffix + out_ext)
+            if out_ext == ".jpg":
+                save_image_pil(marked.convert("RGB"), out, quality=92)
+            else:
+                save_image_pil(marked, out)
+            written.append(out)
+        except Exception:
+            continue
+    return written
+
+
+MEDIA_FILE = os.path.join(data_subfolder("config"), "media.json")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".tiff", ".tif", ".bmp",
+              ".gif", ".psd", ".cr2", ".cr3", ".nef", ".arw", ".dng",
+              ".raf", ".orf", ".rw2")
+
+
+def media_kind(path):
+    ext = os.path.splitext(str(path))[1].lower()
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in AUDIO_INPUT_EXTS:
+        return "audio"
+    if ext == ".omp":
+        return "project"
+    if ext == ".omvp":
+        return "video-project"
+    return "other"
+
+
+def load_media_list():
+    try:
+        with open(MEDIA_FILE, "r", encoding="utf-8") as handle:
+            found = json.load(handle)
+        if isinstance(found, list):
+            return [str(p) for p in found if isinstance(p, str) and os.path.isfile(p)]
+    except Exception:
+        pass
+    return []
+
+
+def save_media_list(paths):
+    try:
+        omp_support.atomic_json_dump(MEDIA_FILE, list(paths)[:80], indent=2)
+    except Exception as exc:
+        omp_support.log_error("Save media list", exc)
+
+
+# Sizes checked against the platform pages in late 2025. A size is the size
+# the platform takes best, not a limit of the editor.
+VIDEO_PRESETS = (
+    ("Project size", 0, 0),
+    ("YouTube 1080p (16:9)", 1920, 1080),
+    ("YouTube 1440p (16:9)", 2560, 1440),
+    ("YouTube 4K (16:9)", 3840, 2160),
+    ("YouTube Shorts (9:16, 3 min)", 1080, 1920),
+    ("TikTok (9:16)", 1080, 1920),
+    ("Instagram Reels and Stories (9:16)", 1080, 1920),
+    ("Instagram Feed (4:5)", 1080, 1350),
+    ("Instagram Square (1:1)", 1080, 1080),
+    ("Facebook Reels (9:16)", 1080, 1920),
+    ("Facebook Feed (4:5)", 1440, 1800),
+    ("X / Twitter landscape (16:9)", 1280, 720),
+    ("X / Twitter portrait (9:16)", 720, 1280),
+    ("LinkedIn (16:9)", 1920, 1080),
+    ("Vimeo 1080p (16:9)", 1920, 1080),
+    ("Pinterest (9:16)", 1080, 1920),
+    ("Flat 1.85:1", 1920, 1038),
+    ("Scope 2.39:1", 1920, 804),
+)
+
+# The same sizes with their ratio and the note shown in the Save As window.
+VIDEO_SAVE_SIZES = (
+    ("1920 x 1080  -  YouTube, Vimeo, LinkedIn, TV (16:9)", 1920, 1080,
+     "16:9", "The normal size for the web and for TV."),
+    ("2560 x 1440  -  YouTube 1440p (16:9)", 2560, 1440, "16:9",
+     "Sharper on a big screen. A larger file."),
+    ("3840 x 2160  -  YouTube 4K (16:9)", 3840, 2160, "16:9",
+     "Four times the pixels of 1080p. Slow to render."),
+    ("1080 x 1920  -  Shorts, TikTok, Reels, Stories (9:16)", 1080, 1920,
+     "9:16", "The vertical size for every feed."),
+    ("1080 x 1350  -  Instagram and Facebook feed (4:5)", 1080, 1350, "4:5",
+     "The tall post that keeps the most screen."),
+    ("1440 x 1800  -  Facebook feed, larger (4:5)", 1440, 1800, "4:5",
+     "A bigger 4:5 file for a feed ad."),
+    ("1080 x 1080  -  Square post (1:1)", 1080, 1080, "1:1",
+     "Safe on every feed and on a grid."),
+    ("720 x 1280  -  X / Twitter portrait (9:16)", 720, 1280, "9:16",
+     "The size X asks for. 1080p needs a paid account."),
+    ("1280 x 720  -  X / Twitter landscape (16:9)", 1280, 720, "16:9",
+     "The size X asks for, and a small file."),
+    ("1920 x 1038  -  Flat cinema (1.85:1)", 1920, 1038, "1.85:1",
+     "The flat cinema frame, with bars removed."),
+    ("1920 x 804  -  Scope cinema (2.39:1)", 1920, 804, "2.39:1",
+     "The scope frame for a film look."),
+    ("1440 x 1080  -  Old television (4:3)", 1440, 1080, "4:3",
+     "A square old frame, for archive work."),
+    ("640 x 480  -  Small test file (4:3)", 640, 480, "4:3",
+     "A tiny file to check the cut."),
+)
+
+VIDEO_SAVE_CONTAINERS = (
+    ("MP4  -  plays on almost every player", ".mp4"),
+    ("MOV  -  Apple and editing tools", ".mov"),
+    ("MKV  -  open box, any codec", ".mkv"),
+    ("WebM  -  the web, small files", ".webm"),
+    ("AVI  -  old players and tools", ".avi"),
+    ("TS  -  broadcast stream", ".ts"),
+)
+
+VIDEO_SAVE_CODECS = (
+    ("H.264  -  plays everywhere", "h264", (".mp4", ".mov", ".mkv", ".ts")),
+    ("H.265 / HEVC  -  half the size", "h265", (".mp4", ".mov", ".mkv")),
+    ("VP9  -  web, no fee", "vp9", (".webm", ".mkv", ".mp4")),
+    ("AV1  -  newest and smallest", "av1", (".mp4", ".mkv", ".webm")),
+    ("ProRes 422  -  editing master", "prores", (".mov", ".mkv")),
+    ("MPEG-4  -  old players", "mpeg4", (".mp4", ".avi", ".mkv")),
+    ("MJPEG  -  every frame a picture", "mjpeg", (".avi", ".mov")),
+)
+
+VIDEO_SAVE_QUALITY = (
+    ("Master  -  the best picture, the largest file", 14, "slow"),
+    ("High  -  for a film or a client", 18, "medium"),
+    ("Balanced  -  good picture, a fair size", 23, "veryfast"),
+    ("Small  -  for the web and the phone", 28, "veryfast"),
+    ("Smallest  -  for a rough cut", 32, "faster"),
+)
+
+VIDEO_SAVE_RATIOS = (
+    ("Free  -  keep the numbers I type", None),
+    ("16:9  -  wide screen", 16.0 / 9.0),
+    ("9:16  -  vertical", 9.0 / 16.0),
+    ("1:1  -  square", 1.0),
+    ("4:5  -  tall post", 4.0 / 5.0),
+    ("4:3  -  old frame", 4.0 / 3.0),
+    ("1.85:1  -  flat cinema", 1.85),
+    ("2.39:1  -  scope cinema", 2.39),
+)
+
+VIDEO_SAVE_AUDIO_CODECS = (
+    ("AAC  -  plays on every platform", "aac"),
+    ("MP3  -  old players", "mp3"),
+    ("Opus  -  web and WebM", "opus"),
+    ("PCM 16 bit  -  a master copy", "pcm"),
+    ("FLAC  -  lossless", "flac"),
+    ("AC-3  -  cinema and TV", "ac3"),
+)
+
+VIDEO_SAVE_LOUDNESS = (
+    ("Leave the level as it is", None),
+    ("-14 LUFS  -  Spotify and most social apps", -14.0),
+    ("-16 LUFS  -  podcast and audiobook", -16.0),
+    ("-23 LUFS  -  EBU, TV in Europe", -23.0),
+    ("-24 LKFS  -  ATSC, TV in the US", -24.0),
+)
+
+VIDEO_SAVE_SCALES = (("Half  -  0.5x", 0.5), ("Full  -  1x", 1.0),
+                     ("One and a half  -  1.5x", 1.5), ("Double  -  2x", 2.0))
+
+# The workstation modes of the video tab. Each genre or form sets the frame,
+# the rows, the sound levels and the clip defaults that suit it. The keys are
+# saved in the project file.
+GENRE_MODES = (
+    dict(key="normal", label="Normal mode", group="Base", size=(1920, 1080),
+         music=25, duck=True, cut=0.0, audio=1, pip=1, still=4.0,
+         transition="none",
+         note="The plain video layout. Every control is on show."),
+    # --- genres ---------------------------------------------------------
+    dict(key="action", label="Action", group="Genres", size=(1920, 1080),
+         music=70, duck=True, cut=2.0, audio=2, pip=2, still=2.0,
+         transition="fade",
+         note="Fast cuts and loud impact. Keep one row for the hits."),
+    dict(key="adventure", label="Adventure", group="Genres",
+         size=(1920, 1080), music=60, duck=True, cut=4.0, audio=2, pip=1,
+         still=3.0, transition="none",
+         note="Wide places and a big score. One row for wind and water."),
+    dict(key="comedy", label="Comedy", group="Genres", size=(1920, 1080),
+         music=20, duck=True, cut=5.0, audio=1, pip=1, still=3.0,
+         transition="none", note="Bright light and quiet music. Keep the talk clear."),
+    dict(key="drama", label="Drama", group="Genres", size=(1920, 1080),
+         music=15, duck=True, cut=7.0, audio=1, pip=1, still=5.0,
+         transition="none", note="Slow cuts and little music. Leave room for silence."),
+    dict(key="romance", label="Romance", group="Genres", size=(1920, 1080),
+         music=45, duck=True, cut=6.0, audio=1, pip=1, still=5.0,
+         transition="none", note="One soft theme under long close shots."),
+    dict(key="thriller", label="Thriller", group="Genres", size=(1920, 1080),
+         music=35, duck=True, cut=3.0, audio=2, pip=1, still=3.0,
+         transition="none",
+         note="A pulse row that rises. The cuts get shorter as the film goes."),
+    dict(key="mystery", label="Mystery", group="Genres", size=(1920, 1080),
+         music=20, duck=True, cut=5.0, audio=2, pip=1, still=4.0,
+         transition="none", note="Cold light and sparse sound. Hold on the clue."),
+    dict(key="crime", label="Crime", group="Genres", size=(1920, 1080),
+         music=20, duck=True, cut=5.0, audio=1, pip=1, still=4.0,
+         transition="none", note="Cold shadows and one repeated theme."),
+    dict(key="heist", label="Heist", group="Genres", size=(1920, 1080),
+         music=55, duck=True, cut=2.0, audio=2, pip=2, still=3.0,
+         transition="none",
+         note="A slow plan, then a fast run. The change of speed is the effect."),
+    dict(key="horror", label="Horror", group="Genres", size=(1920, 1080),
+         music=10, duck=False, cut=4.0, audio=2, pip=1, still=3.0,
+         transition="fade",
+         note="Silence does the work. One hit after a silence."),
+    dict(key="scifi", label="Science fiction", group="Genres",
+         size=(1920, 1080), music=40, duck=True, cut=5.0, audio=2, pip=1,
+         still=5.0, transition="none",
+         note="A hum under the world and slow wide shots."),
+    dict(key="fantasy", label="Fantasy", group="Genres", size=(1920, 1080),
+         music=65, duck=True, cut=5.0, audio=1, pip=1, still=5.0,
+         transition="fade", note="A theme for every place, and a full score."),
+    dict(key="war", label="War", group="Genres", size=(1920, 1080),
+         music=50, duck=True, cut=3.0, audio=2, pip=1, still=3.0,
+         transition="none",
+         note="Loud in the fight, then near silence after the blast."),
+    dict(key="western", label="Western", group="Genres", size=(1920, 1080),
+         music=10, duck=False, cut=8.0, audio=2, pip=1, still=6.0,
+         transition="none", note="Long silence, wind and one guitar."),
+    dict(key="musical", label="Musical", group="Genres", size=(1920, 1080),
+         music=95, duck=False, cut=2.0, audio=1, pip=1, still=3.0,
+         transition="dissolve", note="The song leads. Cut on the beat."),
+    dict(key="biopic", label="Biopic", group="Genres", size=(1920, 1080),
+         music=25, duck=True, cut=6.0, audio=1, pip=1, still=4.0,
+         transition="none", note="Close on the face, with period music under the talk."),
+    dict(key="sports", label="Sports", group="Genres", size=(1920, 1080),
+         music=50, duck=True, cut=2.0, audio=2, pip=2, still=3.0,
+         transition="none",
+         note="Fast play and slow pauses. Crowd sound on its own row."),
+    dict(key="disaster", label="Disaster", group="Genres", size=(1920, 1080),
+         music=50, duck=True, cut=3.0, audio=2, pip=2, still=2.0,
+         transition="fade",
+         note="A rumble row for the event, then a quiet scene."),
+    dict(key="noir", label="Noir", group="Genres", size=(1920, 1080),
+         music=12, duck=False, cut=6.0, audio=2, pip=1, still=4.0,
+         transition="none", note="Low light and rain. Very little music."),
+    dict(key="comingofage", label="Coming of age", group="Genres",
+         size=(1920, 1080), music=30, duck=True, cut=6.0, audio=1, pip=1,
+         still=4.0, transition="none",
+         note="Warm light, small songs, and room for a scene to breathe."),
+    dict(key="satire", label="Satire", group="Genres", size=(1920, 1080),
+         music=20, duck=True, cut=5.0, audio=1, pip=1, still=3.0,
+         transition="none", note="Flat even light and dry sound."),
+    dict(key="road", label="Road movie", group="Genres", size=(1920, 1080),
+         music=35, duck=True, cut=5.0, audio=2, pip=1, still=4.0,
+         transition="none",
+         note="A song for each place, on its own row."),
+    dict(key="historical", label="Historical", group="Genres",
+         size=(1920, 1080), music=30, duck=True, cut=7.0, audio=1, pip=1,
+         still=5.0, transition="none",
+         note="Formal wide shots and period sound only."),
+    dict(key="spy", label="Spy", group="Genres", size=(1920, 1080),
+         music=40, duck=True, cut=3.0, audio=2, pip=1, still=3.0,
+         transition="none",
+         note="A pulse row and fast cuts between places."),
+    dict(key="epic", label="Epic", group="Genres", size=(1920, 1080),
+         music=70, duck=True, cut=7.0, audio=2, pip=2, still=6.0,
+         transition="fade",
+         note="Wide frames and a huge score, with one quiet row."),
+    # --- forms ----------------------------------------------------------
+    dict(key="documentary", label="Documentary", group="Forms",
+         size=(1920, 1080), music=12, duck=True, cut=5.0, audio=2, pip=1,
+         still=4.0, transition="none",
+         note="Voice first, music low, place sound on row 2."),
+    dict(key="mockumentary", label="Mockumentary", group="Forms",
+         size=(1920, 1080), music=8, duck=False, cut=5.0, audio=2, pip=1,
+         still=3.0, transition="none",
+         note="The camera is part of the joke. Source music only."),
+    dict(key="animation", label="Animation", group="Forms", size=(1920, 1080),
+         music=30, duck=True, cut=3.0, audio=2, pip=2, still=2.0,
+         transition="none",
+         note="Short holds and full sound. Voices on the main track."),
+    dict(key="musicvideo", label="Music video", group="Forms",
+         size=(1920, 1080), music=100, duck=False, cut=2.0, audio=1, pip=2,
+         still=2.0, transition="none",
+         note="The song at full level, with the cuts on the beat."),
+    dict(key="ad", label="Ad (vertical)", group="Forms", size=(1080, 1920),
+         music=60, duck=True, cut=2.0, audio=2, pip=2, still=1.5,
+         transition="fade",
+         note="Vertical frame, a caption on each line, one clear message."),
+    dict(key="trailer", label="Trailer", group="Forms", size=(1920, 1080),
+         music=90, duck=True, cut=1.5, audio=3, pip=2, still=2.0,
+         transition="fade",
+         note="A build, a montage, then one button after a silence."),
+    dict(key="series", label="Series episode", group="Forms",
+         size=(1920, 1080), music=30, duck=True, cut=5.0, audio=2, pip=1,
+         still=4.0, transition="none",
+         note="A cold open and act breaks. One project for each episode."),
+    dict(key="shortfilm", label="Short film", group="Forms",
+         size=(1920, 1080), music=15, duck=True, cut=5.0, audio=1, pip=1,
+         still=4.0, transition="fade",
+         note="One idea and one turn. Few clips and little music."),
+)
+
+GENRE_MODE_BY_KEY = {mode["key"]: mode for mode in GENRE_MODES}
+
+# What each mode adds to the workbench besides the frame and the levels: the aim
+# of the film, the delivery facts, the named sound rows, the caption style and a
+# short checklist. The checklist and the row names are saved in the project.
+MODE_EXTRAS = {
+    "normal": dict(
+        aim="Do the simple thing well.",
+        delivery="Any size. 16:9, 1080p and 30 fps is the usual start.",
+        rows=(), caption="caption",
+        checks=("Put the clips in order.",
+                "Set the music level and the duck.",
+                "Add the text and the titles.",
+                "Export and watch it once, start to end.")),
+    "action": dict(
+        aim="Make the viewer move with the body.",
+        delivery="16:9, 24 or 30 fps. Shots of 1 to 3 s.",
+        rows=("HIT", "ROOM"), caption="caption",
+        checks=("Show the space in a wide shot first.",
+                "Cut on the hit, not after it.",
+                "Put each impact on the HIT row.",
+                "Keep one second of silence before the biggest hit.")),
+    "adventure": dict(
+        aim="Show a big world and a small person.",
+        delivery="16:9, 24 or 30 fps. Shots of 3 to 5 s.",
+        rows=("WIND", "ROOM"), caption="caption",
+        checks=("Show the size of each place before the person.",
+                "Give each place one colour and one sound.",
+                "Name the places on screen.",
+                "Make the music rise on the travel.")),
+    "comedy": dict(
+        aim="Make the viewer laugh, then like the person.",
+        delivery="16:9, 25 to 30 fps. Hold the shot to the laugh.",
+        rows=(), caption="caption",
+        checks=("Keep the light flat and even.",
+                "Hold the shot until the laugh.",
+                "Keep the music low under the talk.",
+                "Do not warn the viewer that a joke is coming.")),
+    "drama": dict(
+        aim="Make the viewer feel for one person.",
+        delivery="16:9, 24 fps. Shots of 5 to 8 s.",
+        rows=(), caption="caption",
+        checks=("Keep the camera close and still.",
+                "Cut when the feeling changes.",
+                "Leave the hard scenes without music.",
+                "Let the face fill the frame.")),
+    "romance": dict(
+        aim="Make the viewer want the two to be together.",
+        delivery="16:9, 24 fps. Soft light and long looks.",
+        rows=(), caption="caption",
+        checks=("Give the couple one theme.",
+                "Hold the looks, not the words.",
+                "Keep the two people apart until the turn.",
+                "Use warm, low contrast light.")),
+    "thriller": dict(
+        aim="Make the viewer lean forward.",
+        delivery="16:9, 24 fps. The shots get shorter.",
+        rows=("PULSE", "ROOM"), caption="caption",
+        checks=("Start the countdown in the first minute.",
+                "Raise the PULSE level in each act.",
+                "Keep one scene with no music.",
+                "Cut closer as the danger grows.")),
+    "mystery": dict(
+        aim="Make the viewer want the answer.",
+        delivery="16:9, 24 fps. Hold on the clue.",
+        rows=("CLUE", "ROOM"), caption="caption",
+        checks=("Show each clue once, in picture.",
+                "Give the viewer a false answer.",
+                "Hold one beat longer on the clue.",
+                "Show the clue again in the last scene.")),
+    "crime": dict(
+        aim="Show the cost of a bad choice.",
+        delivery="16:9, 24 fps. Cold light.",
+        rows=(), caption="caption",
+        checks=("Show the rise and then the fall.",
+                "Repeat one theme.",
+                "Keep the sound sparse.",
+                "Show the cost of the crime on screen.")),
+    "heist": dict(
+        aim="Let the viewer enjoy a plan and a surprise.",
+        delivery="16:9, 24 fps. Slow plan, fast run.",
+        rows=("TICK", "ROOM"), caption="caption",
+        checks=("Show the plan, so the failure lands.",
+                "Cut slow in the plan and fast in the run.",
+                "Put the ticking sound on the TICK row.",
+                "Save one twist for the end.")),
+    "horror": dict(
+        aim="Make a safe place feel unsafe.",
+        delivery="16:9, 24 fps. Long takes, then bursts.",
+        rows=("TONE", "SCARE"), caption="caption",
+        checks=("Keep the threat off screen for a while.",
+                "Use silence before every scare.",
+                "Put the scare on the SCARE row.",
+                "Use a fade from black after the scare.")),
+    "scifi": dict(
+        aim="Make the viewer believe one new rule.",
+        delivery="16:9, 24 fps. Wide, still shots.",
+        rows=("HUM", "ROOM"), caption="caption",
+        checks=("State the rule and keep it true.",
+                "Show the world before the person.",
+                "Keep the HUM low under every scene.",
+                "Do not change the rule to fix the ending.")),
+    "fantasy": dict(
+        aim="Make the viewer accept a world that cannot exist.",
+        delivery="16:9, 24 fps. Big sky and strong colour.",
+        rows=("WIND", "CHOIR"), caption="caption",
+        checks=("Give every place its own look.",
+                "Give the magic a price.",
+                "Use one theme for each place.",
+                "Show scale with a small figure.")),
+    "war": dict(
+        aim="Show the group and the waste.",
+        delivery="16:9, 24 fps. Loud, then quiet.",
+        rows=("BLAST", "RADIO"), caption="caption",
+        checks=("Give the other side a face.",
+                "Put the blast on the BLAST row.",
+                "Cut the music after the blast.",
+                "Cut fast in the fight and slow after.")),
+    "western": dict(
+        aim="Show one person alone against a place.",
+        delivery="16:9, 24 fps. Very wide and slow.",
+        rows=("WIND", "ROOM"), caption="caption",
+        checks=("Hold on the empty street.",
+                "Keep the silence.",
+                "Use one guitar for the whole film.",
+                "Plan the last stand before you shoot.")),
+    "musical": dict(
+        aim="Let a feeling become a song.",
+        delivery="16:9, 24 fps. Cut on the beat.",
+        rows=("SONG", "ROOM"), caption="caption",
+        checks=("Place each song at a turn.",
+                "Put the song on the SONG row.",
+                "Cut on the beat, or hold one take.",
+                "Let the song say what talk cannot.")),
+    "biopic": dict(
+        aim="Show one real choice of one person.",
+        delivery="16:9, 24 fps. Dates on screen.",
+        rows=(), caption="lower",
+        checks=("Pick one period and one problem.",
+                "Put the dates and places in captions.",
+                "Use the music of the period.",
+                "Keep the camera on the face.")),
+    "sports": dict(
+        aim="Make the viewer feel the effort.",
+        delivery="16:9, 25 or 30 fps. Slow motion on the key move.",
+        rows=("CROWD", "PLAY"), caption="caption",
+        checks=("Show the weakness before the match.",
+                "Put the crowd on the CROWD row.",
+                "Slow the key move.",
+                "Show the cost before the win.")),
+    "disaster": dict(
+        aim="Show a big force and small people.",
+        delivery="16:9, 24 fps. Fast event, slow after.",
+        rows=("RUMBLE", "CROWD"), caption="caption",
+        checks=("Give a warning that no one hears.",
+                "Put the rumble on the RUMBLE row.",
+                "Go quiet after the event.",
+                "Make the people lose something.")),
+    "noir": dict(
+        aim="Show a person choose the wrong thing.",
+        delivery="16:9, 24 fps. Low light.",
+        rows=("RAIN", "ROOM"), caption="caption",
+        checks=("Keep one bright edge on the face.",
+                "Put the rain on the RAIN row.",
+                "Keep the music very low.",
+                "Let the shadows cover the eyes.")),
+    "comingofage": dict(
+        aim="Make the viewer remember a first time.",
+        delivery="16:9, 24 fps. Warm, soft light.",
+        rows=(), caption="caption",
+        checks=("Stay in the young person's view.",
+                "Keep the camera at their height.",
+                "Use small songs, not a big score.",
+                "Leave a scene to breathe.")),
+    "satire": dict(
+        aim="Make the viewer laugh and see the target.",
+        delivery="16:9, 25 to 30 fps. Flat light.",
+        rows=(), caption="caption",
+        checks=("Keep the light flat and even.",
+                "Centre the frame.",
+                "Do not explain the joke.",
+                "Follow the rules of the system to the end.")),
+    "road": dict(
+        aim="Take the viewer on a trip that changes someone.",
+        delivery="16:9, 24 fps. Wide travel shots.",
+        rows=("RADIO", "ROOM"), caption="caption",
+        checks=("Give a reason to leave.",
+                "Put one song for each place on the RADIO row.",
+                "Let each place change the person.",
+                "Change the light with the map.")),
+    "historical": dict(
+        aim="Make the period and the person real.",
+        delivery="16:9, 24 fps. Formal and wide.",
+        rows=(), caption="lower",
+        checks=("Use only the light of the period.",
+                "Clear every modern object from the frame.",
+                "Put dates and names in captions.",
+                "Give the person a real risk.")),
+    "spy": dict(
+        aim="Make the viewer doubt who lies.",
+        delivery="16:9, 24 fps. Fast between places.",
+        rows=("PULSE", "ROOM"), caption="caption",
+        checks=("Show the plan, do not tell it.",
+                "Put the pulse on the PULSE row.",
+                "Put places and times in captions.",
+                "Keep one still frame in every scene.")),
+    "epic": dict(
+        aim="Show a fate bigger than one person.",
+        delivery="16:9, 24 fps. Long wide takes.",
+        rows=("CHOIR", "WIND"), caption="caption",
+        checks=("Keep one person to hold on to.",
+                "Show scale in wide frames.",
+                "Leave one quiet row for a single voice.",
+                "Save the biggest scene for the last act.")),
+    "documentary": dict(
+        aim="Show a truth the viewer can trust.",
+        delivery="16:9, 23.98 or 25 fps. -23 LUFS for TV in Europe, "
+                 "-24 LKFS for TV in the US.",
+        rows=("PLACE", "STOCK"), caption="lower",
+        checks=("Write the question, not the answer.",
+                "Put the place sound on the PLACE row.",
+                "Name each person on first sight.",
+                "Keep a source for every claim.",
+                "Give the other side a chance to answer.")),
+    "mockumentary": dict(
+        aim="Make a joke look true.",
+        delivery="16:9, 25 or 30 fps. Handheld or phone.",
+        rows=("ROOM", "MUSIC"), caption="lower",
+        checks=("Show the crew once, then forget it.",
+                "Cut in late, after the first line.",
+                "Use music only from a source in the room.",
+                "Keep the people serious.")),
+    "animation": dict(
+        aim="Make every frame mean something.",
+        delivery="16:9, 24 fps, drawn on twos. Spotify plays at -14 LUFS.",
+        rows=("FX", "ROOM"), caption="caption",
+        checks=("Record the voices before you animate.",
+                "Add two frames to every cut.",
+                "Put footsteps and cloth on the FX row.",
+                "Hold each pose long enough to read.")),
+    "musicvideo": dict(
+        aim="Serve the song.",
+        delivery="1920 x 1080, 24 fps or the native rate. Spotify plays at "
+                 "-14 LUFS. YouTube has no fixed level.",
+        rows=("FX", "ROOM"), caption="title",
+        checks=("Get the final mix before you edit.",
+                "Mark the beats before you cut.",
+                "Keep the lips in sync.",
+                "Change the pace at the chorus.")),
+    "ad": dict(
+        aim="Make one message and one action.",
+        delivery="6, 15, 20, 30 or 60 s. 9:16 for the feed, 16:9 for TV.",
+        rows=("VOICE", "MUSIC"), caption="caption",
+        checks=("Write the single message in one line.",
+                "Show the product in the first 2 seconds.",
+                "Make it work with no sound.",
+                "Show the legal line long enough to read.")),
+    "trailer": dict(
+        aim="Make the viewer want the film, not know it.",
+        delivery="120 s is the cinema cap and the average is about 114 s. "
+                 "A teaser is 30 to 90 s.",
+        rows=("HIT", "BUTTON"), caption="title",
+        checks=("Cut the music first, then the picture.",
+                "Do not show the turn of the story.",
+                "Put the last hit after a silence.",
+                "Keep the title on screen 4 s or more.")),
+    "series": dict(
+        aim="Hold the viewer for a season.",
+        delivery="22 min for a half hour, 42 to 44 min for an hour, "
+                 "3 to 15 min for the web.",
+        rows=("ROOM", "SCORE"), caption="lower",
+        checks=("Open with a cold scene that ends on a turn.",
+                "Put a small cliff at each break.",
+                "Name the people for a new viewer.",
+                "Keep the series bible up to date.")),
+    "shortfilm": dict(
+        aim="One idea, one turn, one close.",
+        delivery="Under 40 min for the Academy. Most festivals stop at 30, "
+                 "Cannes at 15.",
+        rows=("FX", "ROOM"), caption="caption",
+        checks=("Open inside the problem.",
+                "Use one place and few people.",
+                "Plan the last shot first.",
+                "Leave music out of one scene.")),
+}
+
+
+# The target length of the finished piece, in seconds. 0 turns the marker off.
+MODE_TARGETS = {
+    "normal": 0.0, "action": 300.0, "adventure": 360.0, "comedy": 180.0,
+    "drama": 480.0, "romance": 480.0, "thriller": 540.0, "mystery": 600.0,
+    "crime": 600.0, "heist": 540.0, "horror": 480.0, "scifi": 540.0,
+    "fantasy": 600.0, "war": 600.0, "western": 600.0, "musical": 300.0,
+    "biopic": 600.0, "sports": 240.0, "disaster": 540.0, "noir": 480.0,
+    "comingofage": 480.0, "satire": 180.0, "road": 600.0,
+    "historical": 720.0, "spy": 540.0, "epic": 900.0,
+    "documentary": 1800.0, "mockumentary": 600.0, "animation": 180.0,
+    "musicvideo": 210.0, "ad": 30.0, "trailer": 120.0, "series": 1320.0,
+    "shortfilm": 600.0,
+}
+
+# The music cue of each mode: the row it belongs to, the built-in sample that
+# suits it, and the level in %. "BED" writes the music bed of the project.
+MODE_CUES = {
+    "normal": (), "action": (("BED", "Rock", 70), ("HIT", "Epic", 90)),
+    "adventure": (("BED", "Epic", 60),), "comedy": (("BED", "Funk", 20),),
+    "drama": (("BED", "Ballad", 15),), "romance": (("BED", "Ballad", 45),),
+    "thriller": (("BED", "Synthwave", 35),), "mystery": (("BED", "Ambient", 20),),
+    "crime": (("BED", "Jazz", 20),), "heist": (("BED", "Funk", 55),),
+    "horror": (("BED", "Ambient", 10), ("SCARE", "Synthwave", 90)),
+    "scifi": (("BED", "Synthwave", 40),), "fantasy": (("BED", "Epic", 65),),
+    "war": (("BED", "Epic", 50),), "western": (("BED", "Ballad", 10),),
+    "musical": (("BED", "Funk", 95),), "biopic": (("BED", "Ballad", 25),),
+    "sports": (("BED", "Rock", 50),), "disaster": (("BED", "Epic", 50),),
+    "noir": (("BED", "Jazz", 12),), "comingofage": (("BED", "Chill", 30),),
+    "satire": (("BED", "Jazz", 20),), "road": (("BED", "Chill", 35),),
+    "historical": (("BED", "Ballad", 30),), "spy": (("BED", "Synthwave", 40),),
+    "epic": (("BED", "Epic", 70),), "documentary": (("BED", "Ambient", 12),),
+    "mockumentary": (("BED", "Lo-fi", 8),), "animation": (("BED", "Chiptune", 30),),
+    "musicvideo": (("BED", "House", 100),), "ad": (("BED", "Funk", 60),),
+    "trailer": (("BED", "Epic", 90),), "series": (("BED", "Chill", 30),),
+    "shortfilm": (("BED", "Ballad", 15),),
+}
+
+# Four starter shots for the shot list of each mode.
+MODE_SHOTS = {
+    "normal": ("Opening shot", "Wide of the place", "Face close up", "Last shot"),
+    "action": ("Wide of the space", "Hands on the weapon", "Feet running",
+               "Impact close up"),
+    "adventure": ("Wide of the new place", "The map", "Group small in frame",
+                  "Sunset wide"),
+    "comedy": ("Wide of the room", "Face hears the news", "The reaction",
+               "The last look"),
+    "drama": ("Room wide, empty", "Face close up", "Hands with an object",
+              "Look to the window"),
+    "romance": ("Two shot with space", "Close on the eyes", "Hands touch",
+                "The empty side"),
+    "thriller": ("Someone watches", "Close on the clock", "The door handle",
+                 "Face in the dark"),
+    "mystery": ("The room as found", "Close on the clue", "The suspect answers",
+                "The clue again"),
+    "crime": ("The group at a table", "Money changes hands", "Street wide",
+              "The fall"),
+    "heist": ("The plan on a table", "The team in place", "The clock",
+              "The escape door"),
+    "horror": ("Wide of an empty room", "The door ajar", "Face in the dark",
+               "The empty frame"),
+    "scifi": ("Wide of the world", "The machine", "A hand on a screen",
+              "Person small in frame"),
+    "fantasy": ("Wide of the new land", "The magic", "The price",
+                "Wide of the return"),
+    "war": ("Group wide", "Hands and gear", "The field", "The quiet after"),
+    "western": ("Street wide", "Hands on the belt", "Eyes in shadow",
+                "The door"),
+    "musical": ("Full body wide", "Feet on the beat", "Face mid song",
+                "Hands and light"),
+    "biopic": ("Face close up", "The period room", "Hands at work",
+               "The look back"),
+    "sports": ("Field wide", "Close on the eyes", "Key move slow", "The crowd"),
+    "disaster": ("Place wide before", "The warning", "The event wide",
+                 "The quiet after"),
+    "noir": ("Wet street at night", "Face with one bright edge",
+             "Hands with a case", "The empty room"),
+    "comingofage": ("Face close up", "Friends wide", "The first time",
+                    "The look away"),
+    "satire": ("Flat wide of the office", "Centred face", "Rules on the wall",
+               "The same shot again"),
+    "road": ("Road wide", "Inside the car", "The new place",
+             "The person changed"),
+    "historical": ("Formal wide of the hall", "The period room",
+                   "Hands with the object", "The public face"),
+    "spy": ("Long lens across a street", "The exchange", "The screen",
+            "The face at the window"),
+    "epic": ("Very wide of the land", "The crowd", "Leader small in frame",
+             "The last wide"),
+    "documentary": ("Wide of the place", "The person at work",
+                    "Hands and tools", "The empty place"),
+    "mockumentary": ("Wide of the office", "The person to lens",
+                     "The crew in the glass", "The last look"),
+    "animation": ("Wide of the world", "The character pose", "Reaction hold",
+                  "The last pose"),
+    "musicvideo": ("Performance wide", "Close on the lips", "Repeated image",
+                   "The chorus wide"),
+    "ad": ("The problem", "The product works", "The face after",
+           "Logo and action"),
+    "trailer": ("Calm wide of the world", "The turn", "Montage image",
+                "Title card"),
+    "series": ("Cold open scene", "The place wide", "Face close up",
+               "The last hook"),
+    "shortfilm": ("Person in the problem", "The turn image", "The choice",
+                  "The last shot"),
+}
+
+# The modes that open with a title card of the project name.
+MODE_TITLE_CARDS = frozenset({"trailer", "musicvideo", "shortfilm", "series",
+                              "documentary", "animation", "mockumentary"})
+
+
+def mode_profile(key):
+    """The full plan of one workstation mode: aim, delivery, rows and checks."""
+    mode = GENRE_MODE_BY_KEY.get(str(key)) or GENRE_MODE_BY_KEY["normal"]
+    extra = MODE_EXTRAS.get(mode["key"], {})
+    return {"mode": mode,
+            "aim": str(extra.get("aim", "")),
+            "delivery": str(extra.get("delivery", "")),
+            "rows": tuple(extra.get("rows", ())),
+            "caption": str(extra.get("caption", "caption")),
+            "checks": tuple(extra.get("checks", ())),
+            "target": float(MODE_TARGETS.get(mode["key"], 0.0) or 0.0),
+            "cues": tuple(MODE_CUES.get(mode["key"], ())),
+            "shots": tuple(MODE_SHOTS.get(mode["key"], ())),
+            "title_card": mode["key"] in MODE_TITLE_CARDS}
+
+SOCIAL_SIZES = (("16x9", 1920, 1080), ("9x16", 1080, 1920),
+                ("1x1", 1080, 1080), ("thumbnail", 1280, 720))
+
+UPLOAD_PAGES = {
+    "YouTube": "https://www.youtube.com/upload",
+    "YouTube Shorts": "https://www.youtube.com/upload",
+    "TikTok": "https://www.tiktok.com/upload",
+    "Instagram Reels": "https://www.instagram.com/",
+    "Instagram Post": "https://www.instagram.com/",
+    "X (Twitter)": "https://twitter.com/compose/video",
+    "Facebook Reels": "https://www.facebook.com/reel/create",
+    "LinkedIn": "https://www.linkedin.com/feed/?shareActive=true",
+    "Vimeo": "https://vimeo.com/upload",
+    "Pinterest": "https://www.pinterest.com/pin-builder/",
+}
+
+# The best upload size for each platform, with the note the window shows.
+PLATFORM_PRESETS = {
+    "YouTube": (1920, 1080, "YouTube",
+                "16:9, up to 12 hours. H.264, AAC, 48 kHz stereo."),
+    "YouTube Shorts": (1080, 1920, "YouTube Shorts",
+                       "9:16, up to 3 minutes."),
+    "TikTok": (1080, 1920, "TikTok",
+               "9:16. MP4 with H.264 is safest."),
+    "Instagram Reels": (1080, 1920, "Instagram Reels",
+                        "9:16, up to 25 Mbps, AAC 48 kHz."),
+    "Instagram Post": (1080, 1350, "Instagram Post",
+                       "4:5. A single video post now shows as a Reel."),
+    "X (Twitter)": (1280, 720, "X (Twitter)",
+                    "16:9, 30 or 60 fps, about 5 Mbps."),
+    "Facebook Reels": (1080, 1920, "Facebook Reels",
+                       "9:16, 24 to 60 fps, AAC stereo."),
+    "LinkedIn": (1920, 1080, "LinkedIn",
+                 "16:9, up to 15 minutes, under 5 GB."),
+    "Vimeo": (1920, 1080, "Vimeo",
+              "16:9, 10 to 20 Mbps, AAC 320 kbps."),
+    "Pinterest": (1080, 1920, "Pinterest",
+                  "9:16, 4 seconds to 5 minutes."),
+}
+
+
+def fit_frame_cover(rgb, width, height):
+    """Scale a picture to fill a frame, then cut the extra away from the middle."""
+    rgb = np.asarray(rgb)
+    h, w = rgb.shape[:2]
+    width, height = max(1, int(width)), max(1, int(height))
+    if (w, h) == (width, height):
+        return np.ascontiguousarray(rgb)
+    scale = max(width / float(w), height / float(h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    big = cv2.resize(rgb, (nw, nh), interpolation=interp)
+    left = max(0, (nw - width) // 2)
+    top = max(0, (nh - height) // 2)
+    return np.ascontiguousarray(big[top:top + height, left:left + width])
+
+
+def fit_frame_contain(rgb, width, height):
+    """Scale a picture to fit inside a frame, with black bars at the sides."""
+    rgb = np.asarray(rgb)
+    h, w = rgb.shape[:2]
+    width, height = max(1, int(width)), max(1, int(height))
+    scale = min(width / float(w), height / float(h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    small = cv2.resize(rgb, (nw, nh), interpolation=interp)
+    canvas = np.zeros((height, width, 3), np.uint8)
+    left = (width - nw) // 2
+    top = (height - nh) // 2
+    canvas[top:top + nh, left:left + nw] = small
+    return canvas
+
+
+def resample_audio_data(data, rate, target_rate):
+    """Stretch sound to another sample rate, one channel at a time."""
+    data = np.asarray(data, np.float32)
+    if data.ndim == 1:
+        data = data[:, None]
+    rate, target_rate = max(1, int(rate)), max(1, int(target_rate))
+    if rate == target_rate or not data.size:
+        return np.ascontiguousarray(data, np.float32)
+    count = max(1, int(round(data.shape[0] * target_rate / float(rate))))
+    source = np.arange(data.shape[0], dtype=np.float64)
+    target = np.linspace(0.0, float(max(0, data.shape[0] - 1)), count)
+    out = np.empty((count, data.shape[1]), np.float32)
+    for channel in range(data.shape[1]):
+        out[:, channel] = np.interp(target, source, data[:, channel])
+    return out
+
+
+def _creator_font(size, font_name=None, bold=True):
+    """A font for drawings. It tries the brand font, then common fonts."""
+    size = max(4, int(size))
+    names = []
+    if font_name:
+        names.append(font_name)
+    if bold:
+        names += ["segoeuib.ttf", "arialbd.ttf", "impact.ttf", "segoeui.ttf",
+                  "arial.ttf", "Verdana.ttf", "DejaVuSans-Bold.ttf"]
+    else:
+        names += ["segoeui.ttf", "arial.ttf", "Verdana.ttf", "DejaVuSans.ttf",
+                  "segoeuib.ttf", "arialbd.ttf"]
+    for name in names:
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _wrap_draw_lines(draw, text, font, max_width):
+    """Break text into lines that fit in a width. Returns a list of lines."""
+    lines = []
+    for paragraph in str(text).split("\n"):
+        words = paragraph.split()
+        if not words:
+            lines.append("")
+            continue
+        line = words[0]
+        for word in words[1:]:
+            test = line + " " + word
+            try:
+                width = draw.textlength(test, font=font)
+            except Exception:
+                width = len(test) * font.size * 0.6
+            if width <= max_width:
+                line = test
+            else:
+                lines.append(line)
+                line = word
+        lines.append(line)
+    return lines or [""]
+
+
+def draw_text_block(rgb, text, style="caption", accent=None, brand_font=None,
+                    size_scale=1.0, look=None):
+    """Draw a caption, a title or a lower third on an RGB frame.
+
+    `look` holds the choices from the Text window: background, colours,
+    outline, shadow, alignment and place.
+    """
+    if not text:
+        return rgb
+    style = style if style in ("caption", "title", "lower") else "caption"
+    choice = caption_defaults(style)
+    choice.update(clean_caption_look(look))
+    background = choice["background"]
+    text_rgb = color_from_text(choice["text_color"], (255, 255, 255))
+    box_rgb = color_from_text(choice["box_color"], (0, 0, 0))
+    box_alpha = int(round(choice["box_opacity"] * 255 / 100.0))
+    align = choice["align"]
+    place = choice["place"]
+    outline = choice["outline"]
+    width_pct = choice["width"]
+    accent = color_from_text(accent, (37, 99, 235))
+    text = str(text)
+    if choice["uppercase"]:
+        text = text.upper()
+    h, w = rgb.shape[:2]
+    if style == "title":
+        base = int(h * 0.100 * max(0.2, float(size_scale)))
+    elif style == "lower":
+        base = int(h * 0.062 * max(0.2, float(size_scale)))
+    else:
+        base = int(h * 0.042 * max(0.2, float(size_scale)))
+    base = max(10, base)
+    font = _creator_font(base, brand_font, bool(choice["bold"]))
+    line_height = int(base * 1.26)
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    wrap = max(40, int(w * max(0.2, min(1.0, width_pct / 100.0))))
+    lines = _wrap_draw_lines(draw, text, font, wrap)
+    widths = []
+    for line in lines:
+        try:
+            widths.append(draw.textlength(line, font=font))
+        except Exception:
+            widths.append(len(line) * base * 0.58)
+    text_w = int(max(widths) if widths else 0)
+    text_h = line_height * len(lines)
+    pad_x = int(base * (0.62 if background != "none" else 0.12))
+    pad_y = int(base * (0.36 if background != "none" else 0.10))
+    box_w = max(2, min(max(2, w - 2), text_w + pad_x * 2))
+    box_h = max(2, text_h + pad_y * 2)
+    margin = int(max(10, min(h, w) * 0.055))
+    if align == "left":
+        left = margin
+    elif align == "right":
+        left = max(0, w - margin - box_w)
+    else:
+        left = max(0, (w - box_w) // 2)
+    if place == "top":
+        top = margin
+    elif place == "middle":
+        top = max(0, (h - box_h) // 2)
+    else:
+        top = max(0, h - margin - box_h)
+    stroke = int(round(outline * max(0.6, h / 1080.0)))
+    corner = 0 if choice["square"] else max(2, int(base * 0.18))
+    frame = rgb
+    if background == "blur":
+        x0, y0 = max(0, left), max(0, top)
+        x1, y1 = min(w, left + box_w), min(h, top + box_h)
+        if x1 > x0 + 2 and y1 > y0 + 2:
+            frame = np.ascontiguousarray(rgb).copy()
+            strength = max(5, int(base * 0.60) | 1)
+            area = frame[y0:y1, x0:x1]
+            area = cv2.GaussianBlur(area, (strength, strength), 0)
+            area = np.clip(area.astype(np.float32) * 0.88, 0, 255).astype(np.uint8)
+            frame[y0:y1, x0:x1] = area
+    if background != "none":
+        corner = int(max(0, min(corner, box_h / 2.0, box_w / 2.0)))
+        plate = box_rgb + (box_alpha,)
+        if corner >= 2:
+            draw.rounded_rectangle([left, top, left + box_w, top + box_h],
+                                   radius=corner, fill=plate)
+        else:
+            draw.rectangle([left, top, left + box_w, top + box_h], fill=plate)
+    if style == "lower" and background != "none":
+        draw.rectangle([left, top, left + max(3, int(w * 0.007)), top + box_h],
+                       fill=accent + (255,))
+    if choice["rule"]:
+        gap = max(3, int(base * 0.30))
+        rule_top = min(max(0, h - 2), top + box_h + gap)
+        draw.rectangle([left, rule_top, left + box_w,
+                        rule_top + max(2, int(base * 0.10))], fill=accent + (255,))
+    for index, line in enumerate(lines):
+        line_w = widths[index]
+        if align == "center":
+            line_left = left + (box_w - line_w) / 2.0
+        elif align == "right":
+            line_left = left + box_w - pad_x - line_w
+        else:
+            line_left = left + pad_x
+        line_top = top + pad_y + index * line_height
+        if choice["shadow"]:
+            shift = max(1, int(base * 0.035))
+            draw.text((line_left + shift, line_top + shift), line, font=font,
+                      fill=(0, 0, 0, min(255, box_alpha + 60)))
+        draw.text((line_left, line_top), line, font=font, fill=text_rgb + (255,),
+                  stroke_width=stroke, stroke_fill=(0, 0, 0, 235))
+    base_img = Image.fromarray(np.ascontiguousarray(frame)).convert("RGBA")
+    merged = Image.alpha_composite(base_img, overlay)
+    return np.asarray(merged.convert("RGB"), dtype=np.uint8)
+
+
+class VideoClip:
+    """One piece of video or one still picture on the timeline."""
+
+    def __init__(self, path="", kind="video", start=0, in_frame=0, out_frame=None,
+                 duration=0, label="", track="main"):
+        self.path = str(path or "")
+        self.kind = kind if kind in ("video", "image") else "video"
+        self.start = max(0, int(start))
+        self.in_frame = max(0, int(in_frame))
+        self.out_frame = int(out_frame) if out_frame is not None else None
+        self.duration = max(0, int(duration))
+        self.label = label or os.path.basename(self.path) or "Clip"
+        self.track = track if track in ("main", "overlay") else "main"
+        self.transition = "none"
+        self.transition_frames = 12
+        self.opacity = 1.0
+        self.scale = 1.0
+        self.volume = 100
+        self.row = 0
+        self.fps = 30.0
+        self.timeline_fps = 30.0
+        self.source_count = 0
+        self.source_width = 0
+        self.source_height = 0
+        self.time_map = {}
+
+    def _tm(self):
+        return self.time_map if isinstance(self.time_map, dict) else {}
+
+    def source_frames(self):
+        """How many source frames the time map describes."""
+        times = self._tm().get("frame_times")
+        if isinstance(times, (list, tuple)) and times:
+            return len(times)
+        return int(self.source_count or 0)
+
+    def frame_time(self, index):
+        """File time in seconds for a source frame, or for the clip end."""
+        tm = self._tm()
+        video_start = _timing_float(tm.get("video_start"), 0.0)
+        fps = _timing_float(tm.get("fps"), self.fps or 30.0) or float(self.fps or 30.0)
+        times = tm.get("frame_times")
+        index = max(0, int(index))
+        if isinstance(times, (list, tuple)) and times:
+            if index < len(times):
+                return video_start + float(times[index])
+            end = _timing_float(tm.get("duration"),
+                                float(times[-1]) + 1.0 / max(1e-6, fps))
+            return video_start + max(end, float(times[-1]))
+        return video_start + index / max(1e-6, fps)
+
+    def frame_at_time(self, when):
+        """The source frame that is on screen at a file time in seconds."""
+        tm = self._tm()
+        video_start = _timing_float(tm.get("video_start"), 0.0)
+        times = tm.get("frame_times")
+        if isinstance(times, (list, tuple)) and times:
+            rel = float(when) - video_start
+            index = bisect.bisect_right(times, rel + 1e-6) - 1
+            return max(0, min(len(times) - 1, int(index)))
+        fps = _timing_float(tm.get("fps"), self.fps or 30.0) or float(self.fps or 30.0)
+        index = int(math.floor((float(when) - video_start) * fps + 1e-6))
+        count = self.source_frames()
+        if count:
+            index = min(count - 1, index)
+        return max(0, index)
+
+    def _nearest_boundary(self, when):
+        """The source frame boundary nearest to a file time in seconds."""
+        tm = self._tm()
+        video_start = _timing_float(tm.get("video_start"), 0.0)
+        times = tm.get("frame_times")
+        rel = float(when) - video_start
+        if isinstance(times, (list, tuple)) and times:
+            fps = _timing_float(tm.get("fps"), self.fps or 30.0) or float(self.fps or 30.0)
+            end = max(_timing_float(tm.get("duration"), 0.0),
+                      float(times[-1]) + (1.0 / fps if len(times) == 1 else 0.0))
+            bounds = [float(t) for t in times]
+            if end > bounds[-1] + 1e-6:
+                bounds.append(end)
+            else:
+                bounds.append(bounds[-1] + 1.0 / max(1e-6, fps))
+            if rel <= bounds[0]:
+                return 0
+            if rel >= bounds[-1]:
+                return len(bounds) - 1
+            pos = bisect.bisect_left(bounds, rel)
+            if pos <= 0:
+                return 0
+            before, after = pos - 1, pos
+            if abs(bounds[before] - rel) <= abs(bounds[after] - rel):
+                return before
+            return after
+        fps = _timing_float(tm.get("fps"), self.fps or 30.0) or float(self.fps or 30.0)
+        index = int(math.floor(rel * fps + 0.5 + 1e-6))
+        count = self.source_frames()
+        if count:
+            index = min(count, index)
+        return max(0, index)
+
+    def length(self):
+        """The length in project frames, not in source frames."""
+        if self.kind == "image":
+            return max(1, int(self.duration))
+        end = self.out_frame if self.out_frame is not None else self.in_frame + 1
+        end = max(int(self.in_frame) + 1, int(end))
+        span = self.frame_time(end) - self.frame_time(self.in_frame)
+        if span <= 0:
+            source_span = max(1, end - int(self.in_frame))
+            span = source_span / max(1e-6, float(self.fps or 30.0))
+        return max(1, int(round(span * float(self.timeline_fps or 30.0))))
+
+    def end_frame(self):
+        return self.start + self.length()
+
+    def set_length(self, frames):
+        frames = max(1, int(frames))
+        if self.kind == "image":
+            self.duration = frames
+        elif self._tm():
+            start = self.frame_time(self.in_frame)
+            target = start + frames / max(1e-6, float(self.timeline_fps or 30.0))
+            end = max(int(self.in_frame) + 1, int(self._nearest_boundary(target)))
+            limit = self.source_frames() or self.source_count
+            if limit:
+                end = min(int(limit), end)
+            self.out_frame = max(int(self.in_frame) + 1, end)
+        else:
+            ratio = max(1e-6, float(self.fps or 30.0)) / float(self.timeline_fps or 30.0)
+            span = max(1, int(round(frames * ratio)))
+            self.out_frame = self.in_frame + span
+            if self.source_count:
+                self.out_frame = min(int(self.source_count), self.out_frame)
+
+    def set_in_point(self, source_frame):
+        """Move the source start and keep the length on the timeline."""
+        if self.kind != "video":
+            return
+        keep = self.length()
+        limit = self.source_frames() or self.source_count
+        self.in_frame = max(0, int(source_frame))
+        if limit:
+            self.in_frame = min(max(0, int(limit) - 1), self.in_frame)
+        if self._tm():
+            start = self.frame_time(self.in_frame)
+            target = start + keep / max(1e-6, float(self.timeline_fps or 30.0))
+            end = max(int(self.in_frame) + 1, int(self._nearest_boundary(target)))
+            if limit:
+                end = min(int(limit), end)
+            self.out_frame = end
+        else:
+            ratio = max(1e-6, float(self.fps or 30.0)) / float(self.timeline_fps or 30.0)
+            self.out_frame = self.in_frame + max(1, int(round(keep * ratio)))
+            if self.source_count:
+                self.out_frame = min(int(self.source_count), self.out_frame)
+
+    def to_dict(self):
+        return {"path": self.path, "kind": self.kind, "start": self.start,
+                "in": self.in_frame, "out": self.out_frame,
+                "duration": self.duration, "label": self.label,
+                "transition": self.transition,
+                "transition_frames": self.transition_frames,
+                "opacity": self.opacity, "scale": self.scale,
+                "volume": self.volume, "row": self.row, "fps": self.fps,
+                "timeline_fps": self.timeline_fps,
+                "source_count": self.source_count,
+                "source_width": self.source_width,
+                "source_height": self.source_height,
+                "time_map": copy.deepcopy(self.time_map)}
+
+    @classmethod
+    def from_dict(cls, data):
+        clip = cls(data.get("path", ""), data.get("kind", "video"),
+                   data.get("start", 0), data.get("in", 0), data.get("out"),
+                   data.get("duration", 0), data.get("label", ""))
+        clip.transition = str(data.get("transition", "none"))
+        clip.transition_frames = max(0, int(data.get("transition_frames", 12)))
+        clip.opacity = max(0.0, min(1.0, float(data.get("opacity", 1.0))))
+        clip.scale = max(0.05, min(1.0, float(data.get("scale", 1.0))))
+        clip.volume = max(0, min(200, int(data.get("volume", 100))))
+        clip.row = max(0, int(data.get("row", 0) or 0))
+        clip.fps = float(data.get("fps", 30.0) or 30.0)
+        clip.timeline_fps = float(data.get("timeline_fps", 0) or 0)
+        clip.source_count = int(data.get("source_count", 0) or 0)
+        clip.source_width = int(data.get("source_width", 0) or 0)
+        clip.source_height = int(data.get("source_height", 0) or 0)
+        raw = data.get("time_map")
+        if isinstance(raw, dict):
+            times = raw.get("frame_times")
+            audio_raw = raw.get("audio_start")
+            clip.time_map = {
+                "video_start": _timing_float(raw.get("video_start"), 0.0),
+                "audio_start": (None if audio_raw is None
+                                else _timing_float(audio_raw, 0.0)),
+                "frame_times": ([round(_timing_float(x), 6) for x in times]
+                                if isinstance(times, (list, tuple)) else []),
+                "duration": max(0.0, _timing_float(raw.get("duration"), 0.0)),
+                "fps": max(0.0, _timing_float(raw.get("fps"), 0.0)),
+                "vfr": bool(raw.get("vfr")),
+                "probed": bool(raw.get("probed")),
+            }
+        return clip
+
+
+class VideoSourceCache:
+    """Open video files once and keep their frames easy to get."""
+
+    def __init__(self, cache_limit=0):
+        self.videos = {}
+        self.images = {}
+        self.cache_limit = max(0, int(cache_limit or 0))
+        self._lock = threading.RLock()
+
+    def video(self, path):
+        path = str(path or "")
+        with self._lock:
+            if path not in self.videos:
+                try:
+                    self.videos[path] = VideoSource(path,
+                                                    cache_limit=self.cache_limit)
+                except Exception:
+                    self.videos[path] = None
+            return self.videos.get(path)
+
+    def image(self, path):
+        path = str(path or "")
+        with self._lock:
+            if path not in self.images:
+                try:
+                    im = load_any_image(path).convert("RGB")
+                    self.images[path] = np.asarray(im, dtype=np.uint8)
+                except Exception:
+                    self.images[path] = None
+            return self.images.get(path)
+
+    def close(self):
+        for src in list(self.videos.values()):
+            if src is not None:
+                try:
+                    src.close()
+                except Exception:
+                    pass
+        self.videos.clear()
+        self.images.clear()
+
+
+CAPTION_BACKGROUNDS = (
+    ("Transparent (text only)", "none"),
+    ("Soft box behind", "box"),
+    ("Solid colour box", "solid"),
+    ("Blurred bar", "blur"),
+)
+CAPTION_ALIGNS = (("Left", "left"), ("Centre", "center"), ("Right", "right"))
+CAPTION_PLACES = (("Top", "top"), ("Middle", "middle"), ("Bottom", "bottom"))
+CAPTION_LOOK_KEYS = ("background", "text_color", "box_color", "box_opacity",
+                     "align", "place", "outline", "shadow", "bold",
+                     "uppercase", "square", "rule", "width")
+
+
+def color_from_text(value, fallback=(255, 255, 255)):
+    """Turn '#rrggbb' or (r, g, b) into a colour tuple."""
+    if isinstance(value, (tuple, list)) and len(value) >= 3:
+        try:
+            return tuple(max(0, min(255, int(v))) for v in value[:3])
+        except (TypeError, ValueError):
+            return tuple(fallback)
+    text = str(value or "").strip().lstrip("#").strip()
+    if len(text) == 3:
+        text = "".join(ch * 2 for ch in text)
+    if len(text) == 6:
+        try:
+            return tuple(int(text[i:i + 2], 16) for i in (0, 2, 4))
+        except ValueError:
+            pass
+    return tuple(fallback)
+
+
+def color_to_hex(value, fallback="#ffffff"):
+    """A colour as '#rrggbb'."""
+    rgb = color_from_text(value, color_from_text(fallback))
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def caption_defaults(style="caption"):
+    """The normal look of each caption style."""
+    style = style if style in ("caption", "title", "lower") else "caption"
+    if style == "title":
+        return {"background": "none", "text_color": "#ffffff",
+                "box_color": "#000000", "box_opacity": 60, "align": "center",
+                "place": "middle", "outline": 4, "shadow": True, "bold": True,
+                "uppercase": False, "square": False, "rule": True, "width": 88}
+    if style == "lower":
+        return {"background": "solid", "text_color": "#ffffff",
+                "box_color": "#0a0a0e", "box_opacity": 82, "align": "left",
+                "place": "bottom", "outline": 0, "shadow": False, "bold": True,
+                "uppercase": False, "square": True, "rule": False, "width": 74}
+    return {"background": "box", "text_color": "#ffffff",
+            "box_color": "#000000", "box_opacity": 55, "align": "center",
+            "place": "bottom", "outline": 0, "shadow": False, "bold": True,
+            "uppercase": False, "square": False, "rule": False, "width": 92}
+
+
+def clean_caption_look(look):
+    """Keep the look values that are there, with safe values."""
+    look = look if isinstance(look, dict) else {}
+    out = {}
+    if "background" in look:
+        background = str(look.get("background") or "none")
+        out["background"] = (background if background in ("none", "box", "solid", "blur")
+                             else "none")
+    if "text_color" in look:
+        out["text_color"] = color_to_hex(look.get("text_color"), "#ffffff")
+    if "box_color" in look:
+        out["box_color"] = color_to_hex(look.get("box_color"), "#000000")
+    if "box_opacity" in look:
+        try:
+            out["box_opacity"] = int(max(0, min(100, int(round(
+                float(look.get("box_opacity")))))))
+        except (TypeError, ValueError):
+            out["box_opacity"] = 70
+    if "align" in look:
+        align = str(look.get("align") or "center")
+        out["align"] = align if align in ("left", "center", "right") else "center"
+    if "place" in look:
+        place = str(look.get("place") or "bottom")
+        out["place"] = place if place in ("top", "middle", "bottom") else "bottom"
+    if "outline" in look:
+        try:
+            out["outline"] = int(max(0, min(14, int(look.get("outline")))))
+        except (TypeError, ValueError):
+            out["outline"] = 0
+    if "width" in look:
+        try:
+            out["width"] = int(max(20, min(100, int(look.get("width")))))
+        except (TypeError, ValueError):
+            out["width"] = 92
+    for key in ("shadow", "bold", "uppercase", "square", "rule"):
+        if key in look:
+            out[key] = bool(look.get(key))
+    return out
+
+
+def caption_look_of(caption):
+    """The full look of a caption, with its style defaults filled in."""
+    caption = caption if isinstance(caption, dict) else {}
+    look = caption_defaults(caption.get("style", "caption"))
+    look.update(clean_caption_look(caption))
+    return look
+
+
+# Preview proxy files for video clips: a low-size copy for the small preview.
+PREVIEW_PROXIES = omp_video_proxy.PREVIEW_PROXIES
+
+# Export frames in worker processes for long, heavy renders. Short or small
+# renders stay on the thread pool, where process start-up would cost more.
+EXPORT_PROCESSES = {"on": True}
+# Measured on a 16-core test PC: the process pool has about 0.9 s of start
+# cost. It wins over the thread pool when the frames have a lot of picture
+# work, for example 240 frames at 1080p (480 million pixel-frames) or 60
+# frames at 4K. Small or short exports stay on the thread pool. Projects with
+# video clips also stay on threads: video decode already runs on many threads
+# and each child would decode the same clip again.
+PROCESS_EXPORT_MIN_FRAMES = 30
+PROCESS_EXPORT_MIN_PIXELS = 1280 * 720
+PROCESS_EXPORT_MIN_WORK = 480_000_000
+PROCESS_EXPORT_MAX_WORKERS = 6
+
+
+class VideoProject:
+    """A video edit: clips, a picture-in-picture track, captions and sound."""
+
+    def __init__(self, width=1920, height=1080, fps=30.0):
+        self.width = max(16, int(width))
+        self.height = max(16, int(height))
+        self.fps = max(1.0, float(fps))
+        self.title = "Untitled Video"
+        self.path = None
+        self.clips = []
+        self.overlays = []
+        self.captions = []
+        self.overlay_rows = 1
+        self.audio_rows = 1
+        self.audio_clips = []
+        self.music_path = ""
+        self.music_volume = 25
+        self.duck_music = True
+        self.genre = "normal"
+        self.cut_guide = 0.0
+        self.image_seconds = 4.0
+        self.default_transition = "none"
+        self.default_transition_frames = 12
+        self.row_names = {}
+        self.mode_checks = {}
+        self.caption_style = "caption"
+        self.target_seconds = 0.0
+        self.export_options = {}
+        self.watermark_text = ""
+        self.watermark_logo = ""
+        self.watermark_preset = ""
+        self._logo_cache = ("", None)
+        self._brand_logo_loaded = False
+        self._brand_logo_path = ""
+        self.media = []
+        self.sources = VideoSourceCache()
+        self.preview_quality = "full"
+        self.is_preview = False
+        self.selected = ("main", -1)
+        self.version = 0
+
+    def touch(self):
+        self.version += 1
+
+    def has_content(self):
+        return bool(self.clips or self.overlays or self.captions)
+
+    def end_frame(self):
+        """The last frame of the project. It is 0 when nothing is on the timeline."""
+        ends = [clip.end_frame() for clip in self.clips + self.overlays]
+        for cap in self.captions:
+            ends.append(int(round(float(cap.get("end", 0)) * self.fps)))
+        return max(ends) if ends else 0
+
+    def duration_frames(self):
+        return max(1, self.end_frame())
+
+    def duration_seconds(self):
+        return self.duration_frames() / float(self.fps)
+
+    def add_video_clip(self, path, track="main", start=None, row=0):
+        src = self.sources.video(path)
+        if src is None or src.count < 1:
+            raise RuntimeError("This video file could not be opened.")
+        if start is None:
+            start = self.end_frame()
+        try:
+            timing = probe_video_timing(path)
+        except Exception:
+            timing = {}
+        if not timing:
+            timing = basic_video_timing(src.count, src.fps)
+        else:
+            timing = copy.deepcopy(timing)
+            if not timing.get("fps"):
+                timing["fps"] = float(src.fps or self.fps)
+            if not timing.get("duration"):
+                timing["duration"] = max(1, int(src.count)) / max(
+                    1e-6, float(timing.get("fps") or src.fps or self.fps))
+            times = timing.get("frame_times")
+            if isinstance(times, list) and src.count and len(times) > src.count:
+                timing["frame_times"] = times[:int(src.count)]
+        times = timing.get("frame_times")
+        frame_total = len(times) if isinstance(times, list) and times else int(src.count)
+        clip = VideoClip(path, "video", start=start, in_frame=0,
+                         out_frame=frame_total, label=os.path.basename(path),
+                         track=track)
+        clip.row = max(0, int(row or 0))
+        clip.fps = float(timing.get("fps") or src.fps or self.fps)
+        clip.timeline_fps = float(self.fps)
+        clip.source_count = int(frame_total)
+        clip.source_width = int(src.width)
+        clip.source_height = int(src.height)
+        clip.time_map = timing
+        if track == "overlay":
+            clip.scale = 0.34
+            clip.opacity = 1.0
+            clip.transition = "none"
+        else:
+            clip.transition = self.default_transition
+            clip.transition_frames = max(0, int(self.default_transition_frames))
+        target = self.overlays if track == "overlay" else self.clips
+        target.append(clip)
+        target.sort(key=lambda c: c.start)
+        self.touch()
+        return clip
+
+    def add_image_clip(self, path, seconds=4.0, track="main", start=None, row=0):
+        image = self.sources.image(path)
+        if image is None:
+            raise RuntimeError("This picture could not be opened.")
+        if start is None:
+            start = self.end_frame()
+        clip = VideoClip(path, "image", start=start,
+                         duration=max(1, int(round(float(seconds) * self.fps))),
+                         label=os.path.basename(path), track=track)
+        clip.row = max(0, int(row or 0))
+        clip.fps = float(self.fps)
+        clip.timeline_fps = float(self.fps)
+        clip.source_width = int(image.shape[1])
+        clip.source_height = int(image.shape[0])
+        if track == "overlay":
+            clip.scale = 0.34
+            clip.transition = "none"
+        else:
+            clip.transition = self.default_transition
+            clip.transition_frames = max(0, int(self.default_transition_frames))
+        target = self.overlays if track == "overlay" else self.clips
+        target.append(clip)
+        target.sort(key=lambda c: c.start)
+        self.touch()
+        return clip
+
+    def add_media(self, path, track="main", seconds=None, start=None, row=0):
+        """Add a file to the timeline by its type. Returns the clip."""
+        path = str(path or "")
+        kind = media_kind(path)
+        if path and path not in self.media:
+            self.media.append(path)
+        if kind == "video":
+            return self.add_video_clip(path, track, start, row)
+        if kind == "image":
+            if seconds is None:
+                seconds = self.image_seconds
+            return self.add_image_clip(path, seconds, track, start, row)
+        if kind == "audio":
+            self.music_path = path
+            self.touch()
+            return None
+        raise RuntimeError("That file type cannot go on the video timeline.")
+
+    def clip_at(self, track, frame):
+        target = self.overlays if track == "overlay" else self.clips
+        for clip in target:
+            if clip.start <= frame < clip.end_frame():
+                return clip
+        return None
+
+    def clip_index(self, clip, track):
+        target = self.overlays if track == "overlay" else self.clips
+        try:
+            return target.index(clip)
+        except ValueError:
+            return -1
+
+    def remove_clip(self, track, index):
+        target = self.overlays if track == "overlay" else self.clips
+        if 0 <= index < len(target):
+            target.pop(index)
+            self.touch()
+            return True
+        return False
+
+    def move_clip(self, track, index, to_track):
+        """Move a clip between the main track and the PIP track."""
+        if to_track not in ("main", "overlay") or to_track == track:
+            return None
+        source = self.overlays if track == "overlay" else self.clips
+        target = self.overlays if to_track == "overlay" else self.clips
+        if not 0 <= index < len(source):
+            return None
+        clip = source.pop(index)
+        clip.track = to_track
+        target.append(clip)
+        target.sort(key=lambda c: c.start)
+        self.touch()
+        return clip
+
+    def split_at(self, frame, track="main"):
+        """Cut the clip under the playhead into two clips."""
+        clip = self.clip_at(track, int(frame))
+        if clip is None or clip.start >= int(frame):
+            return None
+        offset = int(frame) - clip.start
+        if offset <= 0 or offset >= clip.length():
+            return None
+        second = VideoClip(clip.path, clip.kind, start=int(frame),
+                           in_frame=clip.in_frame, out_frame=clip.out_frame,
+                           duration=clip.duration, label=clip.label, track=track)
+        second.fps = clip.fps
+        second.timeline_fps = clip.timeline_fps
+        second.source_count = clip.source_count
+        second.source_width = clip.source_width
+        second.source_height = clip.source_height
+        second.time_map = copy.deepcopy(clip.time_map)
+        second.opacity = clip.opacity
+        second.scale = clip.scale
+        second.volume = clip.volume
+        second.row = clip.row
+        if clip.kind == "video":
+            if clip._tm():
+                cut_time = (clip.frame_time(clip.in_frame)
+                            + offset / max(1e-6, float(clip.timeline_fps or 30.0)))
+                cut_index = clip._nearest_boundary(cut_time)
+                limit = clip.source_frames() or clip.source_count
+                if limit:
+                    cut_index = max(int(clip.in_frame) + 1,
+                                    min(int(limit) - 1, int(cut_index)))
+                second.in_frame = cut_index
+                clip.out_frame = cut_index
+            else:
+                ratio = max(1e-6, float(clip.fps or 30.0)
+                            / float(clip.timeline_fps or 30.0))
+                second.in_frame = clip.in_frame + max(1, int(round(offset * ratio)))
+                clip.set_length(offset)
+        else:
+            second.duration = clip.length() - offset
+            clip.set_length(offset)
+        target = self.overlays if track == "overlay" else self.clips
+        target.append(second)
+        target.sort(key=lambda c: c.start)
+        self.touch()
+        return second
+
+    def add_audio_clip(self, path, row=1, start=0.0, end=None, volume=100):
+        """Put one sound on an extra audio row. Row 0 is the music bed."""
+        path = str(path or "")
+        if not path:
+            return None
+        item = {"path": path, "row": max(1, int(row or 1)),
+                "start": max(0.0, float(start or 0.0)),
+                "end": (None if end is None else max(0.2, float(end))),
+                "volume": max(0, min(100, int(volume))),
+                "label": os.path.basename(path)}
+        self.audio_clips.append(item)
+        self.audio_rows = max(self.audio_rows, item["row"] + 1)
+        if path not in self.media:
+            self.media.append(path)
+        self.touch()
+        return item
+
+    def add_caption(self, text, start, end, style="caption", size=100, look=None):
+        text = str(text or "").strip()
+        if not text:
+            return None
+        start = max(0.0, float(start))
+        end = max(start + 0.2, float(end))
+        cap = {"text": text, "start": start, "end": end,
+               "style": style if style in ("caption", "title", "lower") else "caption",
+               "size": max(30, min(220, int(size)))}
+        cap.update(clean_caption_look(look))
+        self.captions.append(cap)
+        self.captions.sort(key=lambda c: float(c.get("start", 0)))
+        self.touch()
+        return cap
+
+    def caption_index(self, cap):
+        try:
+            return self.captions.index(cap)
+        except ValueError:
+            return -1
+
+    def remove_caption(self, index):
+        if 0 <= index < len(self.captions):
+            self.captions.pop(index)
+            self.touch()
+            return True
+        return False
+
+    def _preview_proxy_source(self, clip, src, size):
+        """A small proxy video source for a preview frame, or None."""
+        try:
+            path = omp_video_proxy.proxy_for_preview(
+                clip.path, size,
+                getattr(src, "width", 0) or clip.source_width,
+                getattr(src, "height", 0) or clip.source_height,
+                int(getattr(src, "count", 0) or clip.source_count or 0),
+                find_ffmpeg())
+            if not path:
+                return None
+            proxy = self.sources.video(path)
+            if proxy is None or getattr(proxy, "count", 0) <= 0:
+                return None
+            return proxy
+        except Exception as exc:
+            try:
+                omp_support.log_error("Preview proxy was not used", exc)
+            except Exception:
+                pass
+            return None
+
+    def _source_frame(self, clip, local, size=None):
+        """One source frame at a local frame number, as RGB uint8."""
+        if clip.kind == "image":
+            return self.sources.image(clip.path)
+        src = self.sources.video(clip.path)
+        if src is None:
+            return None
+        if (size is not None and getattr(self, "is_preview", False)
+                and clip.kind == "video" and not clip._tm().get("vfr")
+                and PREVIEW_PROXIES.get("on", True)):
+            proxy = self._preview_proxy_source(clip, src, size)
+            if proxy is not None:
+                src = proxy
+        if clip._tm():
+            local_seconds = max(0, int(local)) / max(1e-6, float(clip.timeline_fps or 30.0))
+            when = clip.frame_time(clip.in_frame) + local_seconds
+            index = clip.frame_at_time(when)
+        else:
+            ratio = max(1e-6, float(clip.fps or 30.0) / float(clip.timeline_fps or 30.0))
+            source_local = max(0, int(round(int(local) * ratio)))
+            index = int(clip.in_frame) + source_local
+        if clip.source_count:
+            index = min(int(clip.source_count) - 1, index)
+        index = max(0, int(index))
+        if hasattr(src, "frame_uint8"):
+            frame = src.frame_uint8(index)
+        else:
+            raw = src.frame_rgb(index)
+            if raw is None:
+                return None
+            if isinstance(raw, np.ndarray) and raw.dtype == np.uint8 and raw.ndim == 3:
+                frame = raw
+            else:
+                frame = np.clip(np.asarray(raw, np.float32) * 255.0,
+                                0, 255).astype(np.uint8)
+        if frame is None:
+            return None
+        if not (isinstance(frame, np.ndarray) and frame.dtype == np.uint8
+                and frame.ndim == 3):
+            frame = np.clip(np.asarray(frame, np.float32) * 255.0,
+                            0, 255).astype(np.uint8)
+        # A copy keeps overlay and caption edits out of the decoder cache.
+        return np.array(frame, dtype=np.uint8, copy=True)
+
+    def _render_clip(self, clip, local, size):
+        width, height = size
+        rgb = self._source_frame(clip, local, size)
+        if rgb is None:
+            return np.zeros((height, width, 3), np.uint8)
+        return fit_frame_cover(rgb, width, height)
+
+    def _render_main(self, frame, size):
+        width, height = size
+        clip = self.clip_at("main", frame)
+        if clip is None:
+            return np.zeros((height, width, 3), np.uint8)
+        local = frame - clip.start
+        rgb = self._render_clip(clip, local, size)
+        if clip.transition in ("fade", "dissolve") and clip.transition_frames > 0:
+            span = max(1, min(int(clip.transition_frames), clip.length()))
+            if local < span:
+                alpha = float(local) / float(span)
+                under = np.zeros_like(rgb)
+                if clip.transition == "dissolve":
+                    previous = None
+                    for other in self.clips:
+                        if other is clip:
+                            continue
+                        if abs(other.end_frame() - clip.start) <= 1:
+                            previous = other
+                            break
+                    if previous is not None:
+                        back = previous.length() - span + local
+                        under = self._render_clip(previous, max(0, back), size)
+                rgb = (under.astype(np.float32) * (1.0 - alpha) +
+                       rgb.astype(np.float32) * alpha)
+                rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+        if clip.scale < 0.98:
+            small_w = max(2, int(width * clip.scale))
+            small_h = max(2, int(height * clip.scale))
+            small = cv2.resize(rgb, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            canvas = np.zeros((height, width, 3), np.uint8)
+            x = (width - small_w) // 2
+            y = (height - small_h) // 2
+            canvas[y:y + small_h, x:x + small_w] = small
+            rgb = canvas
+        if clip.opacity < 0.999:
+            rgb = np.clip(rgb.astype(np.float32) * clip.opacity,
+                          0, 255).astype(np.uint8)
+        return rgb
+
+    def _draw_overlay(self, rgb, clip, frame, size):
+        width, height = size
+        local = frame - clip.start
+        picture = self._render_clip(clip, local, size)
+        scale = max(0.05, min(1.0, float(clip.scale or 1.0)))
+        alpha = float(clip.opacity)
+        if clip.transition in ("fade", "dissolve") and clip.transition_frames > 0:
+            span = max(1, min(int(clip.transition_frames), clip.length()))
+            if local < span:
+                alpha *= float(max(0, local)) / float(span)
+        if scale >= 0.98:
+            box = picture
+        else:
+            small_w = max(2, int(width * scale))
+            small_h = max(2, int(height * scale))
+            box = cv2.resize(picture, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            margin = max(4, int(min(width, height) * 0.035))
+            x = width - small_w - margin
+            y = height - small_h - margin
+            area = rgb[y:y + small_h, x:x + small_w].astype(np.float32)
+            mix = box.astype(np.float32) * alpha + area * (1.0 - alpha)
+            rgb[y:y + small_h, x:x + small_w] = np.clip(mix, 0, 255).astype(np.uint8)
+            return rgb
+        return np.clip(box.astype(np.float32) * alpha +
+                       rgb.astype(np.float32) * (1.0 - alpha),
+                       0, 255).astype(np.uint8)
+
+    def render_frame(self, frame, size=None, with_captions=True, with_overlay=True,
+                     with_watermark=True):
+        """Make the picture at a timeline frame, as RGB uint8."""
+        frame = max(0, int(frame))
+        size = (max(16, int(size[0])), max(16, int(size[1]))) if size else (self.width, self.height)
+        rgb = self._render_main(frame, size)
+        if with_overlay and self.overlays:
+            for clip in self.overlays:
+                if clip.start <= frame < clip.end_frame():
+                    rgb = self._draw_overlay(rgb, clip, frame, size)
+        if with_captions and self.captions:
+            brand = brand_in_use(load_brand_kit())
+            accent = tuple(brand.get("accent") or (250, 204, 21))
+            font = brand.get("font")
+            seconds = frame / float(self.fps)
+            for cap in self.captions:
+                start = float(cap.get("start", 0))
+                end = float(cap.get("end", 0))
+                if start <= seconds < end:
+                    rgb = draw_text_block(rgb, cap.get("text", ""),
+                                          cap.get("style", "caption"),
+                                          accent, font,
+                                          float(cap.get("size", 100)) / 100.0,
+                                          cap)
+        if with_watermark:
+            logo = self.watermark_logo or self.brand_logo()
+            if self.watermark_text or logo:
+                rgb = self._draw_watermark(rgb, logo)
+        return np.ascontiguousarray(rgb)
+
+    def brand_font(self):
+        try:
+            return brand_in_use(load_brand_kit()).get("font")
+        except Exception:
+            return None
+
+    def brand_accent(self):
+        try:
+            return tuple(brand_in_use(load_brand_kit()).get("accent")
+                         or (250, 204, 21))
+        except Exception:
+            return (250, 204, 21)
+
+    def brand_logo(self):
+        """The logo to draw on the frame, or "" while the brand kit is off."""
+        try:
+            logo = str(brand_in_use(load_brand_kit()).get("logo") or "")
+        except Exception:
+            logo = ""
+        self._brand_logo_loaded = True
+        self._brand_logo_path = logo
+        return logo
+
+    def _cached_watermark_logo(self, path, target):
+        """The resized watermark logo for this project, cached between frames."""
+        path = str(path or "")
+        if not path:
+            return None
+        side = max(64, int(target))
+        try:
+            stat = os.stat(path)
+            stamp = (int(stat.st_mtime_ns), int(stat.st_size))
+        except OSError:
+            stamp = (0, 0)
+        key = (path, side, stamp)
+        cached_key, cached_mark = getattr(self, "_logo_cache", ("", None))
+        if cached_key == key:
+            return cached_mark
+        mark = None
+        try:
+            mark = resize_brand_logo(load_any_image(path), side)
+        except Exception:
+            mark = None
+        self._logo_cache = (key, mark)
+        return mark
+
+    def _draw_watermark(self, rgb, logo=None):
+        """Draw the watermark with the chosen preset and the brand font."""
+        h, w = rgb.shape[:2]
+        try:
+            brand = brand_in_use(load_brand_kit())
+        except Exception:
+            brand = dict(BRAND_OFF)
+        preset = (self.watermark_preset or brand.get("watermark_preset")
+                  or WATERMARK_PRESETS[0][0])
+        if logo is None:
+            logo = self.watermark_logo or self.brand_logo()
+        chosen = watermark_preset(preset)
+        size = max(10, int(min(w, h) * float(chosen["size"])))
+        target = max(24, int(size * 2.6))
+        logo_image = (self._cached_watermark_logo(logo, target)
+                      if logo else None)
+        overlay = watermark_overlay_rgba(
+            w, h, brand, preset=chosen, text=str(self.watermark_text or ""),
+            logo_path="", logo_image=logo_image)
+        merged = Image.alpha_composite(
+            Image.fromarray(rgb).convert("RGBA"),
+            Image.fromarray(np.clip(overlay * 255.0, 0, 255).astype(np.uint8),
+                            "RGBA"))
+        return np.asarray(merged.convert("RGB"), dtype=np.uint8)
+
+    def build_audio(self, total_seconds, rate=48000):
+        """Mix the sound of every clip, plus the music, into stereo samples."""
+        rate = max(8000, int(rate))
+        count = max(1, int(round(float(total_seconds) * rate)))
+        mix = np.zeros((count, 2), np.float32)
+        found = False
+        ffmpeg = find_ffmpeg()
+        temp_dir = tempfile.mkdtemp(prefix="omnipixel_video_audio_")
+        try:
+            linked_paths = [str(item.get("linked_video") or "")
+                            for item in (self.audio_clips or [])
+                            if item.get("linked_video")]
+            for clip in self.clips + self.overlays:
+                if clip.kind != "video" or clip.volume <= 0:
+                    continue
+                if any(same_media_path(clip.path, path) for path in linked_paths):
+                    # The audio row plays the edited sound of this video instead.
+                    continue
+                data = None
+                if ffmpeg:
+                    out = os.path.join(temp_dir, f"clip_{len(os.listdir(temp_dir))}.wav")
+                    start = max(0.0, clip.frame_time(clip.in_frame))
+                    length = max(0.05, clip.length() / max(1e-6, self.fps))
+                    try:
+                        run = subprocess.run(
+                            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                             "-nostdin", "-ss", f"{start:.6f}", "-i", clip.path,
+                             "-vn", "-af", "aresample=async=1:first_pts=0",
+                             "-t", f"{length:.6f}", "-ac", "2", "-ar", str(rate),
+                             "-acodec", "pcm_s24le", out],
+                            capture_output=True, text=True, timeout=1800)
+                        if run.returncode == 0 and os.path.isfile(out):
+                            data, _ = _read_wav(out)
+                    except Exception:
+                        data = None
+                if data is None or not data.size:
+                    continue
+                data = resample_audio_data(data, rate, rate)
+                if data.shape[1] == 1:
+                    data = np.repeat(data, 2, axis=1)
+                elif data.shape[1] > 2:
+                    data = data[:, :2]
+                at = int(round(clip.start / float(self.fps) * rate))
+                stop = min(count, at + data.shape[0])
+                if stop > at:
+                    mix[at:stop] += (data[:stop - at] * (clip.volume / 100.0))
+                    found = True
+            for item in list(getattr(self, "audio_clips", []) or []):
+                path = str(item.get("path") or "")
+                if not path or not os.path.isfile(path):
+                    continue
+                try:
+                    data, data_rate = read_audio_file(path)
+                    data = resample_audio_data(data, data_rate, rate)
+                    if data.shape[1] == 1:
+                        data = np.repeat(data, 2, axis=1)
+                    elif data.shape[1] > 2:
+                        data = data[:, :2]
+                    if not data.size:
+                        continue
+                    at = int(round(max(0.0, float(item.get("start", 0.0) or 0.0)) * rate))
+                    if at >= count:
+                        continue
+                    end = item.get("end")
+                    if end:
+                        keep = int(round(float(end) * rate)) - at
+                        data = data[:max(0, keep)]
+                    stop = min(count, at + data.shape[0])
+                    if stop > at:
+                        mix[at:stop] += (data[:stop - at]
+                                         * (max(0, int(item.get("volume", 100))) / 100.0))
+                        found = True
+                except Exception:
+                    continue
+            if self.music_path and os.path.isfile(self.music_path):
+                try:
+                    music, music_rate = read_audio_file(self.music_path)
+                    music = resample_audio_data(music, music_rate, rate)
+                    if music.shape[1] == 1:
+                        music = np.repeat(music, 2, axis=1)
+                    elif music.shape[1] > 2:
+                        music = music[:, :2]
+                    if music.size:
+                        reps = int(np.ceil(count / float(music.shape[0])))
+                        music = np.tile(music, (max(1, reps), 1))[:count]
+                        music = music * (max(0, self.music_volume) / 100.0)
+                        if self.duck_music and found:
+                            mono = mix.mean(axis=1)
+                            gain = _duck_gain(mono, rate, -11.0, 0.02)
+                            music = music * gain[:, None]
+                        mix[:music.shape[0]] += music
+                        found = True
+                except Exception:
+                    pass
+            if not found:
+                return None
+            peak = float(np.max(np.abs(mix))) if mix.size else 0.0
+            if peak > 0.99:
+                mix = mix * (0.98 / peak)
+            return np.ascontiguousarray(np.clip(mix, -1.0, 1.0), np.float32), rate
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def _render_one_frame(self, i, fps, width, height):
+        """One frame of the export, ready for the writer."""
+        project_frame = int(i * self.fps / fps)
+        return self.render_frame(project_frame, (width, height))
+
+    def _process_export_ready(self, workers, total, width, height):
+        """True when this export is big enough for worker processes."""
+        if not EXPORT_PROCESSES.get("on", True):
+            return False
+        if getattr(sys, "frozen", False):
+            # The built app has no source file for a child process to load.
+            return False
+        if int(workers) < 2 or int(total) < PROCESS_EXPORT_MIN_FRAMES:
+            return False
+        if int(width) * int(height) < PROCESS_EXPORT_MIN_PIXELS:
+            return False
+        if (int(total) * int(width) * int(height)) < PROCESS_EXPORT_MIN_WORK:
+            return False
+        for clip in list(getattr(self, "clips", []) or []) + list(
+                getattr(self, "overlays", []) or []):
+            if getattr(clip, "kind", "") == "video":
+                return False
+        try:
+            return os.path.isfile(os.path.abspath(__file__))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _stop_process_pool(pool):
+        """Stop a frame worker pool now and drop its waiting work."""
+        processes = []
+        try:
+            processes = list((getattr(pool, "_processes", None) or {}).values())
+        except Exception:
+            processes = []
+        for process in processes:
+            try:
+                process.terminate()
+            except Exception:
+                pass
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            try:
+                pool.shutdown(wait=False)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        for process in processes:
+            try:
+                process.join(timeout=2.0)
+            except Exception:
+                pass
+
+    def _render_frames_with_processes(self, writer, total, fps, width, height,
+                                      progress, workers, rgb_frames):
+        """Draw frames in child processes. None when the pool cannot start.
+
+        True means the user stopped the render. False means every frame was
+        given to the writer. An error before the first frame is written gives
+        None, so the caller can use the thread path without a second pass.
+        """
+        try:
+            import multiprocessing
+            import omp_video_worker
+        except Exception as exc:
+            omp_support.log_error("Frame worker import failed", exc)
+            return None
+        try:
+            main_path = os.path.abspath(__file__)
+            if not os.path.isfile(main_path):
+                return None
+            count = min(int(workers), PROCESS_EXPORT_MAX_WORKERS,
+                        max(1, int(CPU_CORES)))
+            try:
+                ram = float(RAM_GB or 0.0)
+            except (TypeError, ValueError):
+                ram = 0.0
+            if ram > 0.0:
+                # Keep each worker well under a gigabyte of memory.
+                count = min(count, max(2, int(ram * 2048.0 / 700.0)))
+            if count < 2:
+                return None
+            context = multiprocessing.get_context("spawn")
+            pool = concurrent.futures.ProcessPoolExecutor(
+                max_workers=count, mp_context=context,
+                initializer=omp_video_worker.initialize,
+                initargs=(main_path, self.to_dict(), float(fps)))
+        except Exception as exc:
+            omp_support.log_error("Frame worker pool did not start", exc)
+            return None
+        pending = {}
+        next_render = 0
+        window = count * 2
+        written = 0
+        stopped = False
+        fallback = False
+        try:
+            for i in range(total):
+                while next_render < total and len(pending) < window:
+                    pending[next_render] = pool.submit(
+                        omp_video_worker.render_frame, next_render, float(fps),
+                        int(width), int(height))
+                    next_render += 1
+                if progress is not None and progress(i, total) is False:
+                    stopped = True
+                    break
+                rgb = pending.pop(i).result()
+                writer.write(rgb if rgb_frames
+                             else cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                written += 1
+        except Exception as exc:
+            if written == 0:
+                omp_support.log_error(
+                    "Frame worker processes failed; using threads instead", exc)
+                fallback = True
+            else:
+                for future in list(pending.values()):
+                    future.cancel()
+                self._stop_process_pool(pool)
+                raise
+        finally:
+            if fallback or stopped:
+                for future in list(pending.values()):
+                    future.cancel()
+                self._stop_process_pool(pool)
+            else:
+                for future in list(pending.values()):
+                    future.cancel()
+                try:
+                    pool.shutdown(wait=True)
+                except Exception:
+                    self._stop_process_pool(pool)
+        if fallback:
+            return None
+        return True if stopped else False
+
+    def _render_frames_to(self, writer, total, fps, width, height, progress):
+        """Give every frame to a writer. True when the user stopped the render."""
+        rgb_frames = bool(getattr(writer, "rgb_frames", False))
+        workers = _export_workers(width, height, total)
+        if workers <= 1:
+            for i in range(total):
+                if progress is not None and progress(i, total) is False:
+                    return True
+                rgb = self._render_one_frame(i, fps, width, height)
+                writer.write(rgb if rgb_frames
+                             else cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            return False
+        if self._process_export_ready(workers, total, width, height):
+            result = self._render_frames_with_processes(
+                writer, total, fps, width, height, progress, workers,
+                rgb_frames)
+            if result is not None:
+                return result
+        # Render frames ahead on several threads, then write them in order.
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="omp-frame")
+        pending = {}
+        next_render = 0
+        window = workers * 2
+        try:
+            for i in range(total):
+                while next_render < total and len(pending) < window:
+                    pending[next_render] = pool.submit(
+                        self._render_one_frame, next_render, fps, width, height)
+                    next_render += 1
+                if progress is not None and progress(i, total) is False:
+                    return True
+                rgb = pending.pop(i).result()
+                writer.write(rgb if rgb_frames
+                             else cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+        finally:
+            for future in list(pending.values()):
+                future.cancel()
+            pool.shutdown(wait=False)
+        return False
+
+    def _write_pictures(self, path, width, height, fps, total, progress,
+                        quality=20):
+        """Make the silent picture file.
+
+        It tries the graphics card through ffmpeg first, then OpenCV on the CPU.
+        False or True say how the render ended. None says no writer answered.
+        """
+        for use_card in (True, False):
+            writer = (open_pipe_writer(path, width, height, fps, quality)
+                      if use_card
+                      else open_video_writer(path, width, height, fps))
+            if writer is None:
+                continue
+            try:
+                stopped = self._render_frames_to(writer, total, fps, width, height,
+                                                 progress)
+            except Exception:
+                stopped = None
+            finished = bool(writer.release())
+            on_card = bool(use_card and VIDEO_GPU_INFO.get("encoder")
+                           and VIDEO_GPU_ON["on"])
+            if stopped is True:
+                self.last_picture_encoder = "graphics card" if on_card else "CPU"
+                return True
+            if stopped is False and finished:
+                self.last_picture_encoder = "graphics card" if on_card else "CPU"
+                return False
+            try:
+                writer.abort()
+            except Exception:
+                pass
+        return None
+
+    def _write_video_one_pass(self, path, width, height, fps, total,
+                              with_audio, progress, options, temp_dir):
+        """Make the final file in one encode pass. None when it cannot run."""
+        if width % 2 or height % 2:
+            return None
+        if not find_ffmpeg():
+            return None
+        audio = self.build_audio(total / float(fps)) if with_audio else None
+        wav = ""
+        if audio is not None:
+            wav = os.path.join(temp_dir, "sound.wav")
+            try:
+                write_wav(wav, audio[0], audio[1], bit_depth=24)
+            except Exception as exc:
+                omp_support.log_error(
+                    "Could not write the sound for the final video file", exc)
+                return None
+        writer = open_final_pipe_writer(path, width, height, fps, options, wav)
+        if writer is None:
+            return None
+        try:
+            stopped = self._render_frames_to(writer, total, fps, width, height,
+                                             progress)
+        except Exception as exc:
+            omp_support.log_error(
+                "One-pass video encode failed; trying the two-pass path", exc)
+            try:
+                writer.abort()
+            except Exception:
+                pass
+            return None
+        if stopped is True:
+            try:
+                writer.abort()
+            except Exception:
+                pass
+            self.last_export_mode = "stopped"
+            return False
+        if writer.release():
+            self.last_export_mode = "one-pass"
+            return True
+        try:
+            writer.abort()
+        except Exception:
+            pass
+        omp_support.log_error(
+            "One-pass video encode made no file; trying the two-pass path")
+        return None
+
+    def write_video(self, path, size, fps, with_audio=True, progress=None,
+                    options=None):
+        """Render every frame to a file. Returns True when the file is written.
+
+        options is the Save As plan: the frames go straight to one ffmpeg
+        process that makes the final file with the chosen picture codec,
+        quality, audio codec, sound rate and loudness, so there is no second
+        full encode. If that pipe cannot run, the two-pass path is used.
+        """
+        path = str(path)
+        width, height = max(16, int(size[0])), max(16, int(size[1]))
+        fps = max(1.0, min(120.0, float(fps)))
+        total = max(1, int(round(self.duration_seconds() * fps)))
+        ext = os.path.splitext(path)[1].lower()
+        temp_dir = tempfile.mkdtemp(prefix="omnipixel_render_")
+        silent = os.path.join(temp_dir, "picture.mp4")
+        self.last_export_mode = "standard"
+        try:
+            if options:
+                made = self._write_video_one_pass(
+                    path, width, height, fps, total, with_audio, progress,
+                    options, temp_dir)
+                if made is not None:
+                    return made
+            quality = 20
+            if options:
+                # A better intermediate keeps a master clean after the last pass.
+                quality = max(10, min(24, int(options.get("crf", 20)) - 2))
+            stopped = self._write_pictures(silent, width, height, fps, total,
+                                           progress, quality)
+            if stopped is None:
+                raise RuntimeError("No video writer answered for this size.")
+            if stopped:
+                return False
+            final = path
+            audio = self.build_audio(total / float(fps)) if with_audio else None
+            wav = ""
+            if audio is not None:
+                wav = os.path.join(temp_dir, "sound.wav")
+                write_wav(wav, audio[0], audio[1], bit_depth=24)
+            if options:
+                if finish_video_file(silent, wav, final, options):
+                    self.last_export_mode = "two-pass"
+                    return True
+                raise RuntimeError(
+                    "The picture was written, but the final file could not be "
+                    "made. Install ffmpeg, or choose H.264 in MP4 and try again.")
+            if audio is not None:
+                if _mux_video_audio(silent, wav, final, ext):
+                    return True
+                raise RuntimeError(
+                    "The picture was written, but the sound could not be added. "
+                    "Choose MP4, or install ffmpeg and try again.")
+            if ext == ".mp4":
+                shutil.copyfile(silent, final)
+                return True
+            ffmpeg = find_ffmpeg()
+            if ffmpeg:
+                cmd = ([ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", silent] + video_encode_args(ffmpeg, 20) + [final])
+                try:
+                    run = subprocess.run(cmd, capture_output=True, text=True,
+                                         timeout=3600)
+                    if run.returncode == 0 and os.path.isfile(final):
+                        return True
+                except Exception:
+                    pass
+            shutil.copyfile(silent, os.path.splitext(final)[0] + ".mp4")
+            return False
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def to_dict(self):
+        return {"format": "omnipixel-video", "version": 1,
+                "width": self.width, "height": self.height, "fps": self.fps,
+                "title": self.title, "music": self.music_path,
+                "music_volume": self.music_volume, "duck": self.duck_music,
+                "genre": self.genre, "cut_guide": self.cut_guide,
+                "image_seconds": self.image_seconds,
+                "default_transition": self.default_transition,
+                "row_names": self.row_names,
+                "mode_checks": self.mode_checks,
+                "caption_style": self.caption_style,
+                "target_seconds": self.target_seconds,
+                "export_options": self.export_options,
+                "overlay_rows": self.overlay_rows,
+                "audio_rows": self.audio_rows,
+                "audio_clips": self.audio_clips,
+                "watermark": self.watermark_text, "logo": self.watermark_logo,
+                "watermark_preset": self.watermark_preset,
+                "media": self.media,
+                "clips": [clip.to_dict() for clip in self.clips],
+                "overlays": [clip.to_dict() for clip in self.overlays],
+                "captions": self.captions}
+
+    def save(self, path):
+        omp_support.atomic_write_text(path, json.dumps(self.to_dict(), indent=2))
+        self.path = path
+        if not self.title or self.title == "Untitled Video":
+            self.title = os.path.splitext(os.path.basename(path))[0]
+        return True
+
+    @classmethod
+    def load(cls, path):
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        project = cls.from_dict(data)
+        if not project.title or project.title == "Untitled Video":
+            project.title = os.path.splitext(os.path.basename(path))[0]
+        return project
+
+    @classmethod
+    def from_dict(cls, data):
+        data = data if isinstance(data, dict) else {}
+        project = cls(data.get("width", 1920), data.get("height", 1080),
+                      data.get("fps", 30.0))
+        project.title = str(data.get("title") or "Untitled Video")
+        project.music_path = str(data.get("music") or "")
+        project.music_volume = int(data.get("music_volume", 25) or 25)
+        project.duck_music = bool(data.get("duck", True))
+        project.genre = str(data.get("genre") or "normal")
+        project.cut_guide = max(0.0, float(data.get("cut_guide", 0.0) or 0.0))
+        project.image_seconds = max(0.5, float(data.get("image_seconds", 4.0) or 4.0))
+        project.default_transition = str(data.get("default_transition") or "none")
+        names = data.get("row_names")
+        project.row_names = ({str(key): str(value)[:8].upper()
+                              for key, value in names.items()
+                              if str(value).strip()}
+                             if isinstance(names, dict) else {})
+        ticks = data.get("mode_checks")
+        project.mode_checks = ({str(key): bool(value)
+                                for key, value in ticks.items()}
+                               if isinstance(ticks, dict) else {})
+        style = str(data.get("caption_style") or "caption")
+        project.caption_style = (style if style in ("caption", "title", "lower")
+                                 else "caption")
+        project.target_seconds = max(0.0, float(data.get("target_seconds", 0.0) or 0.0))
+        saved_options = data.get("export_options")
+        project.export_options = (dict(saved_options)
+                                  if isinstance(saved_options, dict) else {})
+        project.audio_rows = max(1, int(data.get("audio_rows", 1) or 1))
+        project.audio_clips = [dict(item) for item in (data.get("audio_clips") or [])
+                               if isinstance(item, dict) and item.get("path")]
+        for item in project.audio_clips:
+            project.audio_rows = max(project.audio_rows,
+                                     int(item.get("row", 1) or 1) + 1)
+        project.watermark_text = str(data.get("watermark") or "")
+        project.watermark_logo = str(data.get("logo") or "")
+        project.watermark_preset = str(data.get("watermark_preset") or "")
+        project.media = [str(p) for p in (data.get("media") or [])]
+        project.clips = [VideoClip.from_dict(c) for c in data.get("clips", [])
+                         if isinstance(c, dict)]
+        project.overlays = [VideoClip.from_dict(c) for c in data.get("overlays", [])
+                            if isinstance(c, dict)]
+        project.clips.sort(key=lambda c: c.start)
+        project.overlays.sort(key=lambda c: c.start)
+        project.overlay_rows = max([1, int(data.get("overlay_rows", 1) or 1)]
+                                   + [clip.row + 1 for clip in project.overlays])
+        project.captions = [dict(c) for c in data.get("captions", [])
+                            if isinstance(c, dict)]
+        for clip in project.clips + project.overlays:
+            clip.fps = float(clip.fps or project.fps)
+            clip.timeline_fps = float(project.fps)
+        return project
+
+    def close(self):
+        self.sources.close()
+
+
+def _duck_gain(mono, rate, duck_db, threshold=0.02):
+    """A gain curve that lowers music while the main sound is loud."""
+    mono = np.asarray(mono, np.float32).reshape(-1)
+    if not mono.size:
+        return np.ones(0, np.float32)
+    block = max(64, int(rate * 0.02))
+    steps = int(np.ceil(len(mono) / float(block)))
+    env = np.zeros(steps, np.float32)
+    for i in range(steps):
+        part = mono[i * block:(i + 1) * block]
+        env[i] = float(np.max(np.abs(part))) if part.size else 0.0
+    smooth = max(1, int(0.22 / 0.02))
+    kernel = np.ones(smooth, np.float32) / float(smooth)
+    env = np.convolve(env, kernel, mode="same")
+    low = 10.0 ** (float(duck_db) / 20.0)
+    gain = np.where(env > threshold, low, 1.0).astype(np.float32)
+    gain = np.convolve(gain, kernel, mode="same")
+    return np.repeat(gain, block)[:len(mono)]
+
+
+def final_output_args(wav, out_path, options):
+    """ffmpeg output settings for the final file: picture, sound and maps."""
+    opts = dict(options or {})
+    codec = str(opts.get("codec") or "h264")
+    crf = max(0, min(51, int(opts.get("crf", 20))))
+    speed = str(opts.get("speed") or "medium")
+    pix = str(opts.get("pix_fmt") or "yuv420p")
+    ext = os.path.splitext(out_path)[1].lower()
+    has_sound = bool(wav and os.path.isfile(wav))
+    args = []
+    if codec == "h265":
+        args += ["-c:v", "libx265", "-preset", speed, "-crf", str(crf),
+                 "-pix_fmt", pix, "-tag:v", "hvc1"]
+    elif codec == "vp9":
+        args += ["-c:v", "libvpx-vp9", "-crf", str(min(63, crf + 8)),
+                 "-b:v", "0", "-row-mt", "1", "-speed", "4",
+                 "-pix_fmt", pix]
+    elif codec == "av1":
+        args += ["-c:v", "libsvtav1", "-crf", str(min(63, crf)),
+                 "-preset", "8", "-pix_fmt", pix]
+    elif codec == "prores":
+        args += ["-c:v", "prores_ks", "-profile:v", "3",
+                 "-pix_fmt", "yuv422p10le"]
+    elif codec in ("mpeg4", "mjpeg"):
+        args += ["-c:v", ("mpeg4" if codec == "mpeg4" else "mjpeg"),
+                 "-q:v", str(max(2, min(31, int(round((crf - 4) * 1.2)))))]
+    else:
+        args += ["-c:v", "libx264", "-preset", speed, "-crf", str(crf),
+                 "-pix_fmt", pix, "-profile:v", "high", "-level", "4.2"]
+    if opts.get("faststart") and ext in (".mp4", ".mov", ".m4v"):
+        args += ["-movflags", "+faststart"]
+    if has_sound:
+        audio_codec = str(opts.get("audio_codec") or "aac")
+        names = {"aac": "aac", "mp3": "libmp3lame", "opus": "libopus",
+                 "pcm": "pcm_s16le", "flac": "flac", "ac3": "ac3"}
+        encoder = names.get(audio_codec, "aac")
+        rate = max(8000, int(opts.get("audio_rate", 48000) or 48000))
+        channels = 1 if int(opts.get("audio_channels", 2) or 2) == 1 else 2
+        bitrate = max(32, int(opts.get("audio_bitrate", 192) or 192))
+        loudness = opts.get("loudness")
+        if loudness is not None:
+            args += ["-af", "loudnorm=I=%.1f:TP=-1.5:LRA=11" % float(loudness)]
+        args += ["-c:a", encoder, "-ar", str(rate), "-ac", str(channels)]
+        if encoder in ("aac", "libmp3lame", "libopus", "ac3"):
+            args += ["-b:a", "%dk" % bitrate]
+        args += ["-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+    else:
+        args += ["-an"]
+    args += [out_path]
+    return args
+
+
+def open_final_pipe_writer(path, width, height, fps, options, wav=""):
+    """One ffmpeg process that makes the final file straight from frames.
+
+    The frames go in through the pipe and the WAV sound (when there is one)
+    is the second input. There is no silent intermediate and no second encode.
+    """
+    width, height = max(16, int(width)), max(16, int(height))
+    if width % 2 or height % 2:
+        return None
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return None
+    args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{width}x{height}", "-r", f"{max(1.0, float(fps)):.4f}",
+            "-i", "-"]
+    if wav and os.path.isfile(wav):
+        args += ["-i", wav]
+    args += final_output_args(wav, str(path), options)
+    try:
+        process = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        omp_support.log_error("The one-pass ffmpeg writer did not start", exc)
+        return None
+    return PipeVideoWriter(process, str(path))
+
+
+def finish_video_file(silent_video, wav, out_path, options):
+    """Encode the silent picture and the sound into one file, the chosen way.
+
+    options holds: codec, crf, speed, pix_fmt, audio_codec, audio_rate,
+    audio_channels, audio_bitrate, loudness and faststart.
+    """
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or not os.path.isfile(silent_video):
+        return False
+    args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", silent_video]
+    if wav and os.path.isfile(wav):
+        args += ["-i", wav]
+    args += final_output_args(wav, out_path, options)
+    try:
+        run = subprocess.run(args, capture_output=True, text=True, timeout=7200)
+    except Exception:
+        return False
+    return (run.returncode == 0 and os.path.isfile(out_path)
+            and os.path.getsize(out_path) > 0)
+
+
+def _mux_video_audio(silent_video, wav, out_path, ext):
+    """Put a sound file on a silent video. True when ffmpeg did it."""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg or not os.path.isfile(silent_video) or not os.path.isfile(wav):
+        return False
+    kind = ext.lstrip(".")
+    codec = AUDIO_CODECS.get(kind, "aac")
+    attempts = [
+        ["-c:v", "copy", "-c:a", codec],
+    ]
+    card_args = video_encode_args(ffmpeg, 20)
+    if card_args[1] != "libx264" and kind != "webm":
+        attempts.append(card_args + ["-c:a", codec])
+    attempts.append(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium",
+                     "-c:a", codec])
+    if kind in ("webm",):
+        attempts.append(["-c:v", "libvpx-vp9", "-b:v", "4M", "-c:a", "libopus"])
+    for codec_args in attempts:
+        cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+               "-i", silent_video, "-i", wav, "-map", "0:v:0", "-map", "1:a:0",
+               "-shortest"] + codec_args + [out_path]
+        try:
+            run = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        except Exception:
+            continue
+        if (run.returncode == 0 and os.path.isfile(out_path)
+                and os.path.getsize(out_path) > 0):
+            return True
+    return False
+
+
+# The sound of a video file can open in its own tab, next to the video tab.
+VIDEO_SETTINGS_FILE = os.path.join(data_subfolder("config"), "video.json")
+
+
+def load_video_settings():
+    """The video choices the user saved, or an empty dict."""
+    try:
+        with open(VIDEO_SETTINGS_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_video_settings(data):
+    """Write the video choices."""
+    try:
+        omp_support.atomic_json_dump(VIDEO_SETTINGS_FILE, data, indent=1)
+        return True
+    except Exception as exc:
+        omp_support.log_error("Save video settings", exc)
+        return False
+
+
+def linked_audio_choice():
+    """Ask, always or never: what to do with the sound of a new video."""
+    choice = str(load_video_settings().get("linked_audio", "ask"))
+    return choice if choice in ("ask", "always", "never") else "ask"
+
+
+def set_linked_audio_choice(choice):
+    """Save the answer for the sound question."""
+    data = load_video_settings()
+    data["linked_audio"] = choice
+    return save_video_settings(data)
+
+
+def extract_video_sound(video_path):
+    """Write the sound of a video file to a WAV file in the data folder.
+
+    Returns the file path, or an empty text when ffmpeg is missing or the
+    video has no sound track.
+    """
+    video_path = str(video_path or "")
+    if not video_path or not os.path.isfile(video_path):
+        return ""
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        return ""
+    folder = data_subfolder("video sound")
+    stem = safe_file_name(os.path.splitext(os.path.basename(video_path))[0])
+    out = os.path.join(folder, stem + ".wav")
+    try:
+        if (os.path.isfile(out)
+                and os.path.getmtime(out) >= os.path.getmtime(video_path)):
+            return out
+    except OSError:
+        pass
+    audio_filter = "aresample=async=1:first_pts=0"
+    try:
+        timing = probe_video_timing(video_path, ffmpeg)
+    except Exception:
+        timing = {}
+    if timing:
+        video_start = _timing_float(timing.get("video_start"), 0.0)
+        if abs(video_start) > 1e-6:
+            audio_filter = (f"atrim=start={video_start:.6f},"
+                            f"asetpts=PTS-{video_start:.6f}/TB,"
+                            "aresample=async=1:first_pts=0")
+    try:
+        run = subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+             "-i", video_path, "-vn", "-af", audio_filter,
+             "-acodec", "pcm_s16le", "-ar", "48000", out],
+            capture_output=True, text=True, timeout=3600)
+    except Exception:
+        return ""
+    try:
+        if (run.returncode != 0 or not os.path.isfile(out)
+                or os.path.getsize(out) < 1000):
+            if os.path.isfile(out):
+                os.remove(out)
+            return ""
+    except OSError:
+        return ""
+    return out
+
+
+def same_media_path(first, second):
+    """True when two file names point at the same file."""
+    if not first or not second:
+        return False
+    try:
+        return (os.path.normcase(os.path.abspath(str(first)))
+                == os.path.normcase(os.path.abspath(str(second))))
+    except Exception:
+        return str(first) == str(second)
+
+
+def linked_sound_path(video_path):
+    """The WAV file that holds the edited sound of one video."""
+    video_path = str(video_path or "")
+    stem = safe_file_name(os.path.splitext(os.path.basename(video_path))[0])
+    token = hashlib.sha1(os.path.abspath(video_path).lower().encode(
+        "utf-8", "ignore")).hexdigest()[:8]
+    return os.path.normpath(os.path.join(
+        data_subfolder("video sound"),
+        f"{stem or 'video'}_linked_{token}.wav"))
+
+
+class VideoTimelineView(QWidget):
+    """The clip timeline: a video, an audio, an overlay and a text row."""
+
+    seekRequested = pyqtSignal(int)
+    clipSelected = pyqtSignal(str, int)
+    captionActivated = pyqtSignal(int)
+    audioActivated = pyqtSignal(int)
+    timelineChanged = pyqtSignal()
+    X0 = 78
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.project = None
+        self.playhead = 0
+        self._drag = None
+        self._drag_playhead = False
+        self._wave_cache = {}
+        self.view_zoom = 1.0
+        self.view_start = 0.0
+        self.setMinimumHeight(224)
+        self.setMouseTracking(True)
+        self.setToolTip("Click the ruler, or drag the tab at the top of the red "
+                        "line, to move the playhead. Drag a clip to move it. "
+                        "Click the AUDIO row to pick the music. Use the mouse "
+                        "wheel to zoom in and out.")
+
+    def set_project(self, project):
+        self.project = project
+        self.view_zoom = 1.0
+        self.view_start = 0.0
+        self._drag_playhead = False
+        self._update_height()
+        self.update()
+
+    def set_playhead(self, frame):
+        self.playhead = int(frame)
+        self.update()
+
+    KNOB_W = 14.0
+    KNOB_H = 11.0
+
+    def _knob_rect(self):
+        """The tab at the top of the red playhead line that the mouse grabs."""
+        x = float(self._frame_to_x(self.playhead))
+        left = min(max(float(self.X0), x - self.KNOB_W / 2.0),
+                   max(float(self.X0), self.width() - self.KNOB_W))
+        return QRectF(left, 2.0, self.KNOB_W, self.KNOB_H)
+
+    def _on_knob(self, point):
+        """True when the mouse is on the playhead tab at the top."""
+        if self.project is None:
+            return False
+        x = self._frame_to_x(self.playhead)
+        if not (self.X0 - 2 <= x <= self.width() + 2):
+            return False
+        return self._knob_rect().adjusted(-4.0, -2.0, 4.0, 2.0).contains(point)
+
+    def _duration(self):
+        if self.project is None:
+            return 5.0
+        return max(5.0, self.project.duration_seconds())
+
+    MIN_SPAN_SECONDS = 0.25
+
+    def _visible_span(self):
+        """The seconds that fit across the timeline right now."""
+        duration = self._duration()
+        zoom = max(1.0, float(self.view_zoom))
+        return max(self.MIN_SPAN_SECONDS, min(duration, duration / zoom))
+
+    def _clamp_view(self):
+        duration = self._duration()
+        max_zoom = max(1.0, duration / self.MIN_SPAN_SECONDS)
+        self.view_zoom = max(1.0, min(max_zoom, float(self.view_zoom)))
+        room = max(0.0, duration - self._visible_span())
+        self.view_start = max(0.0, min(float(self.view_start), room))
+
+    def zoom_at(self, x, factor):
+        """Zoom in or out and keep the time under the mouse in place."""
+        if self.project is None:
+            return
+        self._clamp_view()
+        width = max(1.0, self.width() - self.X0 - 14)
+        ratio = max(0.0, min(1.0, (float(x) - self.X0) / width))
+        span = self._visible_span()
+        anchor = self.view_start + ratio * span
+        duration = self._duration()
+        wanted = max(self.MIN_SPAN_SECONDS, min(duration, span * float(factor)))
+        self.view_zoom = duration / wanted
+        self.view_start = anchor - ratio * wanted
+        self._clamp_view()
+        self.update()
+
+    def fit_view(self):
+        """Show the whole project again."""
+        self.view_zoom = 1.0
+        self.view_start = 0.0
+        self.update()
+
+    def _scale(self):
+        return max(1.0, (self.width() - self.X0 - 14) / self._visible_span())
+
+    def _time_to_x(self, seconds):
+        offset = max(0.0, float(seconds)) - float(self.view_start)
+        return int(self.X0 + offset * self._scale())
+
+    def _frame_to_x(self, frame):
+        if self.project is None:
+            return self.X0
+        return self._time_to_x(frame / float(self.project.fps))
+
+    def _x_to_frame(self, x):
+        if self.project is None:
+            return 0
+        seconds = max(0.0, float(self.view_start)
+                      + (x - self.X0) / self._scale())
+        return max(0, int(round(seconds * self.project.fps)))
+
+    ROW_TOP = 92
+    ROW_STEP = 40
+    ROW_SPAN = 36
+
+    def _audio_rows(self):
+        """How many audio rows the project shows. There is always one."""
+        return max(1, int(getattr(self.project, "audio_rows", 1) or 1))
+
+    def _pip_rows(self):
+        """How many PIP rows the project shows. There is always one."""
+        return max(1, int(getattr(self.project, "overlay_rows", 1) or 1))
+
+    def _row_keys(self):
+        return (["main"] + ["audio%d" % i for i in range(self._audio_rows())]
+                + ["pip%d" % i for i in range(self._pip_rows())] + ["caption"])
+
+    def _row_label(self, key):
+        if key == "main":
+            return "VIDEO"
+        if key == "caption":
+            return "TEXT"
+        if key.startswith("audio"):
+            index = int(key[5:])
+            names = getattr(self.project, "row_names", None) or {}
+            name = str(names.get(str(index), "") or "").strip().upper()
+            if name:
+                return name
+            number = index + 1
+            return "AUDIO" if number == 1 else "AUDIO %d" % number
+        number = int(key[3:]) + 1
+        return "PIP" if number == 1 else "PIP %d" % number
+
+    def _rows(self):
+        rows = {"ruler": (0, 22), "main": (26, 88)}
+        y = self.ROW_TOP
+        for index in range(self._audio_rows()):
+            rows["audio%d" % index] = (y, y + self.ROW_SPAN)
+            y += self.ROW_STEP
+        for index in range(self._pip_rows()):
+            rows["pip%d" % index] = (y, y + self.ROW_SPAN)
+            y += self.ROW_STEP
+        rows["caption"] = (y, y + self.ROW_SPAN)
+        return rows
+
+    def _update_height(self):
+        """Give the timeline the height of all its rows."""
+        rows = self._rows()
+        self.setMinimumHeight(rows["caption"][1] + 8)
+
+    def _audio_items(self, row):
+        """The sounds on one audio row, as dicts with path, start, end, volume."""
+        project = self.project
+        if project is None:
+            return []
+        if row == 0:
+            path = str(getattr(project, "music_path", "") or "")
+            if not path:
+                return []
+            return [{"path": path, "start": 0.0, "end": None,
+                     "volume": int(getattr(project, "music_volume", 25))}]
+        return [item for item in (getattr(project, "audio_clips", None) or [])
+                if int(item.get("row", 1) or 0) == row]
+
+    def paintEvent(self, event):
+        if self.project is not None:
+            self._clamp_view()
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#141417"))
+        rows = self._rows()
+        painter.setPen(QColor("#3f3f46"))
+        for key in self._row_keys():
+            painter.drawLine(0, rows[key][0] - 2, self.width(), rows[key][0] - 2)
+        painter.setPen(QColor("#a1a1aa"))
+        painter.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        for key in self._row_keys():
+            top, bottom = rows[key]
+            painter.drawText(QRect(4, top, self.X0 - 8, bottom - top),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             self._row_label(key))
+        if self.project is not None:
+            self._paint_target(painter, rows)
+            self._paint_cut_guide(painter, rows)
+            self._paint_ruler(painter, rows)
+            self._paint_audio(painter, rows)
+            self._paint_clips(painter, rows)
+            self._paint_captions(painter, rows)
+            x = self._frame_to_x(self.playhead)
+            painter.setPen(QPen(QColor("#ef4444"), 2))
+            painter.drawLine(x, rows["ruler"][0], x, rows["caption"][1])
+            if self.X0 - 2 <= x <= self.width() + 2:
+                # A small tab at the top of the line: grab it and drag to
+                # move the playhead.
+                knob = self._knob_rect()
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor("#ef4444"))
+                painter.drawRoundedRect(knob, 3, 3)
+                painter.setPen(QPen(QColor("#ffffff"), 1))
+                painter.drawLine(QPointF(knob.left() + 5, knob.top() + 3),
+                                 QPointF(knob.left() + 5, knob.bottom() - 3))
+                painter.drawLine(QPointF(knob.left() + 9, knob.top() + 3),
+                                 QPointF(knob.left() + 9, knob.bottom() - 3))
+        painter.end()
+
+    def _paint_ruler(self, painter, rows):
+        span = self._visible_span()
+        start = float(self.view_start)
+        end = start + span
+        step = 1.0
+        for candidate in (0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60,
+                          120, 300):
+            step = candidate
+            if span / candidate <= 12:
+                break
+        painter.setPen(QColor("#52525b"))
+        painter.setFont(QFont("Segoe UI", 7))
+        t = int(start / step) * step
+        while t <= end + 0.01:
+            x = self._time_to_x(t)
+            if self.X0 - 1 <= x <= self.width():
+                painter.drawLine(x, rows["ruler"][1] - 6, x, rows["ruler"][1])
+                if step >= 1:
+                    text = f"{int(t // 60)}:{int(t % 60):02d}"
+                else:
+                    places = 1 if step >= 0.1 else 2
+                    text = f"{int(t // 60)}:{t % 60:0{places + 3}.{places}f}"
+                painter.drawText(x + 2, rows["ruler"][1] - 7, text)
+            t += step
+
+    def _paint_target(self, painter, rows):
+        """Draw the target length of the mode as one amber line."""
+        if self.project is None:
+            return
+        target = float(getattr(self.project, "target_seconds", 0.0) or 0.0)
+        if target <= 0.1 or target > self._duration() + 0.01:
+            return
+        x = self._time_to_x(target)
+        painter.setPen(QPen(QColor("#f59e0b"), 2, Qt.PenStyle.DashLine))
+        painter.drawLine(x, rows["ruler"][1], x, rows["caption"][1])
+        painter.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        text = "TARGET %.0f s" % target
+        painter.drawText(min(x + 3, max(0, self.width() - 78)),
+                         rows["main"][0] - 4, text)
+
+    def _paint_cut_guide(self, painter, rows):
+        """Draw a dashed line at each cut the workstation mode asks for."""
+        if self.project is None:
+            return
+        step = float(getattr(self.project, "cut_guide", 0.0) or 0.0)
+        if step <= 0.05:
+            return
+        painter.setPen(QPen(QColor("#3f3f46"), 1, Qt.PenStyle.DashLine))
+        start = float(self.view_start)
+        end = start + self._visible_span()
+        mark = max(step, int(start / step) * step)
+        while mark <= end + 0.01:
+            x = self._time_to_x(mark)
+            if self.X0 - 1 <= x <= self.width():
+                painter.drawLine(x, rows["main"][0], x, rows["caption"][1])
+            mark += step
+
+    def _paint_clips(self, painter, rows):
+        if self.project is None:
+            return
+        for index, clip in enumerate(self.project.clips):
+            self._paint_clip_box(painter, rows["main"], clip, "main", index,
+                                 QColor("#2563eb"))
+        for index, clip in enumerate(self.project.overlays):
+            row = min(max(0, int(getattr(clip, "row", 0) or 0)), self._pip_rows() - 1)
+            self._paint_clip_box(painter, rows["pip%d" % row], clip, "overlay",
+                                 index, QColor("#7c3aed"))
+
+    def _paint_clip_box(self, painter, span, clip, track, index, colour):
+        """Draw one clip in one row."""
+        top, bottom = span
+        left = self._frame_to_x(clip.start)
+        right = self._frame_to_x(clip.end_frame())
+        if right - left < 4:
+            right = left + 4
+        box = QRectF(left, top + 3, right - left, bottom - top - 6)
+        selected = self.project.selected == (track, index)
+        fill = colour.lighter(128) if selected else QColor(colour)
+        painter.setBrush(fill)
+        painter.setPen(QPen(QColor("#ffffff") if selected
+                            else QColor("#1e3a8a"), 2 if selected else 1))
+        painter.drawRoundedRect(box, 3, 3)
+        painter.setPen(QColor("#ffffff"))
+        painter.setFont(QFont("Segoe UI", 8))
+        metrics = QFontMetrics(painter.font())
+        label = metrics.elidedText(clip.label, Qt.TextElideMode.ElideRight,
+                                   max(8, int(box.width()) - 8))
+        painter.drawText(box.adjusted(4, 0, -4, 0),
+                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         label)
+        if clip.transition in ("fade", "dissolve") and box.width() > 20:
+            painter.setBrush(QColor("#fbbf24"))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawPolygon(QPolygonF([QPointF(left + 3, top + 4),
+                                           QPointF(left + 14, top + 4),
+                                           QPointF(left + 3, top + 17)]))
+
+    WAVE_COLUMNS = 1200
+
+    def _wave_peaks(self, path):
+        """The low and high sample of each column of a sound, kept until it changes."""
+        path = str(path or "")
+        if not path or not os.path.isfile(path):
+            return None
+        try:
+            stat = os.stat(path)
+            key = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return None
+        hit = self._wave_cache.get(path)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        result = None
+        try:
+            data, rate = read_any_audio(path)
+            data = np.asarray(data, dtype=np.float32)
+            if data.ndim == 1:
+                data = data[:, None]
+            if data.size and int(rate or 0) > 0:
+                mono = data.mean(axis=1)
+                top = float(np.max(np.abs(mono)))
+                if top > 1e-9:
+                    mono = mono / top
+                total = int(mono.size)
+                columns = max(1, min(self.WAVE_COLUMNS, total))
+                block = max(1, int(np.ceil(total / float(columns))))
+                starts = np.arange(0, total, block, dtype=np.int64)
+                low = np.minimum.reduceat(mono, starts)
+                high = np.maximum.reduceat(mono, starts)
+                result = (low, high, total / float(rate))
+        except Exception:
+            result = None
+        self._wave_cache[path] = (key, result)
+        return result
+
+    def _paint_wave(self, painter, box, item, row):
+        """Draw the sound of one audio clip inside its box."""
+        peaks = self._wave_peaks(item.get("path"))
+        if peaks is None:
+            return
+        low, high, source_seconds = peaks
+        if source_seconds <= 0.001 or not len(low):
+            return
+        inner = box.adjusted(2.0, 2.0, -2.0, -2.0)
+        if inner.width() <= 2 or inner.height() <= 2:
+            return
+        start = max(0.0, float(item.get("start", 0.0) or 0.0))
+        end = item.get("end")
+        span = max(0.05, (float(end) - start) if end else (self._duration() - start))
+        loops = row == 0
+        middle = inner.center().y()
+        half = inner.height() / 2.0
+        count = len(low)
+        left = inner.left()
+        width = max(1.0, inner.width())
+        lines = []
+        first_x = max(int(left), self.X0)
+        last_x = min(int(inner.right()), self.width())
+        for x in range(first_x, last_x + 1, 2):
+            phase = (x - left) / width * span
+            if loops:
+                phase = phase % source_seconds
+            if phase > source_seconds:
+                continue
+            index = min(count - 1, int(phase / source_seconds * count))
+            lines.append(QPointF(x, middle - float(high[index]) * half))
+            lines.append(QPointF(x, middle - float(low[index]) * half))
+        if lines:
+            painter.drawLines(lines)
+
+    def _paint_audio(self, painter, rows):
+        """Draw the music bed and the sound clips on the audio rows."""
+        if self.project is None:
+            return
+        painter.setFont(QFont("Segoe UI", 8))
+        for row in range(self._audio_rows()):
+            top, bottom = rows["audio%d" % row]
+            items = self._audio_items(row)
+            if not items:
+                painter.setPen(QColor("#52525b"))
+                hint = ("  Click to pick the music bed" if row == 0
+                        else "  Click to add a sound")
+                painter.drawText(
+                    QRect(self.X0, top, max(20, self.width() - self.X0 - 14),
+                          bottom - top),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    hint)
+                continue
+            for item in items:
+                left = self._time_to_x(float(item.get("start", 0.0) or 0.0))
+                end = item.get("end")
+                right = self._time_to_x(float(end) if end else self._duration())
+                box = QRectF(left, top + 3, max(8, right - left), bottom - top - 6)
+                linked = bool(item.get("linked_video"))
+                painter.setBrush(QColor("#0369a1" if linked else "#15803d"))
+                painter.setPen(QPen(QColor("#0c4a6e" if linked else "#14532d"), 1))
+                painter.drawRoundedRect(box, 3, 3)
+                painter.save()
+                painter.setClipRect(box.adjusted(1.0, 1.0, -1.0, -1.0))
+                painter.setPen(QPen(QColor("#7dd3fc" if linked else "#86efac"), 1))
+                self._paint_wave(painter, box, item, row)
+                painter.restore()
+                painter.setPen(QColor("#dcfce7"))
+                metrics = QFontMetrics(painter.font())
+                name = os.path.basename(str(item.get("path") or ""))
+                label = (("LINKED  " + name) if linked else name) + "  %d%%" % (
+                    int(item.get("volume", 100)))
+                text = metrics.elidedText(label, Qt.TextElideMode.ElideRight,
+                                          max(8, int(box.width()) - 8))
+                painter.drawText(box.adjusted(4, 0, -4, 0),
+                                 Qt.AlignmentFlag.AlignLeft |
+                                 Qt.AlignmentFlag.AlignVCenter, text)
+
+    def _paint_captions(self, painter, rows):
+        if self.project is None:
+            return
+        top, bottom = rows["caption"]
+        painter.setFont(QFont("Segoe UI", 8))
+        for cap in self.project.captions:
+            left = self._time_to_x(float(cap.get("start", 0)))
+            right = self._time_to_x(float(cap.get("end", 0)))
+            if right - left < 6:
+                right = left + 6
+            box = QRectF(left, top + 3, right - left, bottom - top - 6)
+            painter.setBrush(QColor("#0f766e"))
+            painter.setPen(QPen(QColor("#134e4a"), 1))
+            painter.drawRoundedRect(box, 3, 3)
+            painter.setPen(QColor("#ecfeff"))
+            metrics = QFontMetrics(painter.font())
+            text = metrics.elidedText(str(cap.get("text", "")), Qt.TextElideMode.ElideRight,
+                                      max(8, int(box.width()) - 8))
+            painter.drawText(box.adjusted(4, 0, -4, 0),
+                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             text)
+
+    def _clip_spans(self, x, clip):
+        """True when a click at x lands on this clip."""
+        left = self._frame_to_x(clip.start)
+        right = self._frame_to_x(clip.end_frame())
+        return left - 2 <= x <= right + 2
+
+    def _pip_row_at(self, y):
+        """The PIP row under a y position, or -1."""
+        rows = self._rows()
+        for row in range(self._pip_rows()):
+            top, bottom = rows["pip%d" % row]
+            if top <= y <= bottom:
+                return row
+        return -1
+
+    def _hit_clip(self, x, y):
+        if self.project is None:
+            return None
+        rows = self._rows()
+        pip_row = self._pip_row_at(y)
+        if pip_row >= 0:
+            for index, clip in enumerate(self.project.overlays):
+                row = min(max(0, int(getattr(clip, "row", 0) or 0)),
+                          self._pip_rows() - 1)
+                if row == pip_row and self._clip_spans(x, clip):
+                    return "overlay", index, clip
+        top, bottom = rows["main"]
+        if top <= y <= bottom:
+            for index, clip in enumerate(self.project.clips):
+                if self._clip_spans(x, clip):
+                    return "main", index, clip
+        return None
+
+    def _hit_caption(self, x, y):
+        if self.project is None:
+            return -1
+        top, bottom = self._rows()["caption"]
+        if not (top <= y <= bottom):
+            return -1
+        for index, cap in enumerate(self.project.captions):
+            left = self._time_to_x(float(cap.get("start", 0)))
+            right = self._time_to_x(float(cap.get("end", 0)))
+            if left - 2 <= x <= right + 2:
+                return index
+        return -1
+
+    def wheelEvent(self, event):
+        if self.project is None:
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        self.zoom_at(event.position().x(), 1 / 1.25 if delta > 0 else 1.25)
+        event.accept()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = event.position().toPoint()
+        if self._on_knob(event.position()):
+            self._drag_playhead = True
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+            self.seekRequested.emit(self._x_to_frame(pos.x()))
+            return
+        if pos.y() < self._rows()["ruler"][1]:
+            self.seekRequested.emit(self._x_to_frame(pos.x()))
+            return
+        rows = self._rows()
+        for row in range(self._audio_rows()):
+            top, bottom = rows["audio%d" % row]
+            if top <= pos.y() <= bottom:
+                self.seekRequested.emit(self._x_to_frame(pos.x()))
+                self.audioActivated.emit(row)
+                return
+        cap = self._hit_caption(pos.x(), pos.y())
+        if cap >= 0:
+            self.captionActivated.emit(cap)
+            return
+        hit = self._hit_clip(pos.x(), pos.y())
+        if hit is None:
+            self.seekRequested.emit(self._x_to_frame(pos.x()))
+            return
+        track, index, clip = hit
+        self.project.selected = (track, index)
+        self.clipSelected.emit(track, index)
+        self._drag = {"track": track, "clip": clip,
+                      "offset": self._x_to_frame(pos.x()) - clip.start,
+                      "start": clip.start, "moved": False}
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.project is None:
+            return
+        pos = event.position().toPoint()
+        if self._drag_playhead:
+            self.seekRequested.emit(self._x_to_frame(pos.x()))
+            return
+        if self._drag is None:
+            self.setCursor(Qt.CursorShape.SizeHorCursor
+                           if self._on_knob(event.position())
+                           else Qt.CursorShape.ArrowCursor)
+            return
+        wanted = max(0, self._x_to_frame(pos.x()) - int(self._drag["offset"]))
+        clip = self._drag["clip"]
+        if wanted != clip.start:
+            clip.start = wanted
+            self._drag["moved"] = True
+            self.timelineChanged.emit()
+            self.update()
+        if self._drag["track"] == "overlay":
+            row = self._pip_row_at(pos.y())
+            if row >= 0 and int(getattr(clip, "row", 0) or 0) != row:
+                clip.row = row
+                self._drag["moved"] = True
+                self.timelineChanged.emit()
+                self.update()
+
+    def mouseReleaseEvent(self, event):
+        if self._drag_playhead:
+            self._drag_playhead = False
+            self.seekRequested.emit(self._x_to_frame(event.position().x()))
+            self.setCursor(Qt.CursorShape.SizeHorCursor
+                           if self._on_knob(event.position())
+                           else Qt.CursorShape.ArrowCursor)
+            self.update()
+            return
+        if self._drag is None:
+            return
+        drag = self._drag
+        self._drag = None
+        track = drag["track"]
+        target = self.project.overlays if track == "overlay" else self.project.clips
+        clip = drag["clip"]
+        if drag["moved"]:
+            target.sort(key=lambda c: c.start)
+            index = target.index(clip) if clip in target else -1
+            self.project.selected = (track, index)
+            self.project.touch()
+            self.clipSelected.emit(track, index)
+            self.timelineChanged.emit()
+        self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            cap = self._hit_caption(event.position().x(), event.position().y())
+            if cap >= 0:
+                self.captionActivated.emit(cap)
+            else:
+                self.seekRequested.emit(self._x_to_frame(event.position().x()))
+
+
+class CaptionDialog(QDialog):
+    """Add or change one caption, title or lower third, with its look."""
+
+    def __init__(self, caption=None, start=0.0, end=2.5, parent=None,
+                 style=None):
+        super().__init__(parent)
+        self.setWindowTitle("Text" if caption is None else "Edit Text")
+        self.setMinimumWidth(800)
+        data = dict(caption or {})
+        if style and not data.get("style"):
+            data["style"] = style
+        style = str(data.get("style", "caption"))
+        style = style if style in ("caption", "title", "lower") else "caption"
+        self._look = caption_defaults(style)
+        self._look.update(clean_caption_look(data))
+        self._text_color = color_to_hex(self._look.get("text_color"), "#ffffff")
+        self._box_color = color_to_hex(self._look.get("box_color"), "#000000")
+        self._loading = True
+        layout = QVBoxLayout(self)
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        self.edit_text = QPlainTextEdit(str(data.get("text", "")))
+        self.edit_text.setPlaceholderText("Type the words to show. Enter starts a new line.")
+        self.edit_text.setFixedHeight(64)
+        left.addWidget(self.edit_text)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+        self.combo_style = QComboBox()
+        for label, key in (("Caption (bottom band)", "caption"),
+                           ("Title (centre)", "title"),
+                           ("Lower third", "lower")):
+            self.combo_style.addItem(label, key)
+        self.combo_style.setCurrentIndex(max(0, self.combo_style.findData(style)))
+        self.combo_style.setToolTip("A style brings its normal look. Change any row after that.")
+        self._field(grid, 0, 0, "Style", self.combo_style)
+        self.combo_background = QComboBox()
+        for label, key in CAPTION_BACKGROUNDS:
+            self.combo_background.addItem(label, key)
+        self.combo_background.setCurrentIndex(max(
+            0, self.combo_background.findData(self._look["background"])))
+        self.combo_background.setToolTip(
+            "Transparent keeps the picture clear behind the words. A box, a solid "
+            "colour or a blurred bar helps the words stand out.")
+        self._field(grid, 0, 1, "Background", self.combo_background)
+        self.btn_text_color = QPushButton("")
+        self.btn_text_color.setToolTip("Pick the colour of the letters")
+        self.btn_text_color.clicked.connect(lambda: self._pick_color("text_color"))
+        self._field(grid, 1, 0, "Text colour", self.btn_text_color)
+        self.btn_box_color = QPushButton("")
+        self.btn_box_color.setToolTip("Pick the colour of the box behind the words")
+        self.btn_box_color.clicked.connect(lambda: self._pick_color("box_color"))
+        self._field(grid, 1, 1, "Box colour", self.btn_box_color)
+        self.spin_opacity = QSpinBox()
+        self.spin_opacity.setRange(0, 100)
+        self.spin_opacity.setSuffix(" %")
+        self.spin_opacity.setValue(int(self._look["box_opacity"]))
+        self.spin_opacity.setToolTip("How strong the box is. 0 % is the same as no box.")
+        self._field(grid, 2, 0, "Box strength", self.spin_opacity)
+        self.spin_outline = QSpinBox()
+        self.spin_outline.setRange(0, 14)
+        self.spin_outline.setSuffix(" px")
+        self.spin_outline.setValue(int(self._look["outline"]))
+        self.spin_outline.setToolTip("A dark edge around each letter helps on a bright picture.")
+        self._field(grid, 2, 1, "Outline", self.spin_outline)
+        self.combo_align = QComboBox()
+        for label, key in CAPTION_ALIGNS:
+            self.combo_align.addItem(label, key)
+        self.combo_align.setCurrentIndex(max(0, self.combo_align.findData(
+            self._look["align"])))
+        self._field(grid, 3, 0, "Align", self.combo_align)
+        self.combo_place = QComboBox()
+        for label, key in CAPTION_PLACES:
+            self.combo_place.addItem(label, key)
+        self.combo_place.setCurrentIndex(max(0, self.combo_place.findData(
+            self._look["place"])))
+        self._field(grid, 3, 1, "Place", self.combo_place)
+        self.spin_size = QSpinBox()
+        self.spin_size.setRange(40, 200)
+        self.spin_size.setSuffix(" %")
+        self.spin_size.setValue(int(data.get("size", 100)))
+        self._field(grid, 4, 0, "Size", self.spin_size)
+        self.spin_width = QSpinBox()
+        self.spin_width.setRange(20, 100)
+        self.spin_width.setSuffix(" %")
+        self.spin_width.setValue(int(self._look["width"]))
+        self.spin_width.setToolTip("How much of the picture the words may use before they wrap.")
+        self._field(grid, 4, 1, "Width", self.spin_width)
+        self.spin_start = QDoubleSpinBox()
+        self.spin_start.setRange(0.0, 86400.0)
+        self.spin_start.setDecimals(2)
+        self.spin_start.setSuffix(" s")
+        self.spin_start.setValue(float(data.get("start", start)))
+        self._field(grid, 5, 0, "Starts", self.spin_start)
+        self.spin_end = QDoubleSpinBox()
+        self.spin_end.setRange(0.1, 86400.0)
+        self.spin_end.setDecimals(2)
+        self.spin_end.setSuffix(" s")
+        self.spin_end.setValue(float(data.get("end", end)))
+        self._field(grid, 5, 1, "Ends", self.spin_end)
+        left.addLayout(grid)
+        checks = QHBoxLayout()
+        self.check_bold = QCheckBox("Bold")
+        self.check_shadow = QCheckBox("Shadow")
+        self.check_uppercase = QCheckBox("CAPITALS")
+        self.check_square = QCheckBox("Square corners")
+        self.check_rule = QCheckBox("Accent line")
+        self.check_rule.setToolTip("A short colour line next to the words")
+        for check, key in ((self.check_bold, "bold"), (self.check_shadow, "shadow"),
+                           (self.check_uppercase, "uppercase"),
+                           (self.check_square, "square"), (self.check_rule, "rule")):
+            check.setChecked(bool(self._look[key]))
+            checks.addWidget(check)
+        checks.addStretch(1)
+        left.addLayout(checks)
+        body.addLayout(left, 1)
+        right = QVBoxLayout()
+        right.setSpacing(6)
+        self.lbl_preview = QLabel("Preview")
+        self.lbl_preview.setFixedSize(360, 203)
+        self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview.setStyleSheet("background: #101014; border: 1px solid #3f3f46;"
+                                       "border-radius: 4px; color: #71717a;")
+        right.addWidget(self.lbl_preview)
+        note = QLabel("The preview uses a sample picture. The words sit the same way "
+                      "on your video.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        right.addWidget(note)
+        right.addStretch(1)
+        body.addLayout(right)
+        layout.addLayout(body)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._sync_colors()
+        for combo in (self.combo_background, self.combo_align, self.combo_place):
+            combo.currentIndexChanged.connect(self._preview_update)
+        for spin in (self.spin_opacity, self.spin_outline, self.spin_size,
+                     self.spin_width):
+            spin.valueChanged.connect(self._preview_update)
+        for check in (self.check_bold, self.check_shadow, self.check_uppercase,
+                      self.check_square, self.check_rule):
+            check.toggled.connect(self._preview_update)
+        self.edit_text.textChanged.connect(self._preview_update)
+        self.combo_style.currentIndexChanged.connect(self._style_changed)
+        self._loading = False
+        self._preview_update()
+
+    def _field(self, grid, row, column, text, widget):
+        label = QLabel(text)
+        label.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        grid.addWidget(label, row, column * 2)
+        grid.addWidget(widget, row, column * 2 + 1)
+
+    def _style_changed(self, *_args):
+        """A new style brings its own normal look."""
+        if self._loading:
+            return
+        style = self.combo_style.currentData() or "caption"
+        self._look = caption_defaults(style)
+        self.combo_background.setCurrentIndex(max(
+            0, self.combo_background.findData(self._look["background"])))
+        self.combo_align.setCurrentIndex(max(
+            0, self.combo_align.findData(self._look["align"])))
+        self.combo_place.setCurrentIndex(max(
+            0, self.combo_place.findData(self._look["place"])))
+        self._text_color = color_to_hex(self._look["text_color"])
+        self._box_color = color_to_hex(self._look["box_color"])
+        self.spin_opacity.setValue(int(self._look["box_opacity"]))
+        self.spin_outline.setValue(int(self._look["outline"]))
+        self.spin_width.setValue(int(self._look["width"]))
+        for check, key in ((self.check_bold, "bold"), (self.check_shadow, "shadow"),
+                           (self.check_uppercase, "uppercase"),
+                           (self.check_square, "square"), (self.check_rule, "rule")):
+            check.setChecked(bool(self._look[key]))
+        self._sync_colors()
+        self._preview_update()
+
+    def _pick_color(self, which):
+        current = self._text_color if which == "text_color" else self._box_color
+        chosen = QColorDialog.getColor(QColor(current), self, "Pick a colour")
+        if not chosen.isValid():
+            return
+        if which == "text_color":
+            self._text_color = chosen.name()
+        else:
+            self._box_color = chosen.name()
+        self._sync_colors()
+        self._preview_update()
+
+    def _sync_colors(self):
+        for button, value in ((self.btn_text_color, self._text_color),
+                              (self.btn_box_color, self._box_color)):
+            red, green, blue = color_from_text(value)
+            bright = (red * 299 + green * 587 + blue * 114) / 1000.0
+            readable = "#111111" if bright > 140 else "#fafafa"
+            button.setText(value.upper())
+            button.setStyleSheet(
+                f"background: {value}; color: {readable}; border: 1px solid #52525b;"
+                f"border-radius: 4px; padding: 4px;")
+
+    def _sample_frame(self):
+        """A small picture with light and dark parts, to judge the words on."""
+        height, width = 360, 640
+        vertical = np.linspace(28, 118, height, dtype=np.float32)[:, None, None]
+        frame = np.repeat(np.repeat(vertical, width, axis=1), 3, axis=2)
+        frame = frame + np.array([14, 28, 58], np.float32)
+        band = np.linspace(-22, 30, width, dtype=np.float32)[None, :, None]
+        return np.clip(frame + band, 0, 255).astype(np.uint8)
+
+    def _preview_update(self, *_args):
+        if self._loading or not hasattr(self, "lbl_preview"):
+            return
+        text = self.edit_text.toPlainText().strip() or "Your words look like this"
+        style = self.combo_style.currentData() or "caption"
+        try:
+            frame = draw_text_block(self._sample_frame(), text, style,
+                                    (37, 99, 235), None,
+                                    self.spin_size.value() / 100.0, self.values())
+            pixmap = rgb_to_qpixmap(frame).scaled(
+                360, 203, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation)
+            self.lbl_preview.setPixmap(pixmap)
+        except Exception as exc:
+            self.lbl_preview.setText(f"The preview is not ready: {exc}")
+
+    def values(self):
+        return {"text": self.edit_text.toPlainText().strip(),
+                "start": float(self.spin_start.value()),
+                "end": max(self.spin_start.value() + 0.2, self.spin_end.value()),
+                "style": self.combo_style.currentData() or "caption",
+                "size": int(self.spin_size.value()),
+                "background": self.combo_background.currentData() or "box",
+                "text_color": self._text_color,
+                "box_color": self._box_color,
+                "box_opacity": int(self.spin_opacity.value()),
+                "align": self.combo_align.currentData() or "center",
+                "place": self.combo_place.currentData() or "bottom",
+                "outline": int(self.spin_outline.value()),
+                "shadow": bool(self.check_shadow.isChecked()),
+                "bold": bool(self.check_bold.isChecked()),
+                "uppercase": bool(self.check_uppercase.isChecked()),
+                "square": bool(self.check_square.isChecked()),
+                "rule": bool(self.check_rule.isChecked()),
+                "width": int(self.spin_width.value())}
+
+
+class VideoExportDialog(QDialog):
+    """Pick a size and a file for the finished video."""
+
+    def __init__(self, project, parent=None):
+        super().__init__(parent)
+        self.project = project
+        self.setWindowTitle("Export Video")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.combo_preset = QComboBox()
+        for label, w, h in VIDEO_PRESETS:
+            self.combo_preset.addItem(label, (w, h))
+        form.addRow("Size:", self.combo_preset)
+        self.spin_fps = QDoubleSpinBox()
+        self.spin_fps.setRange(1.0, 120.0)
+        self.spin_fps.setDecimals(2)
+        self.spin_fps.setValue(min(120.0, max(1.0, project.fps)))
+        self.spin_fps.setSuffix(" fps")
+        form.addRow("Frame rate:", self.spin_fps)
+        path_row = QHBoxLayout()
+        default_name = (project.title or "video").replace("/", "_").replace("\\", "_")
+        self.edit_path = QLineEdit(os.path.join(data_subfolder("exports"), default_name + ".mp4"))
+        btn_browse = QPushButton("Browse...")
+        btn_browse.clicked.connect(self._browse)
+        path_row.addWidget(self.edit_path, 1)
+        path_row.addWidget(btn_browse)
+        form.addRow("File:", path_row)
+        self.check_audio = QCheckBox("Put the sound of the clips and the music in the file")
+        self.check_audio.setChecked(True)
+        form.addRow("", self.check_audio)
+        self.check_variants = QCheckBox("Also write 9:16 and 1:1 copies next to it")
+        form.addRow("", self.check_variants)
+        layout.addLayout(form)
+        note = QLabel("MP4 is safest. A long video takes time; the bar shows the work.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Write the Video", self.edit_path.text(),
+            "MP4 video (*.mp4);;MOV video (*.mov);;MKV video (*.mkv);;"
+            "WebM video (*.webm);;AVI video (*.avi);;All Files (*)")
+        if path:
+            self.edit_path.setText(path)
+
+    def values(self):
+        w, h = self.combo_preset.currentData() or (0, 0)
+        if not w or not h:
+            w, h = self.project.width, self.project.height
+        path = self.edit_path.text().strip()
+        if path and not os.path.splitext(path)[1]:
+            path += ".mp4"
+        return int(w), int(h), float(self.spin_fps.value()), path, \
+            bool(self.check_audio.isChecked()), bool(self.check_variants.isChecked())
+
+
+class PublishDialog(QDialog):
+    """Export for a platform, then open its upload page."""
+
+    def __init__(self, project, parent=None):
+        super().__init__(parent)
+        self.project = project
+        self.setWindowTitle("Publish")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.combo_platform = QComboBox()
+        for name in PLATFORM_PRESETS:
+            self.combo_platform.addItem(name)
+        form.addRow("Platform:", self.combo_platform)
+        self.lbl_spec = QLabel("")
+        self.lbl_spec.setWordWrap(True)
+        self.lbl_spec.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        form.addRow("Spec:", self.lbl_spec)
+        self.check_audio = QCheckBox("Include sound")
+        self.check_audio.setChecked(True)
+        form.addRow("", self.check_audio)
+        layout.addLayout(form)
+        note = QLabel("This window writes the file and opens the upload page in your "
+                      "browser. Choose the file there. OmniPixel does not sign in to "
+                      "your account and does not upload for you.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(note)
+        self.lbl_file = QLabel("")
+        self.lbl_file.setStyleSheet("color: #d4d4d8;")
+        layout.addWidget(self.lbl_file)
+        self.combo_platform.currentTextChanged.connect(self._update_name)
+        self._update_name()
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Export and Open Upload")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _update_name(self, *_args):
+        name = self.combo_platform.currentText()
+        row = PLATFORM_PRESETS.get(name, (1920, 1080, name, ""))
+        w, h = int(row[0]), int(row[1])
+        self.lbl_spec.setText(row[3])
+        base = (self.project.title or "video").replace(" ", "_")
+        self.lbl_file.setText(f"Will write {base}_{name.replace(' ', '_')}_{w}x{h}.mp4")
+
+    def values(self):
+        name = self.combo_platform.currentText()
+        row = PLATFORM_PRESETS.get(name, (1920, 1080, name, ""))
+        w, h = int(row[0]), int(row[1])
+        folder = QFileDialog.getExistingDirectory(self, "Where to put the file",
+                                                  data_subfolder("exports"))
+        if not folder:
+            return None
+        base = (self.project.title or "video").replace(" ", "_").replace("/", "_")
+        path = os.path.join(folder, f"{base}_{name.replace(' ', '_')}_{w}x{h}.mp4")
+        return name, path, int(w), int(h), bool(self.check_audio.isChecked())
+
+
+class VideoSaveAsDialog(QDialog):
+    """Save the video as any file type, size, quality and sound."""
+
+    def __init__(self, project, parent=None):
+        super().__init__(parent)
+        self.project = project
+        self.setWindowTitle("Save the Video As")
+        self.setMinimumWidth(660)
+        layout = QVBoxLayout(self)
+
+        file_box = QGroupBox("FILE")
+        file_form = QFormLayout(file_box)
+        self.combo_container = QComboBox()
+        for label, ext in VIDEO_SAVE_CONTAINERS:
+            self.combo_container.addItem(label, ext)
+        file_form.addRow("File type:", self.combo_container)
+        self.combo_codec = QComboBox()
+        self.combo_codec.setToolTip("The picture codec. H.264 plays on every "
+                                   "platform; H.265 and AV1 make a smaller file.")
+        file_form.addRow("Picture codec:", self.combo_codec)
+        self.combo_quality = QComboBox()
+        for label, crf, speed in VIDEO_SAVE_QUALITY:
+            self.combo_quality.addItem(label, (crf, speed))
+        self.combo_quality.setCurrentIndex(2)
+        self.combo_quality.setToolTip("A better picture makes a larger file.")
+        file_form.addRow("Quality:", self.combo_quality)
+        layout.addWidget(file_box)
+
+        size_box = QGroupBox("SIZE AND RATIO")
+        size_form = QFormLayout(size_box)
+        self.combo_size = QComboBox()
+        for label, w, h, ratio, note in VIDEO_SAVE_SIZES:
+            self.combo_size.addItem(label, (w, h, ratio, note))
+        self.combo_size.addItem("Custom size  -  type your own numbers", None)
+        size_form.addRow("Size preset:", self.combo_size)
+        numbers = QHBoxLayout()
+        self.spin_width = QSpinBox()
+        self.spin_width.setRange(16, 7680)
+        self.spin_width.setSingleStep(2)
+        self.spin_width.setSuffix(" px")
+        self.spin_height = QSpinBox()
+        self.spin_height.setRange(16, 4320)
+        self.spin_height.setSingleStep(2)
+        self.spin_height.setSuffix(" px")
+        numbers.addWidget(self.spin_width)
+        numbers.addWidget(QLabel("x"))
+        numbers.addWidget(self.spin_height)
+        numbers.addStretch(1)
+        size_form.addRow("Width and height:", numbers)
+        self.combo_ratio = QComboBox()
+        for label, ratio in VIDEO_SAVE_RATIOS:
+            self.combo_ratio.addItem(label, ratio)
+        self.combo_ratio.setToolTip("Pick a ratio and the height follows the "
+                                    "width.")
+        size_form.addRow("Ratio:", self.combo_ratio)
+        self.combo_scale = QComboBox()
+        for label, scale in VIDEO_SAVE_SCALES:
+            self.combo_scale.addItem(label, scale)
+        self.combo_scale.setCurrentIndex(1)
+        self.combo_scale.setToolTip("Pixel scale: 2x doubles the pixels of the "
+                                    "size above.")
+        size_form.addRow("Pixel scale:", self.combo_scale)
+        self.lbl_size = QLabel("")
+        self.lbl_size.setWordWrap(True)
+        self.lbl_size.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        size_form.addRow("", self.lbl_size)
+        layout.addWidget(size_box)
+
+        sound_box = QGroupBox("PICTURE RATE AND SOUND")
+        sound_form = QFormLayout(sound_box)
+        self.combo_fps = QComboBox()
+        for label, value in (("Project rate (%.2f fps)" % project.fps, None),
+                             ("23.976 fps  -  film", 23.976),
+                             ("24 fps  -  cinema", 24.0),
+                             ("25 fps  -  TV in Europe", 25.0),
+                             ("29.97 fps  -  TV in the US", 29.97),
+                             ("30 fps  -  the web", 30.0),
+                             ("50 fps  -  smooth motion", 50.0),
+                             ("59.94 fps  -  TV in the US, smooth", 59.94),
+                             ("60 fps  -  smooth motion", 60.0)):
+            self.combo_fps.addItem(label, value)
+        sound_form.addRow("Frame rate:", self.combo_fps)
+        self.check_audio = QCheckBox("Put the sound in the file")
+        self.check_audio.setChecked(True)
+        sound_form.addRow("", self.check_audio)
+        self.combo_audio_codec = QComboBox()
+        for label, key in VIDEO_SAVE_AUDIO_CODECS:
+            self.combo_audio_codec.addItem(label, key)
+        sound_form.addRow("Sound codec:", self.combo_audio_codec)
+        self.combo_audio_rate = QComboBox()
+        for rate in (32000, 44100, 48000, 96000):
+            self.combo_audio_rate.addItem("%d Hz" % rate, rate)
+        self.combo_audio_rate.setCurrentIndex(2)
+        sound_form.addRow("Sound rate:", self.combo_audio_rate)
+        self.combo_audio_channels = QComboBox()
+        self.combo_audio_channels.addItem("Stereo  -  2 channels", 2)
+        self.combo_audio_channels.addItem("Mono  -  1 channel", 1)
+        sound_form.addRow("Channels:", self.combo_audio_channels)
+        self.combo_audio_bitrate = QComboBox()
+        for rate in (96, 128, 160, 192, 256, 320):
+            self.combo_audio_bitrate.addItem("%d kbps" % rate, rate)
+        self.combo_audio_bitrate.setCurrentIndex(3)
+        sound_form.addRow("Sound bitrate:", self.combo_audio_bitrate)
+        self.combo_loudness = QComboBox()
+        for label, value in VIDEO_SAVE_LOUDNESS:
+            self.combo_loudness.addItem(label, value)
+        self.combo_loudness.setToolTip("Bring the whole mix to a level that a "
+                                       "platform or a broadcaster wants.")
+        sound_form.addRow("Loudness:", self.combo_loudness)
+        layout.addWidget(sound_box)
+
+        extra_box = QGroupBox("EXTRAS")
+        extra_col = QVBoxLayout(extra_box)
+        self.check_faststart = QCheckBox("Fast start  -  plays before it is fully loaded")
+        self.check_faststart.setChecked(True)
+        self.check_variants = QCheckBox("Also write 9:16 and 1:1 copies next to it")
+        self.check_poster = QCheckBox("Also write a poster picture (PNG)")
+        self.check_open = QCheckBox("Open the folder after the save")
+        self.check_remember = QCheckBox("Keep these settings in the project")
+        for box in (self.check_faststart, self.check_variants, self.check_poster,
+                    self.check_open, self.check_remember):
+            extra_col.addWidget(box)
+        layout.addWidget(extra_box)
+
+        path_row = QHBoxLayout()
+        base = (project.title or "video").replace("/", "_").replace("\\", "_")
+        self.edit_path = QLineEdit(os.path.join(data_subfolder("exports"),
+                                                base + ".mp4"))
+        btn_browse = QPushButton("Browse...")
+        btn_browse.clicked.connect(self._browse)
+        path_row.addWidget(QLabel("File:"))
+        path_row.addWidget(self.edit_path, 1)
+        path_row.addWidget(btn_browse)
+        layout.addLayout(path_row)
+        note = QLabel("The picture is rendered first, then one last pass writes "
+                      "the file with the codec, quality and sound you chose. "
+                      "A long video takes time.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        self.combo_container.currentIndexChanged.connect(self._fix_codecs)
+        self.combo_size.currentIndexChanged.connect(self._size_chosen)
+        self.spin_width.valueChanged.connect(self._width_changed)
+        self.combo_ratio.currentIndexChanged.connect(self._ratio_changed)
+        self.combo_scale.currentIndexChanged.connect(self._show_size)
+        self._fix_codecs()
+        self._size_chosen()
+        self._load_saved(getattr(project, "export_options", None))
+
+    def _load_saved(self, saved):
+        """Start with the settings the project kept from the last save."""
+        saved = saved if isinstance(saved, dict) else {}
+        if not saved:
+            return
+        ext = str(saved.get("ext") or "")
+        index = self.combo_container.findData(ext)
+        if index >= 0:
+            self.combo_container.setCurrentIndex(index)
+        codec = str(saved.get("codec") or "")
+        index = self.combo_codec.findData(codec)
+        if index >= 0:
+            self.combo_codec.setCurrentIndex(index)
+        crf, speed = saved.get("crf"), saved.get("speed")
+        for number in range(self.combo_quality.count()):
+            data = self.combo_quality.itemData(number) or (None, None)
+            if data[0] == crf and str(data[1]) == str(speed):
+                self.combo_quality.setCurrentIndex(number)
+                break
+        width, height = saved.get("width"), saved.get("height")
+        if width and height:
+            self.combo_ratio.blockSignals(True)
+            self.combo_ratio.setCurrentIndex(0)
+            self.combo_ratio.blockSignals(False)
+            self.combo_scale.setCurrentIndex(1)
+            self.combo_size.setCurrentIndex(self.combo_size.count() - 1)
+            self.spin_width.blockSignals(True)
+            self.spin_height.blockSignals(True)
+            self.spin_width.setValue(max(16, min(7680, int(width))))
+            self.spin_height.setValue(max(16, min(4320, int(height))))
+            self.spin_width.blockSignals(False)
+            self.spin_height.blockSignals(False)
+            self._show_size()
+        fps = saved.get("fps")
+        if fps is not None:
+            for number in range(self.combo_fps.count()):
+                value = self.combo_fps.itemData(number)
+                if value is None:
+                    if abs(float(fps) - float(self.project.fps)) < 1e-6:
+                        self.combo_fps.setCurrentIndex(number)
+                        break
+                elif abs(float(value) - float(fps)) < 1e-6:
+                    self.combo_fps.setCurrentIndex(number)
+                    break
+        if "audio" in saved:
+            self.check_audio.setChecked(bool(saved.get("audio")))
+        for combo, key in ((self.combo_audio_codec, "audio_codec"),
+                           (self.combo_audio_rate, "audio_rate"),
+                           (self.combo_audio_channels, "audio_channels"),
+                           (self.combo_audio_bitrate, "audio_bitrate")):
+            if key in saved:
+                index = combo.findData(saved.get(key))
+                if index >= 0:
+                    combo.setCurrentIndex(index)
+        index = self.combo_loudness.findData(saved.get("loudness"))
+        if index >= 0:
+            self.combo_loudness.setCurrentIndex(index)
+        self.check_faststart.setChecked(bool(saved.get("faststart", True)))
+        self.check_variants.setChecked(bool(saved.get("variants", False)))
+        self.check_poster.setChecked(bool(saved.get("poster", False)))
+        self.check_open.setChecked(bool(saved.get("open_folder", False)))
+        self._show_size()
+
+    # --- the small steps -------------------------------------------------
+    def _ext(self):
+        return str(self.combo_container.currentData() or ".mp4")
+
+    def _fix_codecs(self, *_args):
+        ext = self._ext()
+        wanted = self.combo_codec.currentData()
+        self.combo_codec.blockSignals(True)
+        self.combo_codec.clear()
+        installed = ffmpeg_encoder_names(find_ffmpeg() or "")
+        names = {"h264": "libx264", "h265": "libx265", "vp9": "libvpx-vp9",
+                 "av1": "libsvtav1", "prores": "prores_ks", "mpeg4": "mpeg4",
+                 "mjpeg": "mjpeg"}
+        for label, key, exts in VIDEO_SAVE_CODECS:
+            if ext not in exts:
+                continue
+            encoder = names.get(key, "")
+            if installed and encoder and encoder not in installed:
+                label += "  (not in this ffmpeg)"
+            self.combo_codec.addItem(label, key)
+        index = self.combo_codec.findData(wanted)
+        self.combo_codec.setCurrentIndex(index if index >= 0 else 0)
+        self.combo_codec.blockSignals(False)
+        self._show_size()
+
+    def _size_chosen(self, *_args):
+        data = self.combo_size.currentData()
+        if not data:
+            self._show_size()
+            return
+        width, height, ratio, _note = data
+        self.spin_width.blockSignals(True)
+        self.spin_height.blockSignals(True)
+        self.spin_width.setValue(int(width))
+        self.spin_height.setValue(int(height))
+        self.spin_width.blockSignals(False)
+        self.spin_height.blockSignals(False)
+        if ratio:
+            self.combo_ratio.blockSignals(True)
+            for index in range(self.combo_ratio.count()):
+                if self.combo_ratio.itemText(index).startswith(ratio):
+                    self.combo_ratio.setCurrentIndex(index)
+                    break
+            self.combo_ratio.blockSignals(False)
+        self._show_size()
+
+    def _width_changed(self, value):
+        ratio = self.combo_ratio.currentData()
+        if ratio:
+            height = max(16, int(round(float(value) / float(ratio) / 2.0)) * 2)
+            self.spin_height.blockSignals(True)
+            self.spin_height.setValue(min(4320, height))
+            self.spin_height.blockSignals(False)
+        self._show_size()
+
+    def _ratio_changed(self, *_args):
+        self._width_changed(self.spin_width.value())
+
+    def _final_size(self):
+        scale = float(self.combo_scale.currentData() or 1.0)
+        width = int(round(self.spin_width.value() * scale / 2.0)) * 2
+        height = int(round(self.spin_height.value() * scale / 2.0)) * 2
+        return max(16, width), max(16, height)
+
+    def _show_size(self, *_args):
+        width, height = self._final_size()
+        fps = self.combo_fps.currentData() or self.project.fps
+        note = ""
+        data = self.combo_size.currentData()
+        if data:
+            note = "  " + str(data[3])
+        self.lbl_size.setText("Final picture: %d x %d px at %.2f fps.%s"
+                              % (width, height, float(fps), note))
+
+    def _browse(self):
+        ext = self._ext()
+        start = os.path.splitext(self.edit_path.text())[0] + ext
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the Video", start,
+            "Video file (*%s);;All Files (*)" % ext)
+        if path:
+            if not os.path.splitext(path)[1]:
+                path += ext
+            self.edit_path.setText(path)
+
+    # --- the answer ------------------------------------------------------
+    def values(self):
+        width, height = self._final_size()
+        fps = self.combo_fps.currentData()
+        if fps is None:
+            fps = float(self.project.fps)
+        path = self.edit_path.text().strip()
+        ext = self._ext()
+        if path and os.path.splitext(path)[1].lower() != ext:
+            path = os.path.splitext(path)[0] + ext
+        crf, speed = self.combo_quality.currentData() or (23, "veryfast")
+        options = {
+            "codec": str(self.combo_codec.currentData() or "h264"),
+            "crf": int(crf), "speed": str(speed),
+            "audio_codec": str(self.combo_audio_codec.currentData() or "aac"),
+            "audio_rate": int(self.combo_audio_rate.currentData() or 48000),
+            "audio_channels": int(self.combo_audio_channels.currentData() or 2),
+            "audio_bitrate": int(self.combo_audio_bitrate.currentData() or 192),
+            "loudness": self.combo_loudness.currentData(),
+            "faststart": bool(self.check_faststart.isChecked()),
+        }
+        return {"path": path, "width": int(width), "height": int(height),
+                "fps": float(fps), "options": options,
+                "audio": bool(self.check_audio.isChecked()),
+                "variants": bool(self.check_variants.isChecked()),
+                "poster": bool(self.check_poster.isChecked()),
+                "open_folder": bool(self.check_open.isChecked()),
+                "remember": bool(self.check_remember.isChecked()),
+                "ext": ext}
+
+
+RECORD_QUALITY = (
+    ("Best (larger file)", 18, "medium"),
+    ("Balanced", 23, "veryfast"),
+    ("Small file", 28, "veryfast"),
+)
+RECORD_SIZES = (
+    ("Camera default", None),
+    ("3840 x 2160", (3840, 2160)),
+    ("2560 x 1440", (2560, 1440)),
+    ("1920 x 1080", (1920, 1080)),
+    ("1600 x 900", (1600, 900)),
+    ("1280 x 720", (1280, 720)),
+    ("800 x 600", (800, 600)),
+    ("640 x 480", (640, 480)),
+)
+RECORD_DEFINITIONS = (
+    ("Native (no scaling)", 0),
+    ("8K — 4320p", 4320),
+    ("4K — 2160p", 2160),
+    ("QHD — 1440p", 1440),
+    ("Full HD — 1080p", 1080),
+    ("HD — 720p", 720),
+    ("SD — 480p", 480),
+    ("Low — 360p", 360),
+)
+RECORD_FPS = (10, 12, 15, 20, 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60,
+              75, 90, 120, 144)
+RECORD_FORMATS = (
+    ("MP4 (plays everywhere)", ".mp4", "h264"),
+    ("MOV (QuickTime, for Apple apps)", ".mov", "h264"),
+    ("MKV (best for editing)", ".mkv", "h264"),
+    ("WebM (open and small)", ".webm", "vp9"),
+    ("AVI (old players)", ".avi", "h264"),
+)
+RECORD_EXTS = tuple(row[1] for row in RECORD_FORMATS)
+RECORD_AUDIO_RATES = (48000, 44100, 32000, 22050)
+RECORD_AUDIO_BITRATES = (320, 256, 192, 160, 128, 96, 64)
+
+
+def record_format_for(path):
+    """The format row for a file name, or the MP4 row when the name is odd."""
+    ext = os.path.splitext(str(path or ""))[1].lower()
+    for row in RECORD_FORMATS:
+        if row[1] == ext:
+            return row
+    return RECORD_FORMATS[0]
+
+
+def record_fps_text(value):
+    """A frame rate as text: 30, 29.97, 23.976."""
+    try:
+        fps = float(value or 30)
+    except (TypeError, ValueError):
+        fps = 30.0
+    return f"{fps:.3f}".rstrip("0").rstrip(".")
+
+
+def record_monitors():
+    """The screens that can be recorded, with physical pixel rectangles."""
+    found = []
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _RECT(ctypes.Structure):
+                _fields_ = [("left", wintypes.LONG), ("top", wintypes.LONG),
+                            ("right", wintypes.LONG), ("bottom", wintypes.LONG)]
+
+            class _MONITORINFOEXW(ctypes.Structure):
+                _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", _RECT),
+                            ("rcWork", _RECT), ("dwFlags", wintypes.DWORD),
+                            ("szDevice", wintypes.WCHAR * 32)]
+
+            user32 = ctypes.windll.user32
+            try:
+                user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+            except Exception:
+                pass
+            monitors = []
+
+            def _visit(_hmon, _hdc, _rect, _data):
+                info = _MONITORINFOEXW()
+                info.cbSize = ctypes.sizeof(info)
+                if user32.GetMonitorInfoW(_hmon, ctypes.byref(info)):
+                    r = info.rcMonitor
+                    monitors.append({
+                        "name": str(info.szDevice),
+                        "x": int(r.left), "y": int(r.top),
+                        "w": max(1, int(r.right - r.left)),
+                        "h": max(1, int(r.bottom - r.top)),
+                        "primary": bool(info.dwFlags & 1),
+                    })
+                return 1
+
+            callback = ctypes.WINFUNCTYPE(
+                ctypes.c_int, wintypes.HANDLE, wintypes.HDC,
+                ctypes.POINTER(_RECT), wintypes.LPARAM)(_visit)
+            user32.EnumDisplayMonitors(None, None, callback, 0)
+            found = monitors
+        except Exception:
+            found = []
+    if not found:
+        try:
+            for i, screen in enumerate(QApplication.screens()):
+                geo = screen.geometry()
+                dpr = float(screen.devicePixelRatio() or 1.0)
+                found.append({
+                    "name": screen.name() or f"Screen {i + 1}",
+                    "x": int(round(geo.x() * dpr)),
+                    "y": int(round(geo.y() * dpr)),
+                    "w": max(1, int(round(geo.width() * dpr))),
+                    "h": max(1, int(round(geo.height() * dpr))),
+                    "primary": screen is QApplication.primaryScreen(),
+                })
+        except Exception:
+            found = []
+    try:
+        qt_screens = list(QApplication.screens())
+    except Exception:
+        qt_screens = []
+    for index, monitor in enumerate(found):
+        screen = None
+        for candidate in qt_screens:
+            geo = candidate.geometry()
+            if (int(geo.x()) == monitor["x"] and
+                    int(geo.y()) == monitor["y"]):
+                screen = candidate
+                break
+        if screen is None and len(qt_screens) == len(found):
+            screen = qt_screens[index]
+        monitor["screen"] = screen
+        if screen is not None and screen.geometry().width() > 0 and screen.geometry().height() > 0:
+            monitor["scale_x"] = monitor["w"] / float(screen.geometry().width())
+            monitor["scale_y"] = monitor["h"] / float(screen.geometry().height())
+        else:
+            monitor["scale_x"] = monitor["scale_y"] = 1.0
+    found.sort(key=lambda item: (not item["primary"], item["y"], item["x"]))
+    for number, monitor in enumerate(found, 1):
+        model = ""
+        if monitor.get("screen") is not None:
+            model = str(monitor["screen"].name() or "")
+        monitor["label"] = (f"Screen {number} — {monitor['w']} x {monitor['h']}" +
+                            (f" [{model}]" if model else "") +
+                            (" (primary)" if monitor["primary"] else ""))
+    return found
+
+
+def list_record_devices(ffmpeg=""):
+    """Return camera names and microphone names for the record dialog."""
+    videos, audios = [], []
+    ffmpeg = ffmpeg or find_ffmpeg()
+    if ffmpeg and sys.platform.startswith("win"):
+        try:
+            run = subprocess.run(
+                [ffmpeg, "-hide_banner", "-list_devices", "true",
+                 "-f", "dshow", "-i", "dummy"],
+                capture_output=True, text=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            for line in (run.stderr or "").splitlines():
+                match = re.search(r'"([^"]+)"\s*\((video|audio)\)', line)
+                if match:
+                    name, kind = match.group(1), match.group(2)
+                    (videos if kind == "video" else audios).append(name)
+        except Exception:
+            pass
+    elif ffmpeg and sys.platform == "darwin":
+        try:
+            run = subprocess.run(
+                [ffmpeg, "-hide_banner", "-f", "avfoundation",
+                 "-list_devices", "true", "-i", ""],
+                capture_output=True, text=True, timeout=20)
+            section = ""
+            for line in (run.stderr or "").splitlines():
+                if "video devices" in line.lower():
+                    section = "video"
+                elif "audio devices" in line.lower():
+                    section = "audio"
+                match = re.search(r"\[(\d+)\]\s+(.+)$", line)
+                if match and section:
+                    (videos if section == "video" else audios).append(match.group(2).strip())
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        videos = sorted(glob.glob("/dev/video*"))
+    def unique(items):
+        seen = set()
+        out = []
+        for item in items:
+            if item not in seen:
+                seen.add(item)
+                out.append(item)
+        return out
+    return unique(videos), unique(audios)
+
+
+def build_record_command(ffmpeg, options):
+    """Build the ffmpeg command for a screen or webcam recording."""
+    if not ffmpeg:
+        raise ValueError("ffmpeg is missing. Install imageio-ffmpeg or put ffmpeg on the PATH.")
+    mode = str(options.get("mode", "screen"))
+    try:
+        fps = float(options.get("fps", 30) or 30)
+    except (TypeError, ValueError):
+        fps = 30.0
+    fps = max(1.0, min(240.0, fps))
+    fps_arg = record_fps_text(fps)
+    path = str(options.get("path") or "")
+    if not path:
+        raise ValueError("Choose a file name first.")
+    if not os.path.splitext(path)[1]:
+        path += ".mp4"
+    quality = options.get("quality") or "Balanced"
+    title = quality[0] if isinstance(quality, (list, tuple)) else quality
+    crf, preset = 23, "veryfast"
+    for name, q_crf, q_preset in RECORD_QUALITY:
+        if name == title:
+            crf, preset = q_crf, q_preset
+            break
+    args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    filters = []
+    if mode == "screen":
+        monitor = options.get("screen")
+        area = str(options.get("area", "full"))
+        region = options.get("region")
+        width = monitor["w"] if monitor else 0
+        height = monitor["h"] if monitor else 0
+        x = monitor["x"] if monitor else 0
+        y = monitor["y"] if monitor else 0
+        if monitor and area == "custom" and region:
+            rx, ry, rw, rh = [int(v) for v in region]
+            if rw < 2 or rh < 2 or rx < 0 or ry < 0 or rx + rw > width or ry + rh > height:
+                raise ValueError("The selected area is outside this screen.")
+            x, y, width, height = monitor["x"] + rx, monitor["y"] + ry, rw, rh
+        if sys.platform.startswith("win"):
+            args += ["-thread_queue_size", "1024", "-f", "gdigrab",
+                     "-framerate", str(fps),
+                     "-draw_mouse", "1" if options.get("cursor", True) else "0"]
+            if monitor:
+                args += ["-offset_x", str(x), "-offset_y", str(y),
+                         "-video_size", f"{width}x{height}"]
+            args += ["-i", "desktop"]
+        elif sys.platform == "darwin":
+            raise ValueError("Screen recording on macOS needs a screen capture driver "
+                             "that this build does not include. Use the webcam here.")
+        else:
+            display = os.environ.get("DISPLAY", ":0.0")
+            args += ["-thread_queue_size", "1024", "-f", "x11grab",
+                     "-framerate", str(fps)]
+            if monitor:
+                args += ["-video_size", f"{width}x{height}",
+                         "-i", f"{display}+{x},{y}"]
+            else:
+                args += ["-i", display]
+        target_height = int(options.get("definition",
+                                         options.get("screen_height", 0)) or 0)
+        if target_height and (monitor is None or height > target_height):
+            filters.append(f"scale=-2:{target_height}")
+    else:
+        camera = str(options.get("camera") or "")
+        if camera == "default":
+            camera = ""
+        size = options.get("size")
+        if sys.platform.startswith("win"):
+            if not camera or camera == "default":
+                raise ValueError("Pick a camera first.")
+            args += ["-thread_queue_size", "1024", "-f", "dshow",
+                     "-framerate", str(fps)]
+            if size:
+                args += ["-video_size", f"{int(size[0])}x{int(size[1])}"]
+            args += ["-i", f"video={camera}"]
+        elif sys.platform == "darwin":
+            args += ["-framerate", str(fps), "-f", "avfoundation",
+                     "-i", f"{camera or '0'}:none"]
+        else:
+            args += ["-f", "v4l2", "-framerate", str(fps)]
+            if size:
+                args += ["-video_size", f"{int(size[0])}x{int(size[1])}"]
+            args += ["-i", camera or "/dev/video0"]
+        if options.get("mirror", False):
+            filters.append("hflip")
+        target_height = int(options.get("definition",
+                                         options.get("screen_height", 0)) or 0)
+        if target_height and (not size or int(size[1]) > target_height):
+            filters.append(f"scale=-2:{target_height}")
+    audio_inputs = []
+    if sys.platform.startswith("win"):
+        for key in ("mic", "system"):
+            device = str(options.get(key) or "")
+            if device and device not in audio_inputs:
+                audio_inputs.append(device)
+                args += ["-thread_queue_size", "1024", "-f", "dshow",
+                         "-i", f"audio={device}"]
+    if filters:
+        args += ["-vf", ",".join(filters)]
+    ext = os.path.splitext(path)[1].lower()
+    format_codec = record_format_for(path)[2]
+    if format_codec == "vp9":
+        args += ["-c:v", "libvpx-vp9", "-crf", str(min(63, crf + 8)),
+                 "-b:v", "0", "-row-mt", "1", "-deadline", "realtime",
+                 "-cpu-used", "5", "-pix_fmt", "yuv420p"]
+    else:
+        # The card makes the file when it answered, so a long recording keeps up.
+        args += video_encode_args(ffmpeg, crf)
+    args += ["-map", "0:v:0"]
+    if len(audio_inputs) == 1:
+        args += ["-map", "1:a:0"]
+    elif len(audio_inputs) > 1:
+        args += ["-filter_complex",
+                 "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=0[a]",
+                 "-map", "[a]"]
+    if audio_inputs:
+        try:
+            audio_rate = int(options.get("audio_rate", 48000) or 48000)
+        except (TypeError, ValueError):
+            audio_rate = 48000
+        try:
+            audio_bitrate = int(options.get("audio_bitrate", 160) or 160)
+        except (TypeError, ValueError):
+            audio_bitrate = 160
+        codec = "libopus" if format_codec == "vp9" else "aac"
+        args += ["-c:a", codec, "-b:a", f"{audio_bitrate}k", "-ac", "2",
+                 "-ar", str(audio_rate), "-shortest"]
+    else:
+        args += ["-an"]
+    if options.get("fixed", True):
+        args += ["-t", str(max(1, min(3600, int(options.get("seconds", 10) or 10))))]
+    args += ["-r", fps_arg]
+    if ext in (".mp4", ".mov"):
+        args += ["-movflags", "+faststart"]
+    args.append(path)
+    return args
+
+
+class RegionSelectDialog(QDialog):
+    """Drag a box on one screen. The box is in that screen's points."""
+
+    def __init__(self, screen=None, parent=None):
+        super().__init__(parent)
+        self.selected_rect = None
+        self._start = None
+        self._current = None
+        self.setWindowTitle("Select the area to record")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setMouseTracking(True)
+        if screen is not None:
+            self.setScreen(screen)
+            self.setGeometry(screen.geometry())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.raise_()
+        self.activateWindow()
+        self.setFocus()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 120))
+        if self._start is not None and self._current is not None:
+            box = QRect(self._start, self._current).normalized()
+            painter.fillRect(box, QColor(255, 255, 255, 22))
+            painter.setPen(QPen(QColor(250, 204, 21), 3))
+            painter.drawRect(box)
+            text = f"{box.width()} x {box.height()}"
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(box.x() + 8, max(22, box.y() - 8), text)
+        else:
+            painter.setPen(QColor(255, 255, 255))
+            painter.drawText(30, 40, "Drag to select an area. Press Esc to cancel.")
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start = event.position().toPoint()
+            self._current = self._start
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._start is not None:
+            self._current = event.position().toPoint()
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton or self._start is None:
+            return
+        self._current = event.position().toPoint()
+        box = QRect(self._start, self._current).normalized()
+        if box.width() >= 16 and box.height() >= 16:
+            self.selected_rect = box
+            self.accept()
+        else:
+            self._start = self._current = None
+            self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        super().keyPressEvent(event)
+
+
+class CountdownDialog(QDialog):
+    """A large countdown before a recording starts."""
+
+    def __init__(self, seconds, screen=None, parent=None):
+        super().__init__(parent)
+        self.left = max(1, int(seconds))
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedSize(300, 190)
+        card = QFrame()
+        card.setObjectName("countdownCard")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(card)
+        box = QVBoxLayout(card)
+        self.lbl_number = QLabel(str(self.left))
+        self.lbl_number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_number.setStyleSheet("font-size: 66px; font-weight: 800; color: #fafafa;")
+        box.addWidget(self.lbl_number)
+        tip = QLabel("Recording starts in...")
+        tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tip.setStyleSheet("color: #a1a1aa;")
+        box.addWidget(tip)
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        box.addWidget(btn_cancel, 0, Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet("QFrame#countdownCard { background: #18181b; border: 1px solid #3f3f46; "
+                           "border-radius: 8px; }")
+        if screen is not None:
+            geo = screen.geometry()
+            self.move(geo.center().x() - self.width() // 2,
+                      geo.center().y() - self.height() // 2)
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self._tick)
+
+    def start(self):
+        self.timer.start()
+
+    def _tick(self):
+        self.left -= 1
+        if self.left <= 0:
+            self.timer.stop()
+            self.accept()
+            return
+        self.lbl_number.setText(str(self.left))
+
+
+class RecordingControl(QDialog):
+    """A small always-on-top bar with the elapsed time and a Stop button."""
+
+    stopRequested = pyqtSignal()
+
+    def __init__(self, label, fixed_seconds=0, screen=None, parent=None, note=""):
+        super().__init__(parent)
+        self.label = label
+        self.fixed_seconds = max(0, int(fixed_seconds or 0))
+        self.started = time.monotonic()
+        self._done = False
+        self._drag = None
+        self.setWindowTitle("Recording")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
+                            Qt.WindowType.WindowStaysOnTopHint |
+                            Qt.WindowType.Tool)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setFixedWidth(430)
+        card = QFrame()
+        card.setObjectName("recordCard")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(card)
+        box = QVBoxLayout(card)
+        top = QHBoxLayout()
+        self.lbl_dot = QLabel("● REC")
+        self.lbl_dot.setStyleSheet("color: #ef4444; font-weight: 700;")
+        self.lbl_clock = QLabel("0:00.0")
+        self.lbl_clock.setStyleSheet("color: #fafafa; font-size: 20px; font-weight: 700;")
+        top.addWidget(self.lbl_dot)
+        top.addWidget(self.lbl_clock)
+        top.addStretch(1)
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setStyleSheet("background: #dc2626; color: white; font-weight: 700;")
+        self.btn_stop.clicked.connect(self._request_stop)
+        top.addWidget(self.btn_stop)
+        box.addLayout(top)
+        self.lbl_name = QLabel(label)
+        self.lbl_name.setStyleSheet("color: #a1a1aa;")
+        self.lbl_name.setWordWrap(True)
+        box.addWidget(self.lbl_name)
+        note_label = QLabel(note or "This bar is inside the picture. Drag it to a corner.")
+        note_label.setStyleSheet("color: #71717a; font-size: 10px;")
+        box.addWidget(note_label)
+        self.setStyleSheet("QFrame#recordCard { background: #18181b; border: 1px solid #7f1d1d; "
+                           "border-radius: 8px; }")
+        self.timer = QTimer(self)
+        self.timer.setInterval(200)
+        self.timer.timeout.connect(self._update_clock)
+        self.adjustSize()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            self.move(max(geo.left() + 10, geo.right() - self.width() - 20),
+                      geo.top() + 20)
+        else:
+            self.move(max(10, self.x()), max(10, self.y()))
+
+    def _update_clock(self):
+        elapsed = max(0.0, time.monotonic() - self.started)
+        self.lbl_clock.setText(fmt_clock(elapsed, 1))
+        if self.fixed_seconds and elapsed >= self.fixed_seconds:
+            self._request_stop()
+
+    def _request_stop(self):
+        if self._done:
+            return
+        self._done = True
+        self.btn_stop.setEnabled(False)
+        self.stopRequested.emit()
+
+    def start(self):
+        self.timer.start()
+        self._update_clock()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def finish(self):
+        self.timer.stop()
+        self.close()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag = None
+
+    def closeEvent(self, event):
+        if not self._done:
+            self._done = True
+            self.stopRequested.emit()
+        event.accept()
+
+
+class CaptureDialog(QDialog):
+    """One window for a screen or webcam recording and its options."""
+
+    def __init__(self, parent=None, mode="screen"):
+        super().__init__(parent)
+        self.setWindowTitle("Record")
+        self.setMinimumWidth(800)
+        desktop = QApplication.primaryScreen()
+        height = 800
+        if desktop is not None:
+            height = min(height, max(480, desktop.availableGeometry().height() - 80))
+        self.resize(820, height)
+        self.ffmpeg = find_ffmpeg()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.monitors = record_monitors()
+            self.cameras, self.audio_devices = list_record_devices(self.ffmpeg)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._system_device = ""
+        for name in self.audio_devices:
+            low = name.lower()
+            if any(token in low for token in ("stereo mix", "what u hear", "loopback", "wave out")):
+                self._system_device = name
+                break
+        self._auto_path = self._default_path(mode)
+        main = QVBoxLayout(self)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget()
+        body = QVBoxLayout(inner)
+        body.setSpacing(8)
+        scroll.setWidget(inner)
+        main.addWidget(scroll, 1)
+        scan_row = QHBoxLayout()
+        self.lbl_scan = QLabel(self._scan_text())
+        self.lbl_scan.setStyleSheet("color: #71717a; font-size: 11px;")
+        self.lbl_scan.setWordWrap(True)
+        self.btn_scan = QPushButton("Scan Again")
+        self.btn_scan.setToolTip("Look for screens, cameras and microphones again")
+        self.btn_scan.clicked.connect(self._rescan)
+        scan_row.addWidget(self.lbl_scan, 1)
+        scan_row.addWidget(self.btn_scan)
+        body.addLayout(scan_row)
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._screen_page(), "Screen")
+        self.tabs.addTab(self._webcam_page(), "Webcam")
+        self.tabs.setCurrentIndex(1 if mode == "webcam" else 0)
+        self.tabs.currentChanged.connect(self._mode_changed)
+        body.addWidget(self.tabs)
+        sound = QGroupBox("SOUND")
+        sound_box = QFormLayout(sound)
+        self.combo_mic = QComboBox()
+        self.combo_mic.addItem("No microphone", "")
+        for name in self.audio_devices:
+            self.combo_mic.addItem(name, name)
+        sound_box.addRow("Microphone:", self.combo_mic)
+        self.combo_audio_rate = QComboBox()
+        for value in RECORD_AUDIO_RATES:
+            self.combo_audio_rate.addItem(f"{value / 1000:g} kHz", value)
+        self.combo_audio_rate.setToolTip(
+            "48 kHz is the normal rate for video sound. 44.1 kHz matches a music CD.")
+        sound_box.addRow("Sound rate:", self.combo_audio_rate)
+        self.combo_audio_bitrate = QComboBox()
+        for value in RECORD_AUDIO_BITRATES:
+            self.combo_audio_bitrate.addItem(f"{value} kbit/s", value)
+        self.combo_audio_bitrate.setCurrentIndex(
+            max(0, RECORD_AUDIO_BITRATES.index(160)))
+        self.combo_audio_bitrate.setToolTip(
+            "More bits give clearer sound and a bigger file. 160 kbit/s is good for a voice.")
+        sound_box.addRow("Sound quality:", self.combo_audio_bitrate)
+        self.check_system = QCheckBox("Also record computer sound (Stereo Mix)")
+        self.check_system.setEnabled(bool(self._system_device))
+        if self._system_device:
+            self.check_system.setToolTip("This records the Stereo Mix device.")
+        else:
+            self.check_system.setText("Computer sound is off (no Stereo Mix device)")
+            self.check_system.setToolTip(
+                "Windows and the sound driver did not offer a Stereo Mix device. "
+                "Use a microphone for sound.")
+        sound_box.addRow("", self.check_system)
+        sound_note = QLabel("Pick a microphone for a voice-over. If the list is empty, "
+                             "check the Windows microphone privacy setting.")
+        sound_note.setWordWrap(True)
+        sound_note.setStyleSheet("color: #71717a; font-size: 11px;")
+        sound_box.addRow(sound_note)
+        body.addWidget(sound)
+        options = QGroupBox("RECORDING")
+        opt_box = QFormLayout(options)
+        self.combo_fps = QComboBox()
+        for value in RECORD_FPS:
+            self.combo_fps.addItem(f"{value:g} fps", value)
+        self.combo_fps.setCurrentIndex(max(0, self.combo_fps.findData(30)))
+        self.combo_fps.setToolTip(
+            "60 fps or more looks smooth for games and motion. 24 fps looks like film. "
+            "30 fps is a good middle. A higher rate makes a bigger file.")
+        opt_box.addRow("Frame rate:", self.combo_fps)
+        self.combo_quality = QComboBox()
+        for name, _crf, _preset in RECORD_QUALITY:
+            self.combo_quality.addItem(name, name)
+        self.combo_quality.setCurrentIndex(1)
+        self.combo_quality.setToolTip(
+            "Best keeps more detail. Small file saves space for the same picture size "
+            "and frame rate.")
+        opt_box.addRow("Quality:", self.combo_quality)
+        mode_row = QHBoxLayout()
+        self.radio_fixed = QRadioButton("Stop after")
+        self.radio_manual = QRadioButton("Until I click Stop")
+        self.radio_fixed.setChecked(True)
+        mode_row.addWidget(self.radio_fixed)
+        self.spin_seconds = QSpinBox()
+        self.spin_seconds.setRange(1, 3600)
+        self.spin_seconds.setValue(10)
+        self.spin_seconds.setSuffix(" s")
+        mode_row.addWidget(self.spin_seconds)
+        mode_row.addWidget(self.radio_manual)
+        mode_row.addStretch(1)
+        self.radio_manual.toggled.connect(
+            lambda on: self.spin_seconds.setEnabled(not on))
+        opt_box.addRow("Length:", mode_row)
+        self.combo_countdown = QComboBox()
+        for value in (0, 3, 5, 10):
+            self.combo_countdown.addItem("No countdown" if value == 0 else f"{value} seconds", value)
+        self.combo_countdown.setCurrentIndex(1)
+        opt_box.addRow("Countdown:", self.combo_countdown)
+        self.check_add = QCheckBox("Add the clip to the timeline when it stops")
+        self.check_add.setChecked(True)
+        opt_box.addRow("", self.check_add)
+        body.addWidget(options)
+        file_group = QGroupBox("SAVE TO")
+        file_box = QVBoxLayout(file_group)
+        type_row = QHBoxLayout()
+        type_label = QLabel("File type:")
+        self.combo_record_format = QComboBox()
+        for label, ext, _codec in RECORD_FORMATS:
+            self.combo_record_format.addItem(f"{label}  ({ext})", ext)
+        self.combo_record_format.setToolTip(
+            "MP4 and MOV play on almost every device. MKV is easy to edit. "
+            "WebM is open and makes a small file. AVI is for old players.")
+        self.combo_record_format.currentIndexChanged.connect(self._format_changed)
+        type_row.addWidget(type_label)
+        type_row.addWidget(self.combo_record_format, 1)
+        file_box.addLayout(type_row)
+        path_row = QHBoxLayout()
+        self.edit_path = QLineEdit(self._auto_path)
+        btn_browse = QPushButton("Browse...")
+        btn_browse.clicked.connect(self._browse)
+        path_row.addWidget(self.edit_path, 1)
+        path_row.addWidget(btn_browse)
+        file_box.addLayout(path_row)
+        body.addWidget(file_group)
+        if not self.ffmpeg:
+            warning = QLabel("ffmpeg is missing. Recording is off until imageio-ffmpeg is "
+                             "installed or ffmpeg is on the PATH.")
+            warning.setWordWrap(True)
+            warning.setStyleSheet("color: #fca5a5;")
+            body.addWidget(warning)
+        if len(self.monitors) > 1:
+            bar_note = ("The stop bar opens on a screen you are not recording when one "
+                        "is free, so a one-screen take stays clean. With All screens it "
+                        "is part of the picture, so keep it in a corner. ")
+        else:
+            bar_note = ("The stop bar stays on top and is part of a screen recording, so "
+                        "keep it in a corner. ")
+        note = QLabel(bar_note + "A webcam recording uses the camera light while it runs.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #71717a; font-size: 11px;")
+        body.addWidget(note)
+        self.lbl_summary = QLabel("")
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        body.addWidget(self.lbl_summary)
+        body.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.btn_start = buttons.addButton("Start Recording",
+                                           QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons.rejected.connect(self.reject)
+        self.btn_start.clicked.connect(self.accept)
+        main.addWidget(buttons)
+        self._screen_changed()
+        self._area_changed()
+        self._fit_tabs()
+        for combo in (self.combo_screen, self.combo_area, self.combo_screen_size,
+                      self.combo_camera, self.combo_camera_size,
+                      self.combo_camera_definition, self.combo_fps,
+                      self.combo_quality):
+            combo.currentIndexChanged.connect(self._refresh_summary)
+        for spin in (self.spin_x, self.spin_y, self.spin_w, self.spin_h,
+                     self.spin_seconds):
+            spin.valueChanged.connect(self._refresh_summary)
+        self.radio_fixed.toggled.connect(self._refresh_summary)
+        self.combo_mic.currentIndexChanged.connect(self._audio_changed)
+        self.check_system.toggled.connect(self._audio_changed)
+        self._audio_changed()
+        self._refresh_summary()
+
+    def _audio_changed(self, *_args):
+        """The sound extras only matter when a sound source is on."""
+        on = bool(self.combo_mic.currentData()) or self.check_system.isChecked()
+        self.combo_audio_rate.setEnabled(on)
+        self.combo_audio_bitrate.setEnabled(on)
+
+    def _definition_height(self):
+        if self.tabs.currentIndex() == 1:
+            return int(self.combo_camera_definition.currentData() or 0)
+        return int(self.combo_screen_size.currentData() or 0)
+
+    def _output_size(self):
+        """The width and height the file will have, after any scaling."""
+        if self.tabs.currentIndex() == 1:
+            size = self.combo_camera_size.currentData()
+            width, height = (int(size[0]), int(size[1])) if size else (0, 0)
+        else:
+            monitor = self._monitor()
+            if monitor is None:
+                if self.monitors:
+                    left = min(int(m["x"]) for m in self.monitors)
+                    top = min(int(m["y"]) for m in self.monitors)
+                    right = max(int(m["x"]) + int(m["w"]) for m in self.monitors)
+                    bottom = max(int(m["y"]) + int(m["h"]) for m in self.monitors)
+                    width, height = right - left, bottom - top
+                else:
+                    screen = QApplication.primaryScreen()
+                    geo = screen.geometry() if screen is not None else None
+                    width = geo.width() if geo is not None else 0
+                    height = geo.height() if geo is not None else 0
+            elif self.combo_area.currentData() == "custom":
+                width = int(self.spin_w.value())
+                height = int(self.spin_h.value())
+            else:
+                width, height = int(monitor["w"]), int(monitor["h"])
+        target = self._definition_height()
+        if target and height and height > target:
+            width = max(2, int(round(width * (target / float(height)) / 2.0)) * 2)
+            height = target
+        return max(0, width), max(0, height)
+
+    def _refresh_summary(self, *_args):
+        """Say the picture size, the rate and an estimate of the file size."""
+        if not hasattr(self, "lbl_summary"):
+            return
+        width, height = self._output_size()
+        try:
+            fps = float(self.combo_fps.currentData() or 30)
+        except (TypeError, ValueError):
+            fps = 30.0
+        ext = self.combo_record_format.currentData() or ".mp4"
+        quality = self.combo_quality.currentData() or "Balanced"
+        factor = {"Best (larger file)": 1.6, "Balanced": 1.0,
+                  "Small file": 0.6}.get(quality, 1.0)
+        manual = self.radio_manual.isChecked()
+        seconds = 60 if manual else max(1, int(self.spin_seconds.value()))
+        picture = f"{width} x {height}" if width and height else "the camera's own size"
+        rate = max(0.2, (width * height * fps * 0.05 * factor) / 1e6) if width else 3.0
+        if ext == ".webm":
+            rate *= 0.8
+        megabytes = rate * seconds / 8.0
+        length = "each minute" if manual else f"{seconds} s"
+        self.lbl_summary.setText(
+            f"{picture} at {fps:g} fps, {ext.lstrip('.').upper()}, {quality}. "
+            f"About {rate:.1f} Mbit/s, or about {megabytes:.0f} MB for {length}.")
+
+    def _format_changed(self, *_args):
+        """Keep the file name in step with the file type."""
+        ext = self.combo_record_format.currentData() or ".mp4"
+        path = self.edit_path.text().strip()
+        stem, old = os.path.splitext(path)
+        if path and (old.lower() in RECORD_EXTS or not old):
+            self.edit_path.setText(stem + ext)
+        stem, _old = os.path.splitext(self._auto_path)
+        self._auto_path = stem + ext
+        self._refresh_summary()
+
+    def _fit_tabs(self):
+        """Give the tabs the height of the page they show, not the tallest page."""
+        page = self.tabs.currentWidget()
+        if page is None:
+            return
+        height = page.sizeHint().height() + self.tabs.tabBar().sizeHint().height() + 8
+        self.tabs.setMaximumHeight(max(120, height))
+
+    def _default_path(self, mode):
+        stem = "screen" if mode == "screen" else "webcam"
+        return os.path.normpath(os.path.join(
+            data_subfolder("recordings"),
+            f"{stem}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"))
+
+    def _screen_page(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        self.combo_screen = QComboBox()
+        self.combo_screen.addItem("All screens (full desktop)", None)
+        for monitor in self.monitors:
+            self.combo_screen.addItem(monitor["label"], monitor)
+        self.combo_screen.setCurrentIndex(1 if self.monitors else 0)
+        self.combo_screen.currentIndexChanged.connect(self._screen_changed)
+        form.addRow("Screen:", self.combo_screen)
+        self.combo_area = QComboBox()
+        self.combo_area.addItem("Full screen", "full")
+        self.combo_area.addItem("Custom area", "custom")
+        self.combo_area.currentIndexChanged.connect(self._area_changed)
+        form.addRow("Area:", self.combo_area)
+        self.area_box = QWidget()
+        grid = QGridLayout(self.area_box)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self.spin_x = QSpinBox(); self.spin_y = QSpinBox()
+        self.spin_w = QSpinBox(); self.spin_h = QSpinBox()
+        for spin in (self.spin_x, self.spin_y):
+            spin.setRange(-10000, 10000)
+        for spin in (self.spin_w, self.spin_h):
+            spin.setRange(2, 10000)
+        for row, (left_name, left_spin, right_name, right_spin) in enumerate((
+                ("Left", self.spin_x, "Top", self.spin_y),
+                ("Width", self.spin_w, "Height", self.spin_h))):
+            for column, (name, spin) in enumerate(((left_name, left_spin),
+                                                   (right_name, right_spin))):
+                label = QLabel(name)
+                label.setStyleSheet("color: #a1a1aa;")
+                grid.addWidget(label, row, column * 2)
+                grid.addWidget(spin, row, column * 2 + 1)
+        self.btn_area = QPushButton("Select Area...")
+        self.btn_area.clicked.connect(self._pick_area)
+        grid.addWidget(self.btn_area, 2, 0, 1, 4)
+        form.addRow("", self.area_box)
+        self.combo_screen_size = QComboBox()
+        for label, value in RECORD_DEFINITIONS:
+            self.combo_screen_size.addItem(label, value)
+        self.combo_screen_size.setCurrentIndex(
+            max(0, self.combo_screen_size.findData(1080)))
+        self.combo_screen_size.setToolTip(
+            "The height of the picture in the file. A smaller definition makes a "
+            "smaller file. A definition bigger than the screen does not add detail, "
+            "so the recorder does not use it.")
+        form.addRow("Output definition:", self.combo_screen_size)
+        self.check_cursor = QCheckBox("Show the mouse pointer in the recording")
+        self.check_cursor.setChecked(True)
+        form.addRow("", self.check_cursor)
+        note = QLabel("A custom area is measured inside the screen you pick. "
+                      "The selected screen is recorded on its own.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #71717a; font-size: 11px;")
+        form.addRow(note)
+        return page
+
+    def _webcam_page(self):
+        page = QWidget()
+        form = QFormLayout(page)
+        row = QHBoxLayout()
+        self.combo_camera = QComboBox()
+        if self.cameras:
+            for name in self.cameras:
+                self.combo_camera.addItem(name, name)
+        else:
+            self.combo_camera.addItem("Default camera", "default")
+        self.btn_refresh = QPushButton("Scan Again")
+        self.btn_refresh.setToolTip("Look for screens, cameras and microphones again")
+        self.btn_refresh.clicked.connect(self._rescan)
+        row.addWidget(self.combo_camera, 1)
+        row.addWidget(self.btn_refresh)
+        form.addRow("Camera:", row)
+        self.combo_camera_size = QComboBox()
+        for name, size in RECORD_SIZES:
+            self.combo_camera_size.addItem(name, size)
+        self.combo_camera_size.setToolTip(
+            "The size the camera is asked for. Most cameras offer 720p and 1080p.")
+        form.addRow("Capture size:", self.combo_camera_size)
+        self.combo_camera_definition = QComboBox()
+        for label, value in RECORD_DEFINITIONS:
+            self.combo_camera_definition.addItem(label, value)
+        self.combo_camera_definition.setToolTip(
+            "The height of the picture in the file. Pick Full HD or HD to shrink a "
+            "4K camera picture to a smaller file.")
+        form.addRow("Output definition:", self.combo_camera_definition)
+        self.check_mirror = QCheckBox("Mirror the camera picture")
+        form.addRow("", self.check_mirror)
+        note = QLabel("The webcam records its own picture. Pick a microphone below to "
+                      "add a voice-over. The camera light stays on while it records.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #71717a; font-size: 11px;")
+        form.addRow(note)
+        return page
+
+    def _mode_changed(self, _index):
+        mode = "webcam" if self.tabs.currentIndex() == 1 else "screen"
+        new_path = self._default_path(mode)
+        if self.edit_path.text().strip() == self._auto_path:
+            self.edit_path.setText(new_path)
+            self._auto_path = new_path
+        self._fit_tabs()
+        self._refresh_summary()
+
+    def _scan_text(self):
+        screens = len(self.monitors)
+        cameras = len(self.cameras)
+        microphones = len(self.audio_devices)
+        return (f"Found {screens} screen{'s' if screens != 1 else ''}, "
+                f"{cameras} camera{'s' if cameras != 1 else ''} and "
+                f"{microphones} microphone{'s' if microphones != 1 else ''} just now.")
+
+    def _fill_system_option(self):
+        self._system_device = ""
+        for name in self.audio_devices:
+            low = name.lower()
+            if any(token in low for token in ("stereo mix", "what u hear",
+                                              "loopback", "wave out")):
+                self._system_device = name
+                break
+        if self._system_device:
+            self.check_system.setText("Also record computer sound (Stereo Mix)")
+            self.check_system.setToolTip("This records the Stereo Mix device.")
+            self.check_system.setEnabled(True)
+        else:
+            self.check_system.setText("Computer sound is off (no Stereo Mix device)")
+            self.check_system.setToolTip(
+                "Windows and the sound driver did not offer a Stereo Mix device. "
+                "Use a microphone for sound.")
+            self.check_system.setEnabled(False)
+
+    def _rescan(self):
+        """Check screens, cameras and microphones again, without losing a choice."""
+        current = self._monitor()
+        all_screens = current is None
+        screen_key = None
+        if current is not None:
+            screen_key = (current.get("name"), current.get("x"), current.get("y"),
+                          current.get("w"), current.get("h"))
+        camera = self.combo_camera.currentData()
+        mic = self.combo_mic.currentData()
+        old_area = self.combo_area.currentData()
+        old_region = (self.spin_x.value(), self.spin_y.value(),
+                      self.spin_w.value(), self.spin_h.value())
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            monitors = record_monitors()
+            cameras, audio_devices = list_record_devices(self.ffmpeg)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Record", f"Could not scan the devices:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.monitors = monitors
+        self.cameras = cameras
+        self.audio_devices = audio_devices
+
+        self.combo_screen.blockSignals(True)
+        self.combo_screen.clear()
+        self.combo_screen.addItem("All screens (full desktop)", None)
+        for monitor in self.monitors:
+            self.combo_screen.addItem(monitor["label"], monitor)
+        target = 0
+        if not all_screens:
+            for i, monitor in enumerate(self.monitors, 1):
+                key = (monitor.get("name"), monitor.get("x"), monitor.get("y"),
+                       monitor.get("w"), monitor.get("h"))
+                if screen_key == key:
+                    target = i
+                    break
+            else:
+                for i, monitor in enumerate(self.monitors, 1):
+                    if monitor.get("primary"):
+                        target = i
+                        break
+                else:
+                    target = 1 if self.monitors else 0
+        self.combo_screen.setCurrentIndex(target)
+        self.combo_screen.blockSignals(False)
+
+        self.combo_camera.blockSignals(True)
+        self.combo_camera.clear()
+        for name in self.cameras:
+            self.combo_camera.addItem(name, name)
+        if not self.cameras:
+            self.combo_camera.addItem("Default camera", "default")
+        index = self.combo_camera.findData(camera)
+        self.combo_camera.setCurrentIndex(max(0, index))
+        self.combo_camera.blockSignals(False)
+
+        self.combo_mic.blockSignals(True)
+        self.combo_mic.clear()
+        self.combo_mic.addItem("No microphone", "")
+        for name in self.audio_devices:
+            self.combo_mic.addItem(name, name)
+        index = self.combo_mic.findData(mic)
+        self.combo_mic.setCurrentIndex(max(0, index))
+        self.combo_mic.blockSignals(False)
+
+        self._fill_system_option()
+        self._screen_changed()
+        if old_area == "custom" and target:
+            monitor = self._monitor()
+            if monitor is not None:
+                x = max(0, min(monitor["w"] - 2, int(old_region[0])))
+                y = max(0, min(monitor["h"] - 2, int(old_region[1])))
+                w = max(2, min(monitor["w"] - x, int(old_region[2])))
+                h = max(2, min(monitor["h"] - y, int(old_region[3])))
+                self.spin_x.setValue(x); self.spin_y.setValue(y)
+                self.spin_w.setValue(w); self.spin_h.setValue(h)
+                self.combo_area.setCurrentIndex(1)
+        self._area_changed()
+        self._fit_tabs()
+        self.lbl_scan.setText(self._scan_text())
+
+    def _monitor(self):
+        data = self.combo_screen.currentData()
+        return data if isinstance(data, dict) else None
+
+    def _screen_changed(self, *_args):
+        monitor = self._monitor()
+        self.combo_area.setEnabled(monitor is not None)
+        if monitor is None:
+            self.combo_area.setCurrentIndex(0)
+            self._area_changed()
+            return
+        self.spin_x.setValue(0)
+        self.spin_y.setValue(0)
+        self.spin_w.setValue(max(2, monitor["w"]))
+        self.spin_h.setValue(max(2, monitor["h"]))
+        self._area_changed()
+
+    def _area_changed(self, *_args):
+        custom = (self.combo_area.currentData() == "custom" and
+                  self._monitor() is not None)
+        for spin in (self.spin_x, self.spin_y, self.spin_w, self.spin_h):
+            spin.setEnabled(custom)
+        self.btn_area.setEnabled(custom)
+
+    def _pick_area(self):
+        monitor = self._monitor()
+        if monitor is None:
+            QMessageBox.information(self, "Select Area", "Pick one screen first.")
+            return
+        screen = monitor.get("screen") or QApplication.primaryScreen()
+        if screen is None:
+            QMessageBox.information(self, "Select Area", "No screen answered.")
+            return
+        self.hide()
+        try:
+            chooser = RegionSelectDialog(screen, self)
+            accepted = chooser.exec() == QDialog.DialogCode.Accepted
+            rect = chooser.selected_rect
+        finally:
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        if not accepted or rect is None:
+            return
+        sx = float(monitor.get("scale_x", 1.0) or 1.0)
+        sy = float(monitor.get("scale_y", 1.0) or 1.0)
+        x = max(0, min(monitor["w"] - 2, int(round(rect.x() * sx))))
+        y = max(0, min(monitor["h"] - 2, int(round(rect.y() * sy))))
+        w = max(2, min(monitor["w"] - x, int(round(rect.width() * sx))))
+        h = max(2, min(monitor["h"] - y, int(round(rect.height() * sy))))
+        self.spin_x.setValue(x); self.spin_y.setValue(y)
+        self.spin_w.setValue(w); self.spin_h.setValue(h)
+        self.combo_area.setCurrentIndex(1)
+        self._area_changed()
+
+    def _browse(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the Recording", self.edit_path.text(),
+            "Video (*.mp4 *.mov *.mkv *.webm *.avi);;All Files (*)")
+        if path:
+            self.edit_path.setText(path)
+
+    def values(self):
+        mode = "webcam" if self.tabs.currentIndex() == 1 else "screen"
+        path = self.edit_path.text().strip()
+        ext = self.combo_record_format.currentData() or ".mp4"
+        if path:
+            stem, old = os.path.splitext(path)
+            if old.lower() not in RECORD_EXTS:
+                path = (stem or path) + ext
+        monitor = self._monitor()
+        area = "custom" if (monitor is not None and
+                             self.combo_area.currentData() == "custom") else "full"
+        region = None
+        if area == "custom":
+            region = (int(self.spin_x.value()), int(self.spin_y.value()),
+                      int(self.spin_w.value()), int(self.spin_h.value()))
+        return {
+            "mode": mode, "path": path, "screen": monitor, "area": area,
+            "region": region, "definition": self._definition_height(),
+            "format": ext, "cursor": bool(self.check_cursor.isChecked()),
+            "camera": self.combo_camera.currentData() or self.combo_camera.currentText(),
+            "size": self.combo_camera_size.currentData(),
+            "mirror": bool(self.check_mirror.isChecked()),
+            "mic": self.combo_mic.currentData() or "",
+            "system": self._system_device if self.check_system.isChecked() else "",
+            "audio_rate": int(self.combo_audio_rate.currentData() or 48000),
+            "audio_bitrate": int(self.combo_audio_bitrate.currentData() or 160),
+            "fps": float(self.combo_fps.currentData() or 30),
+            "quality": self.combo_quality.currentData() or "Balanced",
+            "fixed": bool(self.radio_fixed.isChecked()),
+            "seconds": int(self.spin_seconds.value()),
+            "countdown": int(self.combo_countdown.currentData() or 0),
+            "add": bool(self.check_add.isChecked()),
+        }
+
+    def accept(self):
+        if not self.ffmpeg:
+            QMessageBox.warning(self, "Record", "ffmpeg is missing. Install imageio-ffmpeg first.")
+            return
+        if not self.edit_path.text().strip():
+            QMessageBox.warning(self, "Record", "Choose a file name.")
+            return
+        if self.tabs.currentIndex() == 1:
+            camera = self.combo_camera.currentData() or ""
+            if sys.platform.startswith("win") and camera in ("", "default"):
+                QMessageBox.warning(self, "Record", "Pick a camera. Press Refresh if the list is empty.")
+                return
+        monitor = self._monitor()
+        if (monitor is not None and self.combo_area.currentData() == "custom"):
+            if (self.spin_w.value() < 2 or self.spin_h.value() < 2 or
+                    self.spin_x.value() < 0 or self.spin_y.value() < 0 or
+                    self.spin_x.value() + self.spin_w.value() > monitor["w"] or
+                    self.spin_y.value() + self.spin_h.value() > monitor["h"]):
+                QMessageBox.warning(self, "Record",
+                                    "The custom area must fit inside the selected screen.")
+                return
+        super().accept()
+
+
+def _clear_qt_layout(layout):
+    """Take every widget and layout out of a layout and delete it."""
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        child = item.layout()
+        if widget is not None:
+            widget.deleteLater()
+        elif child is not None:
+            _clear_qt_layout(child)
+
+
+def rgb_to_qpixmap(rgb):
+    """An RGB uint8 picture as a Qt pixmap."""
+    rgb = np.ascontiguousarray(rgb)
+    h, w = rgb.shape[:2]
+    image = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+    return QPixmap.fromImage(image)
+
+
+class PreviewAudioStream(QIODevice):
+    """Stereo PCM in memory for QAudioSink. It seeks by sample and fades in."""
+
+    def __init__(self, samples, rate=48000, fade_ms=6.0, parent=None):
+        super().__init__(parent)
+        data = np.asarray(samples, np.float32)
+        if data.ndim == 1:
+            data = data[:, None]
+        if data.ndim != 2 or not data.size:
+            data = np.zeros((1, 2), np.float32)
+        if data.shape[1] == 1:
+            data = np.repeat(data, 2, axis=1)
+        elif data.shape[1] > 2:
+            data = data[:, :2]
+        data = np.nan_to_num(data, nan=0.0, posinf=1.0, neginf=-1.0)
+        pcm = np.round(np.clip(data, -1.0, 1.0) * 32767.0).astype(np.int16)
+        self.pcm = np.ascontiguousarray(pcm, dtype=np.int16)
+        self.rate = max(8000, int(rate))
+        self.channels = 2
+        self.frame_count = int(self.pcm.shape[0])
+        self.fade_frames = max(1, int(round(self.rate * max(0.0, float(fade_ms)) / 1000.0)))
+        self._frame_pos = 0
+        self._fade_start = 0
+        self._fade_end = 0
+        self._lock = threading.Lock()
+        self.open(QIODevice.OpenModeFlag.ReadOnly)
+
+    def isSequential(self):
+        return True
+
+    def bytesAvailable(self):
+        with self._lock:
+            return max(0, (self.frame_count - self._frame_pos) * 4)
+
+    def current_sample(self):
+        with self._lock:
+            return int(self._frame_pos)
+
+    def seek_sample(self, sample, fade=True):
+        """Move to a stereo sample and fade the next few milliseconds in."""
+        with self._lock:
+            sample = max(0, min(int(self.frame_count), int(sample)))
+            self._frame_pos = sample
+            if fade and sample < self.frame_count and self.fade_frames > 0:
+                self._fade_start = sample
+                self._fade_end = min(self.frame_count, sample + self.fade_frames)
+            else:
+                self._fade_start = self._fade_end = 0
+
+    def readData(self, maxlen):
+        try:
+            maxlen = int(maxlen)
+        except (TypeError, ValueError):
+            return b""
+        with self._lock:
+            start = self._frame_pos
+            take = min(maxlen // 4, self.frame_count - start)
+            if take <= 0:
+                return b""
+            chunk = self.pcm[start:start + take].copy()
+            if self._fade_end > start:
+                left = max(start, self._fade_start)
+                right = min(start + take, self._fade_end)
+                if right > left:
+                    steps = (np.arange(left, right, dtype=np.float32)
+                             - float(self._fade_start))
+                    ramp = steps / float(max(1, self.fade_frames))
+                    part = chunk[left - start:right - start].astype(np.float32)
+                    part *= ramp[:, None]
+                    chunk[left - start:right - start] = np.round(part).astype(np.int16)
+            self._frame_pos = start + take
+            return chunk.tobytes()
+
+    def writeData(self, *_args):
+        return 0
+
+
+class PreviewClock:
+    """A smooth picture clock. Sound time is the master; wall time is backup."""
+
+    MAX_EXTRAPOLATE_MS = 90.0
+
+    def __init__(self, now_fn=None):
+        self._now = now_fn or time.monotonic
+        self._running = False
+        self._paused = False
+        self._audio_reader = None
+        self._use_audio = False
+        self._waiting = False
+        self._pic_base = 0.0
+        self._wall_base = 0.0
+        self._audio_base = 0.0
+        self._audio_seen = 0.0
+        self._audio_wall = 0.0
+        self._pic_at_audio = 0.0
+        self._last_pic = 0.0
+
+    def start(self, position_ms, audio_reader=None):
+        """Start at a picture time. The picture waits for the sound to start."""
+        now = float(self._now())
+        self._running = True
+        self._paused = False
+        self._pic_base = float(position_ms)
+        self._last_pic = self._pic_base
+        self._audio_reader = audio_reader
+        self._use_audio = False
+        self._waiting = False
+        observed = self._read_audio() if audio_reader is not None else None
+        if observed is not None:
+            self._use_audio = True
+            self._waiting = True
+            self._audio_base = float(observed)
+            self._audio_seen = float(observed)
+            self._audio_wall = now
+            self._pic_at_audio = self._pic_base
+        else:
+            self._wall_base = now
+
+    def _read_audio(self):
+        if self._audio_reader is None:
+            return None
+        try:
+            value = self._audio_reader()
+        except Exception:
+            return None
+        if value is None:
+            return None
+        try:
+            return max(0.0, float(value))
+        except (TypeError, ValueError):
+            return None
+
+    def _fall_back(self, now):
+        self._use_audio = False
+        self._waiting = False
+        self._pic_base = self._last_pic
+        self._wall_base = now
+
+    def position_ms(self):
+        """The picture time now, in milliseconds."""
+        if not self._running:
+            return self._last_pic
+        if self._paused:
+            return self._last_pic
+        now = float(self._now())
+        if not self._use_audio:
+            self._last_pic = self._pic_base + max(0.0, (now - self._wall_base) * 1000.0)
+            return self._last_pic
+        observed = self._read_audio()
+        if observed is None:
+            self._fall_back(now)
+            self._last_pic = self._pic_base + max(0.0, (now - self._wall_base) * 1000.0)
+            return self._last_pic
+        if self._waiting:
+            if observed <= self._audio_base + 1e-6:
+                self._last_pic = self._pic_base
+                return self._last_pic
+            self._waiting = False
+            self._audio_seen = observed
+            self._audio_wall = now
+            self._pic_at_audio = self._pic_base + (observed - self._audio_base)
+            self._last_pic = self._pic_at_audio
+            return self._last_pic
+        if observed > self._audio_seen + 1e-9:
+            self._pic_at_audio += observed - self._audio_seen
+            self._audio_seen = observed
+            self._audio_wall = now
+        extra = max(0.0, (now - self._audio_wall) * 1000.0)
+        extra = min(extra, self.MAX_EXTRAPOLATE_MS)
+        self._last_pic = self._pic_at_audio + extra
+        return self._last_pic
+
+    @staticmethod
+    def frame_from_position(position_ms, fps, total_frames=None):
+        """The nearest frame to a time. This gives a half-frame tolerance."""
+        fps = max(1e-6, float(fps or 30.0))
+        index = int(math.floor(float(position_ms) * fps / 1000.0 + 0.5))
+        index = max(0, index)
+        if total_frames is not None:
+            index = min(max(0, int(total_frames) - 1), index)
+        return index
+
+    def frame_index(self, fps, total_frames=None):
+        """The nearest frame to the clock. This gives a half-frame tolerance."""
+        return self.frame_from_position(self.position_ms(), fps, total_frames)
+
+    def finish_audio(self):
+        """The sound stream ended. The picture runs on wall time from here."""
+        if not self._running or self._paused:
+            return self._last_pic
+        now = float(self._now())
+        position = self.position_ms()
+        self._use_audio = False
+        self._waiting = False
+        self._pic_base = position
+        self._last_pic = position
+        self._wall_base = now
+        return position
+
+    def pause(self):
+        if not self._running or self._paused:
+            return self._last_pic
+        self._last_pic = self.position_ms()
+        self._paused = True
+        return self._last_pic
+
+    def resume(self):
+        if not self._running or not self._paused:
+            return self._last_pic
+        now = float(self._now())
+        self._paused = False
+        self._pic_base = self._last_pic
+        if self._use_audio:
+            observed = self._read_audio()
+            if observed is None:
+                self._fall_back(now)
+            else:
+                self._audio_base = observed
+                self._audio_seen = observed
+                self._audio_wall = now
+                self._pic_at_audio = self._last_pic
+                self._waiting = True
+        else:
+            self._wall_base = now
+        return self._last_pic
+
+    def seek(self, position_ms, wait_for_audio=True):
+        """Move the clock at once. The sound stream moves to the same sample."""
+        now = float(self._now())
+        self._pic_base = float(position_ms)
+        self._last_pic = self._pic_base
+        self._pic_at_audio = self._pic_base
+        if self._use_audio:
+            observed = self._read_audio()
+            if observed is None:
+                self._fall_back(now)
+            else:
+                self._audio_base = observed
+                self._audio_seen = observed
+                self._audio_wall = now
+                self._waiting = bool(wait_for_audio)
+        else:
+            self._wall_base = now
+        return self._last_pic
+
+    def stop(self):
+        if self._running:
+            self._last_pic = self.position_ms()
+        self._running = False
+        self._paused = False
+        self._waiting = False
+
+    def is_running(self):
+        return bool(self._running)
+
+    def is_paused(self):
+        return bool(self._paused)
+
+    def is_waiting(self):
+        return bool(self._waiting)
+
+    def uses_audio(self):
+        return bool(self._use_audio)
+
+
+# A QThread must never be destroyed while it still runs. Qt stops the whole
+# app with a hard abort when that happens. A thread that is still busy when its
+# window closes is moved here, so it can end by itself in peace.
+_ORPHAN_THREADS = []
+
+
+def _keep_thread_alive(worker):
+    """Let a still-running thread finish without taking the app with it."""
+    try:
+        worker.setParent(None)
+    except Exception:
+        pass
+    try:
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(lambda: _drop_orphan(worker))
+    except Exception:
+        pass
+    _ORPHAN_THREADS.append(worker)
+
+
+def _drop_orphan(worker):
+    try:
+        _ORPHAN_THREADS.remove(worker)
+    except ValueError:
+        pass
+
+
+class PreviewFrameJob(QThread):
+    """Draw one preview frame from a project snapshot off the main thread."""
+
+    done = pyqtSignal(int, int, object, bool)
+
+    def __init__(self, generation, frame, project, size, parent=None):
+        super().__init__(parent)
+        self.generation = int(generation)
+        self.frame = int(frame)
+        self.project = project
+        self.size = (int(size[0]), int(size[1]))
+        self.cancelled = False
+
+    def run(self):
+        rgb = None
+        ok = False
+        try:
+            rgb = self.project.render_frame(self.frame, self.size)
+            ok = rgb is not None
+        except Exception as exc:
+            ok = False
+            try:
+                omp_support.log_error("Video preview frame %d" % self.frame, exc)
+            except Exception:
+                pass
+        if self.cancelled:
+            return
+        self.done.emit(self.generation, self.frame, rgb, ok)
+
+
+class VideoWorkspace(QWidget):
+    """The video tab: preview, clip inspector and the timeline rows."""
+
+    def __init__(self, app_ref=None):
+        super().__init__(app_ref)
+        self.app = app_ref
+        self.project = None
+        self.playhead = 0
+        self._slider_guard = False
+        self._inspector_guard = False
+        self._mode_guard = False
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(140)
+        self._resize_timer.timeout.connect(self.update_preview)
+        self._recording = None
+        self._record_poll = QTimer(self)
+        self._record_poll.setInterval(250)
+        self._record_poll.timeout.connect(self._poll_recording)
+        self._preview_sink = None
+        self._preview_stream = None
+        self._preview_device_id = ""
+        self._preview_mix = None
+        self._preview_rate = 48000
+        self._preview_audio_key = None
+        self._preview_audio_missing = False
+        self._preview_audio_failed = False
+        self._output_devices = []
+        self._tick_seek = False
+        self._paused = False
+        self._audio_resume_restart = False
+        # The smooth picture clock. Sound time is the master.
+        self._play_clock = PreviewClock()
+        # The preview worker draws one frame at a time from a project snapshot.
+        self._preview_generation = 0
+        self._preview_snapshot = None
+        self._preview_snapshot_generation = 0
+        self._preview_snapshot_key = None
+        self._preview_snapshot_data = None
+        self._preview_snapshot_quality = "full"
+        self._preview_pending = None
+        self._preview_running = None
+        self._preview_worker = None
+        self._preview_last_request = 0.0
+        # The preview size the user picks. It is not saved in the project,
+        # and it never changes the export.
+        self.preview_quality = "full"
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._abort_recording)
+            app.aboutToQuit.connect(self._shutdown_audio)
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self._tick)
+        self.setAcceptDrops(True)
+        self._build_ui()
+
+    # --- building ---------------------------------------------------------
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(5)
+
+        # The film-kind picker lives in the Workstation menu of the main
+        # window (see OmniPixelApp._setup_menu), not in this tab.
+        self.mode_widget = QWidget()
+        mode_box = QVBoxLayout(self.mode_widget)
+        mode_box.setContentsMargins(8, 4, 8, 6)
+        mode_box.setSpacing(3)
+        mode_bar = QHBoxLayout()
+        mode_bar.setSpacing(6)
+        mode_title = QLabel("Film kind:")
+        mode_title.setStyleSheet("color: #d4d4d8; font-weight: bold;")
+        self.combo_mode = QComboBox()
+        self.combo_mode.setMinimumWidth(200)
+        self.combo_mode.setMaxVisibleItems(22)
+        self.combo_mode.setToolTip(
+            "Pick the kind of film. The workbench sets the frame, the rows, "
+            "the sound levels and the clip defaults to suit it.")
+        for group in ("Base", "Genres", "Forms"):
+            modes = [mode for mode in GENRE_MODES if mode["group"] == group]
+            if not modes:
+                continue
+            if self.combo_mode.count():
+                self.combo_mode.insertSeparator(self.combo_mode.count())
+            for mode in modes:
+                self.combo_mode.addItem(mode["label"], mode["key"])
+        self.combo_mode.currentIndexChanged.connect(self._mode_changed)
+        mode_bar.addWidget(mode_title)
+        mode_bar.addWidget(self.combo_mode, 1)
+        mode_box.addLayout(mode_bar)
+        self.lbl_mode = QLabel("")
+        self.lbl_mode.setWordWrap(True)
+        self.lbl_mode.setMaximumWidth(320)
+        self.lbl_mode.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        mode_box.addWidget(self.lbl_mode)
+
+        top = QHBoxLayout()
+        top.setSpacing(4)
+        for label, tip, slot in (
+                ("Add Video...", "Put a video on the timeline", self.add_videos),
+                ("Add Image...", "Put a still picture on the timeline", self.add_image),
+                ("Add PIP...", "Put a picture or video in a small box on top", self.add_pip),
+                ("Add Music...", "Use a sound file under the whole video", self.add_music),
+                ("Add Audio Row", "Add another sound row under the video",
+                 self.add_audio_row),
+                ("Add PIP Row", "Add another picture row over the video",
+                 self.add_pip_row),
+                ("Record...", "Record a screen or the webcam, with sound and a countdown", self.record_capture)):
+            btn = QPushButton(label)
+            btn.setToolTip(tip)
+            # clicked sends a checked flag. Drop it, so the slot gets no path.
+            btn.clicked.connect(lambda _checked=False, slot=slot: slot())
+            top.addWidget(btn)
+        top.addStretch(1)
+        btn_publish = QPushButton("Publish...")
+        btn_publish.setToolTip("Export for a platform and open its upload page")
+        btn_publish.clicked.connect(self.publish)
+        btn_export = QPushButton("Export...")
+        btn_export.setObjectName("primary")
+        btn_export.setToolTip("Write the finished video to a file")
+        btn_export.clicked.connect(self.export_video)
+        btn_save_as = QPushButton("Save As...")
+        btn_save_as.setToolTip("Save as any file type, size, quality and sound")
+        btn_save_as.clicked.connect(lambda _checked=False: self.save_as_video())
+        top.addWidget(btn_publish)
+        top.addWidget(btn_export)
+        top.addWidget(btn_save_as)
+        root.addLayout(top)
+
+        body = QHBoxLayout()
+        body.setSpacing(6)
+        left = QVBoxLayout()
+        left.setSpacing(4)
+        self.preview = QLabel("Empty video. Add a video or a picture to start.")
+        self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview.setMinimumHeight(250)
+        self.preview.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                   QSizePolicy.Policy.Expanding)
+        self.preview.setStyleSheet("background: #08080a; color: #71717a;"
+                                   "border: 1px solid #27272a; border-radius: 4px;")
+        self.preview.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu)
+        self.preview.customContextMenuRequested.connect(self._preview_menu)
+        self.preview.setToolTip(
+            "Right-click the preview to change its quality. A lower quality "
+            "draws and plays faster. It does not change the project or the "
+            "exported file.")
+        left.addWidget(self.preview, 1)
+
+        transport = QHBoxLayout()
+        transport.setSpacing(4)
+        self.btn_play = QPushButton("Play")
+        self.btn_play.setFixedWidth(70)
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.btn_stop = QPushButton("Stop")
+        self.btn_stop.setFixedWidth(70)
+        self.btn_stop.clicked.connect(self.stop_play)
+        self.slider_time = QSlider(Qt.Orientation.Horizontal)
+        self.slider_time.setRange(0, 0)
+        self.slider_time.valueChanged.connect(self._slider_seek)
+        self.lbl_time = QLabel("0:00.0 / 0:00.0")
+        self.lbl_time.setStyleSheet("color: #a1a1aa; font-family: Consolas;")
+        self.lbl_time.setMinimumWidth(130)
+        self.lbl_format = QLabel("")
+        self.lbl_format.setStyleSheet("color: #71717a; font-size: 11px;")
+        transport.addWidget(self.btn_play)
+        transport.addWidget(self.btn_stop)
+        transport.addWidget(self.slider_time, 1)
+        transport.addWidget(self.lbl_time)
+        transport.addWidget(self.lbl_format)
+        left.addLayout(transport)
+
+        sound_row = QHBoxLayout()
+        sound_row.setSpacing(6)
+        self.lbl_sound = QLabel("Press Play to hear the clip sound and the music.")
+        self.lbl_sound.setStyleSheet("color: #71717a; font-size: 11px;")
+        sound_row.addWidget(self.lbl_sound, 1)
+        output_label = QLabel("Listen through:")
+        output_label.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        sound_row.addWidget(output_label)
+        self.combo_output = QComboBox()
+        self.combo_output.setMinimumWidth(190)
+        self.combo_output.setMaximumWidth(280)
+        self.combo_output.setToolTip(
+            "Pick the speakers or headphones for preview sound. "
+            "The list is read again each time this video editor opens.")
+        self.refresh_output_devices()
+        self.combo_output.currentIndexChanged.connect(self._output_changed)
+        sound_row.addWidget(self.combo_output)
+        left.addLayout(sound_row)
+        body.addLayout(left, 1)
+
+        right = QScrollArea()
+        right.setWidgetResizable(True)
+        right.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right.setFixedWidth(318)
+        self.inspector_holder = QWidget()
+        self.inspector = QVBoxLayout(self.inspector_holder)
+        self.inspector.setContentsMargins(2, 2, 2, 2)
+        self.inspector.setSpacing(6)
+        right.setWidget(self.inspector_holder)
+        body.addWidget(right)
+        root.addLayout(body, 1)
+
+        self.timeline = VideoTimelineView(self)
+        self.timeline.seekRequested.connect(self.seek)
+        self.timeline.clipSelected.connect(self._clip_selected)
+        self.timeline.captionActivated.connect(self._caption_edit)
+        self.timeline.audioActivated.connect(self._audio_row_clicked)
+        self.timeline.timelineChanged.connect(self._timeline_moved)
+        root.addWidget(self.timeline)
+
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        root.addWidget(self.status)
+
+        self._rebuild_inspector()
+        self._update_transport()
+
+    # --- speaker and headphone picker ------------------------------------
+    def refresh_output_devices(self):
+        """Read the speakers and headphones again when this editor opens."""
+        combo = getattr(self, "combo_output", None)
+        if combo is None:
+            return
+        wanted = ""
+        if self.app is not None:
+            wanted = str(getattr(self.app, "audio_output_id", "") or "")
+        if not wanted:
+            wanted = create_audio.preferred_audio_output()
+        self._output_devices = create_audio.fill_audio_output_combo(
+            combo, wanted)
+        if self._preview_sink is not None:
+            self._apply_preview_audio_output()
+
+    def _output_changed(self, _index=None):
+        """Use the picked speakers or headphones for video preview sound."""
+        device_id = str(self.combo_output.currentData() or "")
+        create_audio.remember_audio_output(device_id)
+        if self.app is not None and hasattr(self.app, "_remember_audio_output"):
+            try:
+                self.app._remember_audio_output(device_id)
+            except Exception:
+                pass
+        self._apply_preview_audio_output()
+        name = self.combo_output.currentText() or "System default"
+        self._say(f"Preview sound will play through {name}.")
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh_output_devices()
+
+    # --- project ---------------------------------------------------------
+    def set_project(self, project, playhead=0):
+        same_project = project is not None and project is self.project
+        self.stop_play()
+        self.refresh_output_devices()
+        if not same_project:
+            self._clear_preview_audio()
+        self.project = project if project is not None else VideoProject()
+        self.playhead = max(0, int(playhead or 0))
+        self.timeline.set_project(self.project)
+        if hasattr(self, "lbl_sound") and not same_project:
+            self.lbl_sound.setText("Press Play to hear the clip sound and the music.")
+        self.refresh()
+
+    def _project(self):
+        if self.project is None:
+            self.project = VideoProject()
+            self.timeline.set_project(self.project)
+        return self.project
+
+    # --- the workstation mode ----------------------------------------
+    def _sync_mode_box(self):
+        """Show the mode of the open project in the selector."""
+        if not hasattr(self, "combo_mode"):
+            return
+        project = self.project
+        key = str(getattr(project, "genre", "normal") or "normal")
+        mode = GENRE_MODE_BY_KEY.get(key) or GENRE_MODE_BY_KEY["normal"]
+        index = self.combo_mode.findData(mode["key"])
+        if index < 0:
+            index = 0
+        self._mode_guard = True
+        self.combo_mode.setCurrentIndex(index)
+        self._mode_guard = False
+        if hasattr(self, "lbl_mode"):
+            text = mode["note"]
+            if project is not None and float(getattr(project, "cut_guide", 0) or 0) > 0:
+                text += "  Cut guide: 1 line each %.1f s." % float(project.cut_guide)
+            self.lbl_mode.setText(text)
+
+    def _mode_changed(self, _index=None):
+        if self._mode_guard:
+            return
+        key = self.combo_mode.currentData()
+        if not key:
+            return
+        self.apply_mode(key)
+
+    def apply_mode(self, key, announce=True):
+        """Set the workbench to suit a genre or a form."""
+        mode = GENRE_MODE_BY_KEY.get(str(key)) or GENRE_MODE_BY_KEY["normal"]
+        project = self._project()
+        project.genre = mode["key"]
+        project.cut_guide = float(mode["cut"])
+        project.image_seconds = float(mode["still"])
+        project.default_transition = str(mode["transition"])
+        project.width, project.height = mode["size"]
+        profile = mode_profile(mode["key"])
+        project.row_names = {str(index + 1): name.upper()[:8]
+                             for index, name in enumerate(profile["rows"])}
+        project.mode_checks = {}
+        project.caption_style = profile["caption"]
+        project.target_seconds = profile["target"]
+        if mode["key"] != "normal":
+            project.music_volume = int(mode["music"])
+            project.duck_music = bool(mode["duck"])
+            project.audio_rows = max(1, int(project.audio_rows or 1),
+                                     int(mode["audio"]), 1 + len(profile["rows"]))
+            project.overlay_rows = max(1, int(project.overlay_rows or 1),
+                                       int(mode["pip"]))
+        self._mark_dirty()
+        self.refresh()
+        if announce:
+            self._say("Workstation: %s. %s" % (mode["label"], mode["note"]))
+
+    def _normal_mode(self):
+        """Go back to the plain layout."""
+        self.apply_mode("normal")
+
+    def _target_changed(self, value):
+        """Keep the target length of the mode in the project."""
+        if self.project is None or self._inspector_guard:
+            return
+        self.project.target_seconds = max(0.0, float(value))
+        self._mark_dirty()
+        self.timeline.update()
+
+    def make_mode_music(self):
+        """Write the music cue of the mode into the music bed."""
+        project = self._project()
+        profile = mode_profile(getattr(project, "genre", "normal"))
+        cue = profile["cues"][0] if profile["cues"] else None
+        if cue is None:
+            self._say("This mode has no music cue.")
+            return
+        row, preset, level = cue
+        try:
+            spec = create_audio.preset_song(preset)
+            sound, rate = create_audio.render_song(spec)
+        except Exception as exc:
+            QMessageBox.warning(self, "Mode Music",
+                                "The music could not be made:\n%s" % exc)
+            return
+        folder = data_subfolder("music")
+        path = os.path.join(folder, "%s - %s.wav"
+                            % (profile["mode"]["label"], preset))
+        try:
+            write_wav(path, sound, rate)
+        except Exception as exc:
+            QMessageBox.warning(self, "Mode Music",
+                                "The file could not be written:\n%s" % exc)
+            return
+        project.music_path = path
+        project.music_volume = max(0, min(100, int(level)))
+        self._mark_dirty()
+        self.refresh()
+        self._say("Music bed: %s, %s at %d %% for the %s row. The sound loops "
+                  "to the end." % (os.path.basename(path), preset,
+                                   project.music_volume, row))
+
+    def add_mode_shots(self):
+        """Put the starter shots of the mode on the TEXT row as a plan."""
+        project = self._project()
+        profile = mode_profile(getattr(project, "genre", "normal"))
+        shots = profile["shots"]
+        if not shots:
+            self._say("This mode has no starter shots.")
+            return
+        start = self.playhead / max(1.0, project.fps)
+        style = str(getattr(project, "caption_style", "caption") or "caption")
+        for index, shot in enumerate(shots):
+            at = start + index * 2.0
+            project.add_caption("SHOT %d: %s" % (index + 1, shot), at, at + 1.8,
+                                style)
+        self._mark_dirty()
+        self.refresh()
+        self._say("%d starter shots are on the TEXT row. Change or delete them "
+                  "as you shoot." % len(shots))
+
+    def add_mode_title(self):
+        """Put the project name on screen as a title card."""
+        project = self._project()
+        text = (project.title or "Untitled").strip().upper()
+        start = self.playhead / max(1.0, project.fps)
+        project.add_caption(text, start, start + 3.0, "title")
+        self._mark_dirty()
+        self.refresh()
+        self._say("Title card: %s, for 3 s." % text)
+
+    def _mode_check_toggled(self, text, on):
+        """Keep one tick of the mode check list in the project."""
+        if self.project is None or self._inspector_guard:
+            return
+        ticks = dict(getattr(self.project, "mode_checks", None) or {})
+        ticks[str(text)] = bool(on)
+        self.project.mode_checks = ticks
+        self._mark_dirty()
+
+    def _cut_guide_changed(self, value):
+        if self.project is None or self._inspector_guard:
+            return
+        self.project.cut_guide = max(0.0, float(value))
+        self._mark_dirty()
+        self.timeline.update()
+        self._sync_mode_box()
+
+    def _say(self, text):
+        self.status.setText(str(text))
+
+    def _mark_dirty(self):
+        project = self._project()
+        project.touch()
+        if self.app is not None:
+            self.app._dirty = True
+            self.app._doc_name = project.title
+            self.app._sync_tab_name()
+            self.app._update_title()
+
+    def refresh(self):
+        project = self.project
+        self.timeline.set_project(project)
+        self.timeline.set_playhead(self.playhead)
+        self._sync_mode_box()
+        self._update_transport()
+        self._rebuild_inspector()
+        self.update_preview()
+        if project is not None and self.app is not None:
+            self.app._doc_name = project.title
+            self.app._sync_tab_name()
+
+    def _duration(self):
+        return self.project.duration_frames() if self.project is not None else 1
+
+    def _update_transport(self):
+        if self.project is None:
+            self.lbl_time.setText("0:00.0 / 0:00.0")
+            self.lbl_format.setText("")
+            self.slider_time.setRange(0, 0)
+            return
+        last = max(0, self._duration() - 1)
+        self.playhead = max(0, min(last, int(self.playhead)))
+        self._slider_guard = True
+        self.slider_time.setRange(0, max(0, self._duration() - 1))
+        self.slider_time.setValue(self.playhead)
+        self._slider_guard = False
+        seconds = self.playhead / float(self.project.fps)
+        total = self._duration() / float(self.project.fps)
+        self.lbl_time.setText(f"{fmt_clock(seconds, 1)} / {fmt_clock(total, 1)}")
+        self.lbl_format.setText(
+            f"{self.project.fps:.0f} fps  •  {self.project.width} x {self.project.height}  "
+            f"•  frame {self.playhead + 1}/{self._duration()}")
+
+    # --- media -----------------------------------------------------------
+    def add_videos(self, paths=None):
+        """Add video files to the timeline. The button and a drop use this path."""
+        if isinstance(paths, bool):
+            paths = None
+        if paths is None:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self.window(), "Add Videos to the Timeline", "", VIDEO_FILE_FILTER)
+        if isinstance(paths, str):
+            paths = [paths]
+        if not paths:
+            return
+        added = 0
+        for path in paths:
+            if self.add_media(path):
+                added += 1
+        if added:
+            self.playhead = 0
+            self.refresh()
+            self._say(f"Added {added} clip{'s' if added != 1 else ''}. "
+                      "Drag a clip to move it.")
+            videos = [p for p in paths if media_kind(str(p)) == "video"]
+            if videos and self.app is not None:
+                self.app._open_new_video_sound_tabs(videos)
+
+    def open_videos(self, paths=None):
+        """Old name kept for menus and for opening a video in a new tab."""
+        return self.add_videos(paths)
+
+    def add_image(self, paths=None):
+        if isinstance(paths, bool):
+            paths = None
+        if paths is None:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Add Pictures to the Timeline", "",
+                "Pictures (*.jpg *.jpeg *.png *.webp *.tiff *.tif *.bmp);;All Files (*)")
+        if not paths:
+            return
+        was_empty = not self._project().has_content()
+        for path in paths:
+            try:
+                clip = self._project().add_media(path)
+                if clip is not None and clip in self._project().clips:
+                    self._project().selected = ("main",
+                                               self._project().clips.index(clip))
+                if self.app is not None:
+                    self.app._remember_media(path)
+            except Exception as exc:
+                QMessageBox.warning(self, "Picture", f"Could not add {os.path.basename(path)}:\n{exc}")
+        if was_empty:
+            self._project().title = os.path.splitext(os.path.basename(paths[0]))[0]
+        self._mark_dirty()
+        self.refresh()
+        self._say("A picture clip is 4 seconds long. Change the length in the clip panel.")
+
+    def add_pip(self, paths=None):
+        """Add pictures or videos to the newest picture-in-picture row."""
+        if isinstance(paths, bool):
+            paths = None
+        row = max(0, int(self._project().overlay_rows or 1) - 1)
+        if paths is None:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Add Pictures or Videos to the PIP Track", "",
+                "Pictures and videos (*.jpg *.jpeg *.png *.webp *.tiff *.tif *.bmp "
+                "*.mp4 *.mov *.avi *.mkv *.webm *.m4v *.mpg *.mpeg *.wmv);;All Files (*)")
+        if not paths:
+            return
+        added = 0
+        for path in paths:
+            if self.add_media(path, "overlay", row=row):
+                added += 1
+        if added:
+            self._say(f"Added {added} PIP clip{'s' if added != 1 else ''}. "
+                      "The Size control sets the box size.")
+
+    def add_music(self, path=None):
+        if isinstance(path, bool):
+            path = None
+        if not path:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Choose the Music", "",
+                "Sound files (*.wav *.mp3 *.flac *.ogg *.opus *.m4a *.aac *.aiff);;"
+                "All Files (*)")
+        if not path:
+            return
+        self._project().music_path = path
+        self._project().music_volume = 25
+        self._mark_dirty()
+        self.refresh()
+        self._say(f"Music bed: {os.path.basename(path)}. The music goes down while "
+                  "the clip sound is loud.")
+
+    def _audio_row_clicked(self, row=0):
+        """A click on an audio row picks its sound, or changes it."""
+        row = int(row or 0)
+        if row <= 0:
+            self.add_music()
+            return
+        linked = self._linked_item(row)
+        if linked is not None:
+            self.open_linked_audio(linked)
+            return
+        self.add_audio_to_row(row)
+
+    def _linked_item(self, row):
+        """The linked sound on one audio row, or None."""
+        for item in self._project().audio_clips:
+            if (int(item.get("row", 1) or 1) == int(row)
+                    and item.get("linked_video")):
+                return item
+        return None
+
+    def open_linked_audio(self, item):
+        """Show the sound tab that holds the sound of an audio row."""
+        video_path = str((item or {}).get("linked_video") or "")
+        if self.app is None or not video_path:
+            return False
+        editor = self.app.open_video_sound_tab(video_path)
+        if editor is not None:
+            self._say("This row plays the sound of the video. Change it in its own "
+                      "tab; the row follows.")
+        return editor is not None
+
+    def add_audio_to_row(self, row):
+        """Pick a sound for one extra audio row, or change the sound there."""
+        project = self._project()
+        row = max(1, int(row or 1))
+        existing = [item for item in project.audio_clips
+                    if int(item.get("row", 1) or 1) == row]
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Sound for Audio Row %d" % (row + 1), "",
+            "Sound files (*.wav *.mp3 *.flac *.ogg *.opus *.m4a *.aac *.aiff);;"
+            "All Files (*)")
+        if not path:
+            return
+        if existing:
+            existing[0]["path"] = path
+            existing[0]["label"] = os.path.basename(path)
+            project.touch()
+        else:
+            project.add_audio_clip(path, row=row,
+                                   start=self.playhead / max(1.0, project.fps))
+        if self.app is not None:
+            self.app._remember_media(path)
+        self._mark_dirty()
+        self.refresh()
+        self._say("Audio row %d: %s." % (row + 1, os.path.basename(path)))
+
+    def add_audio_row(self):
+        """Add one more audio row to the timeline."""
+        project = self._project()
+        project.audio_rows = max(1, int(project.audio_rows or 1)) + 1
+        project.touch()
+        self._mark_dirty()
+        self.refresh()
+        self._say("Audio row %d added. Click that row to pick a sound."
+                  % project.audio_rows)
+
+    def add_pip_row(self):
+        """Add one more picture-in-picture row to the timeline."""
+        project = self._project()
+        project.overlay_rows = max(1, int(project.overlay_rows or 1)) + 1
+        project.touch()
+        self._mark_dirty()
+        self.refresh()
+        self._say("PIP row %d added. Add PIP... puts the new clip on it."
+                  % project.overlay_rows)
+
+    def open_sound_of_video(self):
+        """Pick a video and open its sound in a linked tab next to the video."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open the Sound of a Video", "", VIDEO_FILE_FILTER)
+        if not path:
+            return None
+        if self.app is None:
+            return None
+        return self.app.open_video_sound_tab(path)
+
+    def add_media(self, path, track="main", row=0):
+        """Add one file from the media bin or a drop."""
+        if not path:
+            return False
+        was_empty = not self._project().has_content()
+        try:
+            start = self.playhead if track == "overlay" else None
+            clip = self._project().add_media(path, track, start=start,
+                                             row=max(0, int(row or 0)))
+            target = self._project().overlays if track == "overlay" else self._project().clips
+            if clip is not None and clip in target:
+                self._project().selected = (track, target.index(clip))
+        except Exception as exc:
+            QMessageBox.warning(self, "Add to Video", str(exc))
+            return False
+        if self.app is not None:
+            self.app._remember_media(path)
+        if was_empty or self._project().title == "Untitled Video":
+            self._project().title = os.path.splitext(os.path.basename(path))[0]
+        self._mark_dirty()
+        self.refresh()
+        if (self.app is not None and clip is not None
+                and getattr(clip, "kind", "") == "video"):
+            try:
+                self.app._attach_video_sound(path)
+            except Exception:
+                pass
+        return True
+
+    # --- preview and transport ------------------------------------------
+    PREVIEW_QUALITIES = (
+        ("Full quality (sharpest)", "full", 1.0),
+        ("Medium (half size, faster)", "medium", 0.5),
+        ("Low (quarter size, fastest)", "low", 0.25),
+    )
+
+    def _preview_size(self):
+        project = self._project()
+        width = max(240, self.preview.width())
+        height = max(120, self.preview.height())
+        ratio = project.width / float(max(1, project.height))
+        box_ratio = width / float(max(1, height))
+        if box_ratio > ratio:
+            width = max(120, int(height * ratio))
+        else:
+            height = max(90, int(width / ratio))
+        return max(120, width), max(68, height)
+
+    def _preview_quality_label(self):
+        for label, key, _scale in self.PREVIEW_QUALITIES:
+            if key == self.preview_quality:
+                return label
+        return self.PREVIEW_QUALITIES[0][0]
+
+    def _preview_render_size(self, width, height):
+        """The pixels to draw for the preview at the quality the user picked."""
+        scale = 1.0
+        for _label, key, value in self.PREVIEW_QUALITIES:
+            if key == self.preview_quality:
+                scale = value
+                break
+        if scale >= 1.0:
+            return width, height
+        return (max(96, int(round(width * scale))),
+                max(54, int(round(height * scale))))
+
+    def _preview_menu(self, pos):
+        """Right-click on the preview: pick its size. The project stays as is."""
+        menu = QMenu(self)
+        title = menu.addAction("Preview quality: %s"
+                               % self._preview_quality_label())
+        title.setEnabled(False)
+        menu.addSeparator()
+        for label, key, _scale in self.PREVIEW_QUALITIES:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(key == self.preview_quality)
+            action.triggered.connect(
+                lambda _checked=False, key=key: self.set_preview_quality(key))
+        menu.addSeparator()
+        note = menu.addAction(
+            "Changes the preview only. Exports keep the full quality.")
+        note.setEnabled(False)
+        menu.exec(self.preview.mapToGlobal(pos))
+
+    def set_preview_quality(self, key):
+        """Change the preview size only. The project and the export stay the same."""
+        if key not in [item[1] for item in self.PREVIEW_QUALITIES]:
+            return
+        self.preview_quality = key
+        self.update_preview()
+        self._say("Preview quality: %s. Exports keep the full quality."
+                  % self._preview_quality_label())
+
+    def _preview_cache_limit(self, quality=None):
+        """How many decoded frames each preview video keeps in memory."""
+        key = quality if quality is not None else self.preview_quality
+        return {"full": 4, "medium": 2, "low": 1}.get(key, 4)
+
+    def _preview_min_interval(self, quality=None):
+        """The shortest gap between preview requests while playing, in seconds."""
+        key = quality if quality is not None else self.preview_quality
+        return {"full": 0.0, "medium": 1.0 / 24.0,
+                "low": 1.0 / 12.0}.get(key, 0.0)
+
+    def _wanted_preview_frame(self):
+        if self.project is None or not self.project.has_content():
+            return -1
+        last = max(0, self._duration() - 1)
+        return max(0, min(last, int(self.playhead)))
+
+    def _drop_preview_snapshot(self):
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            return
+        if self._preview_snapshot is not None:
+            try:
+                self._preview_snapshot.close()
+            except Exception:
+                pass
+        self._preview_snapshot = None
+        self._preview_snapshot_generation = 0
+        self._preview_running = None
+
+    def _ensure_preview_snapshot(self, token):
+        if (self._preview_snapshot is not None
+                and self._preview_snapshot_generation == int(token)):
+            return
+        if self._preview_snapshot is not None:
+            try:
+                self._preview_snapshot.close()
+            except Exception:
+                pass
+        data = self._preview_snapshot_data
+        project = VideoProject.from_dict(data) if data is not None else None
+        if project is not None:
+            project.sources.cache_limit = self._preview_cache_limit(
+                self._preview_snapshot_quality)
+            project.preview_quality = self._preview_snapshot_quality
+            project.is_preview = True
+        self._preview_snapshot = project
+        self._preview_snapshot_generation = int(token)
+
+    def _start_preview_job(self):
+        """Start the one waiting preview job. Newer requests replace older ones."""
+        if self._preview_worker is not None and self._preview_worker.isRunning():
+            return
+        req = self._preview_pending
+        if req is None:
+            return
+        if int(req.get("generation", -1)) != int(self._preview_generation):
+            return
+        self._preview_pending = None
+        try:
+            self._ensure_preview_snapshot(req["generation"])
+        except Exception as exc:
+            omp_support.log_error("Video preview snapshot", exc)
+            self._preview_running = None
+            self.preview.setText(f"Could not draw this frame:\n{exc}")
+            return
+        if self._preview_snapshot is None:
+            return
+        self._preview_running = req
+        job = PreviewFrameJob(req["generation"], req["frame"],
+                              self._preview_snapshot, req["render_size"], self)
+        self._preview_worker = job
+        job.done.connect(self._on_preview_frame_done)
+        # Delete the thread object only after the thread has really ended.
+        job.finished.connect(job.deleteLater)
+        job.start()
+
+    def _on_preview_frame_done(self, generation, frame, rgb, ok):
+        worker = self._preview_worker
+        self._preview_worker = None
+        if worker is not None:
+            # run() has just sent this signal. Let it return before the thread
+            # object can go, or Qt stops the whole app.
+            try:
+                worker.wait(2000)
+            except Exception:
+                pass
+            if worker.isRunning():
+                _keep_thread_alive(worker)
+        req = self._preview_running
+        self._preview_running = None
+        wanted = self._wanted_preview_frame()
+        if (ok and rgb is not None
+                and int(generation) == int(self._preview_generation)
+                and int(frame) == int(wanted) and req is not None):
+            try:
+                pixmap = rgb_to_qpixmap(rgb)
+                width, height = req["display_size"]
+                if tuple(rgb.shape[1::-1]) != (int(width), int(height)):
+                    mode = (Qt.TransformationMode.FastTransformation
+                            if req.get("quality") == "low"
+                            else Qt.TransformationMode.SmoothTransformation)
+                    pixmap = pixmap.scaled(
+                        width, height, Qt.AspectRatioMode.KeepAspectRatio, mode)
+                self.preview.setText("")
+                self.preview.setPixmap(pixmap)
+            except Exception as exc:
+                omp_support.log_error("Video preview draw", exc)
+                self.preview.setText(f"Could not draw this frame:\n{exc}")
+        elif (not ok and int(generation) == int(self._preview_generation)
+              and int(frame) == int(wanted)):
+            self.preview.setText("Could not draw this frame. "
+                                 "The error is in the app log.")
+        self._start_preview_job()
+
+    def shutdown_preview(self):
+        """Stop the preview worker and close its project snapshot."""
+        self._preview_pending = None
+        self._preview_generation += 1
+        self._preview_snapshot_key = None
+        worker = self._preview_worker
+        if worker is not None:
+            worker.cancelled = True
+            try:
+                worker.wait(4000)
+            except Exception:
+                pass
+            if worker.isRunning():
+                # Still drawing. Let it finish on its own.
+                _keep_thread_alive(worker)
+            self._preview_worker = None
+        self._preview_running = None
+        if self._preview_snapshot is not None:
+            try:
+                self._preview_snapshot.close()
+            except Exception:
+                pass
+        self._preview_snapshot = None
+        self._preview_snapshot_generation = 0
+
+    def update_preview(self):
+        """Ask the worker for the frame at the playhead. Older results are dropped."""
+        project = self.project
+        if project is None or not project.has_content():
+            self._preview_generation += 1
+            self._preview_snapshot_key = None
+            self._preview_pending = None
+            self._drop_preview_snapshot()
+            self.preview.setPixmap(QPixmap())
+            self.preview.setText("Empty video. Add a video or a picture to start.")
+            return
+        last = max(0, self._duration() - 1)
+        index = max(0, min(last, int(self.playhead)))
+        request_time = time.monotonic()
+        if (self._tick_seek
+                and request_time - self._preview_last_request
+                < self._preview_min_interval()):
+            return
+        self._preview_last_request = request_time
+        width, height = self._preview_size()
+        render_w, render_h = self._preview_render_size(width, height)
+        key = (id(project), int(project.version), str(self.preview_quality),
+               int(project.width), int(project.height),
+               round(float(project.fps), 3))
+        if key != self._preview_snapshot_key:
+            self._preview_generation += 1
+            self._preview_snapshot_key = key
+            try:
+                self._preview_snapshot_data = copy.deepcopy(project.to_dict())
+            except Exception:
+                self._preview_snapshot_data = None
+            self._preview_snapshot_quality = str(self.preview_quality)
+            self._preview_pending = None
+        self._preview_pending = {
+            "generation": int(self._preview_generation),
+            "frame": int(index),
+            "render_size": (int(render_w), int(render_h)),
+            "display_size": (int(width), int(height)),
+            "quality": str(self.preview_quality),
+        }
+        self._start_preview_job()
+
+    def seek(self, frame):
+        if self.project is None:
+            return
+        last = max(0, self._duration() - 1)
+        self.playhead = max(0, min(last, int(frame)))
+        self._slider_guard = True
+        self.slider_time.setValue(self.playhead)
+        self._slider_guard = False
+        self.timeline.set_playhead(self.playhead)
+        self._update_transport()
+        self.update_preview()
+        if not self._tick_seek and self._play_clock.is_running():
+            self._seek_audio_to_playhead()
+
+    def _slider_seek(self, value):
+        if self._slider_guard:
+            return
+        self.seek(value)
+
+    def _frame_ms(self, frame):
+        fps = (max(1.0, float(self.project.fps))
+               if self.project is not None else 30.0)
+        return max(0.0, float(frame) / fps * 1000.0)
+
+    def _play_interval_ms(self):
+        fps = (max(1.0, float(self.project.fps))
+               if self.project is not None else 30.0)
+        return max(8, min(50, int(round(500.0 / fps))))
+
+    def toggle_play(self):
+        if self.project is None or not self.project.has_content():
+            self._say("Add a video or a picture first.")
+            return
+        if self._play_clock.is_running() and self._play_clock.is_paused():
+            self.resume_play()
+            return
+        if self._play_clock.is_running():
+            self.pause_play()
+            return
+        last = max(0, self._duration() - 1)
+        if self.playhead >= last:
+            self.playhead = 0
+        self._begin_playback()
+
+    def _begin_playback(self):
+        """Start the sound and the picture clock together."""
+        self._paused = False
+        if self.project is None or not self.project.has_content():
+            self.stop_play()
+            return
+        last = max(0, self._duration() - 1)
+        self.playhead = max(0, min(last, int(self.playhead)))
+        has_sound = self._prepare_preview_audio()
+        audio_ok = bool(has_sound and self._start_preview_audio_at(self.playhead))
+        reader = (self._audio_processed_ms
+                  if (audio_ok and self._preview_sink is not None) else None)
+        self._play_clock.start(self._frame_ms(self.playhead), reader)
+        self.timer.start(self._play_interval_ms())
+        if hasattr(self, "btn_play"):
+            self.btn_play.setText("Pause")
+
+    def pause_play(self):
+        """Pause the sound and the clock at the same picture time."""
+        if not self._play_clock.is_running() or self._play_clock.is_paused():
+            return
+        self._play_clock.pause()
+        if self._preview_sink is not None:
+            try:
+                self._preview_sink.suspend()
+            except Exception:
+                pass
+        if self.timer.isActive():
+            self.timer.stop()
+        self._paused = True
+        if hasattr(self, "btn_play"):
+            self.btn_play.setText("Play")
+        self._say("Paused.")
+
+    def resume_play(self):
+        """Continue from the paused sample and wait for the sound to start."""
+        if not self._play_clock.is_running() or not self._play_clock.is_paused():
+            return
+        if self._preview_sink is not None:
+            try:
+                if self._audio_resume_restart:
+                    self._preview_sink.stop()
+                    self._preview_sink.start(self._preview_stream)
+                    self._audio_resume_restart = False
+                else:
+                    self._preview_sink.resume()
+            except Exception as exc:
+                self._preview_audio_failed = True
+                if hasattr(self, "lbl_sound"):
+                    self.lbl_sound.setText(f"Preview sound stopped: {exc}")
+        self._play_clock.resume()
+        self._paused = False
+        self.timer.start(self._play_interval_ms())
+        if hasattr(self, "btn_play"):
+            self.btn_play.setText("Pause")
+
+    def stop_play(self):
+        self._paused = False
+        self._audio_resume_restart = False
+        if hasattr(self, "timer") and self.timer.isActive():
+            self.timer.stop()
+        if hasattr(self, "_play_clock") and self._play_clock.is_running():
+            self._play_clock.stop()
+        if self._preview_sink is not None:
+            try:
+                self._preview_sink.stop()
+            except Exception:
+                pass
+        if self._preview_stream is not None:
+            try:
+                self._preview_stream.seek_sample(0, fade=False)
+            except Exception:
+                pass
+        if hasattr(self, "btn_play"):
+            self.btn_play.setText("Play")
+
+    def _audio_stream_ended(self):
+        """True when the sound stream is empty and the audio sink is idle."""
+        if (self._preview_sink is None or self._preview_stream is None
+                or self._preview_audio_failed):
+            return False
+        try:
+            if (self._preview_stream.current_sample()
+                    < self._preview_stream.frame_count):
+                return False
+        except Exception:
+            return False
+        state = getattr(self._preview_sink, "state", None)
+        if callable(state):
+            try:
+                state = state()
+            except Exception:
+                return False
+        label = str(getattr(state, "name", "") or state or "")
+        return "Idle" in label
+
+    def _tick(self):
+        if self.project is None or not self._play_clock.is_running():
+            self.stop_play()
+            return
+        total = max(1, int(self._duration()))
+        fps = max(1.0, float(self.project.fps))
+        pos_ms = self._play_clock.position_ms()
+        if self._play_clock.uses_audio() and self._audio_stream_ended():
+            pos_ms = self._play_clock.finish_audio()
+        total_ms = total * 1000.0 / fps
+        ended = pos_ms >= total_ms - 1e-6
+        target = PreviewClock.frame_from_position(pos_ms, fps, total)
+        if ended:
+            target = total - 1
+        if target != self.playhead:
+            self._tick_seek = True
+            try:
+                self.seek(target)
+            finally:
+                self._tick_seek = False
+        if ended:
+            self.stop_play()
+
+    # --- preview sound ---------------------------------------------------
+    def _preview_audio_device(self):
+        """The picked speakers or headphones, and the id shown in the picker."""
+        combo = getattr(self, "combo_output", None)
+        wanted = str(combo.currentData() or "") if combo is not None else ""
+        if wanted:
+            device = create_audio.audio_output_device(wanted)
+            if device is not None:
+                return wanted, device
+        try:
+            devices = create_audio.audio_output_devices()
+        except Exception:
+            devices = []
+        default = None
+        for item in devices:
+            if item.get("default"):
+                default = item
+                break
+        if default is None and devices:
+            default = devices[0]
+        if default is not None:
+            return wanted, default.get("device")
+        return wanted, None
+
+    def _ensure_audio_sink(self):
+        """Make a small-buffer QAudioSink for the in-memory preview sound."""
+        if not HAS_QT_MULTIMEDIA or QAudioSink is None or QAudioFormat is None:
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(
+                    "Preview sound needs Qt Multimedia. The exported file still has sound.")
+            return False
+        if self._preview_stream is None:
+            return False
+        if self._preview_sink is not None:
+            return True
+        device_id, device = self._preview_audio_device()
+        if device is None:
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(
+                    "Preview sound is off: no speakers or headphones were found. "
+                    "The picture still plays.")
+            return False
+        try:
+            if hasattr(device, "isNull") and device.isNull():
+                if hasattr(self, "lbl_sound"):
+                    self.lbl_sound.setText(
+                        "Preview sound is off: the output device is not ready. "
+                        "The picture still plays.")
+                return False
+            fmt = QAudioFormat()
+            fmt.setSampleRate(int(self._preview_stream.rate))
+            fmt.setChannelCount(2)
+            fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
+            if (hasattr(device, "isFormatSupported")
+                    and not device.isFormatSupported(fmt)):
+                if hasattr(self, "lbl_sound"):
+                    self.lbl_sound.setText(
+                        "Preview sound is off: this device does not take 48 kHz stereo. "
+                        "The picture still plays.")
+                return False
+            sink = QAudioSink(device, fmt, self)
+            sink.setBufferFrameCount(max(1, int(self._preview_stream.rate * 0.030)))
+            try:
+                sink.stateChanged.connect(self._sink_state_changed)
+            except Exception:
+                pass
+            self._preview_sink = sink
+            self._preview_device_id = str(device_id)
+            self._preview_audio_failed = False
+            return True
+        except Exception as exc:
+            self._preview_sink = None
+            self._preview_device_id = ""
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(f"Preview sound is off: {exc}")
+            return False
+
+    def _sink_state_changed(self, state):
+        label = str(getattr(state, "name", "") or state)
+        if "Stopped" not in label:
+            return
+        error = None
+        try:
+            if self._preview_sink is not None and hasattr(self._preview_sink, "error"):
+                error = self._preview_sink.error()
+        except Exception:
+            error = None
+        err_name = str(getattr(error, "name", "") or error or "")
+        if err_name and "NoError" not in err_name:
+            self._preview_audio_failed = True
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(
+                    "Preview sound stopped. The picture keeps playing.")
+
+    def _close_audio_sink(self):
+        sink = self._preview_sink
+        self._preview_sink = None
+        self._preview_device_id = ""
+        if sink is not None:
+            try:
+                sink.stop()
+            except Exception:
+                pass
+            try:
+                sink.deleteLater()
+            except Exception:
+                pass
+
+    def _apply_preview_audio_output(self):
+        """Send preview sound to the picked device. Rebuild the sink after a change."""
+        if self._preview_stream is None:
+            self._close_audio_sink()
+            return False
+        combo = getattr(self, "combo_output", None)
+        wanted = str(combo.currentData() or "") if combo is not None else ""
+        if self._preview_sink is not None and self._preview_device_id == wanted:
+            return True
+        was_running = self._play_clock.is_running()
+        paused = self._play_clock.is_paused()
+        pos_ms = (self._play_clock.position_ms() if was_running
+                  else self._frame_ms(self.playhead))
+        self._close_audio_sink()
+        self._preview_audio_failed = False
+        if not self._ensure_audio_sink():
+            if was_running and not paused:
+                self._play_clock.seek(pos_ms, wait_for_audio=False)
+            return False
+        if was_running:
+            if self._preview_stream is not None:
+                sample = int(round(pos_ms * self._preview_stream.rate / 1000.0))
+                self._preview_stream.seek_sample(sample, fade=True)
+            if paused:
+                try:
+                    self._preview_sink.stop()
+                except Exception:
+                    pass
+                self._audio_resume_restart = True
+            else:
+                try:
+                    self._preview_sink.stop()
+                    self._preview_sink.start(self._preview_stream)
+                except Exception:
+                    self._preview_audio_failed = True
+            self._play_clock.seek(pos_ms, wait_for_audio=True)
+        return True
+
+    def _audio_processed_ms(self):
+        """Sound time that the audio device has played, in milliseconds."""
+        if (self._preview_audio_failed or self._preview_sink is None
+                or self._preview_stream is None):
+            return None
+        try:
+            return max(0.0, float(self._preview_sink.processedUSecs()) / 1000.0)
+        except Exception:
+            return None
+
+    def _prepare_preview_audio(self):
+        """Make the same clip-and-music mix that the export will use, in memory."""
+        project = self.project
+        if project is None or not project.has_content():
+            return False
+        if not HAS_QT_MULTIMEDIA or QAudioSink is None or QAudioFormat is None:
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(
+                    "Preview sound needs Qt Multimedia. The exported file still has sound.")
+            return False
+        _id, device = self._preview_audio_device()
+        if device is None:
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(
+                    "Preview sound is off: no speakers or headphones were found. "
+                    "The picture still plays.")
+            return False
+        total = max(0.1, float(project.duration_seconds()))
+        key = (int(project.version), round(total, 3), round(float(project.fps), 3))
+        if key == self._preview_audio_key:
+            if self._preview_audio_missing:
+                return False
+            if self._preview_mix is not None:
+                if self._preview_stream is None:
+                    self._preview_stream = PreviewAudioStream(
+                        self._preview_mix[0], self._preview_mix[1], parent=self)
+                return True
+        if hasattr(self, "lbl_sound"):
+            self.lbl_sound.setText("Making the preview sound...")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        error = ""
+        try:
+            mix = project.build_audio(total, 48000)
+        except Exception as exc:
+            mix = None
+            error = str(exc)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._close_audio_sink()
+        if not mix:
+            self._preview_stream = None
+            self._preview_mix = None
+            self._preview_audio_key = key
+            self._preview_audio_missing = True
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(
+                    ("No clip sound or music is in this project." if not error else
+                     f"Preview sound could not be made: {error}"))
+            return False
+        samples, rate = mix
+        samples = np.ascontiguousarray(np.asarray(samples, np.float32),
+                                       dtype=np.float32)
+        self._preview_mix = (samples, int(rate))
+        try:
+            self._preview_stream = PreviewAudioStream(samples, rate, parent=self)
+        except Exception as exc:
+            self._preview_stream = None
+            self._preview_mix = None
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(f"Preview sound could not be made: {exc}")
+            return False
+        self._preview_audio_key = key
+        self._preview_audio_missing = False
+        self._preview_audio_failed = False
+        if hasattr(self, "lbl_sound"):
+            self.lbl_sound.setText(
+                f"Sound is ready: {fmt_clock(total, 1)} of clip sound and music.")
+        return True
+
+    def _start_preview_audio_at(self, frame):
+        if self._preview_stream is None:
+            return False
+        if not self._ensure_audio_sink():
+            return False
+        pos_ms = self._frame_ms(frame)
+        sample = int(round(pos_ms * self._preview_stream.rate / 1000.0))
+        self._preview_stream.seek_sample(sample, fade=True)
+        self._audio_resume_restart = False
+        self._preview_audio_failed = False
+        try:
+            self._preview_sink.stop()
+            self._preview_sink.start(self._preview_stream)
+            return True
+        except Exception as exc:
+            self._preview_audio_failed = True
+            if hasattr(self, "lbl_sound"):
+                self.lbl_sound.setText(f"Preview sound could not play: {exc}")
+            return False
+
+    def _seek_audio_to_playhead(self):
+        """Move the sound stream to the playhead when the user clicks a new time."""
+        pos_ms = self._frame_ms(self.playhead)
+        paused = self._play_clock.is_paused()
+        if self._preview_stream is not None:
+            sample = int(round(pos_ms * self._preview_stream.rate / 1000.0))
+            self._preview_stream.seek_sample(sample, fade=True)
+        if self._preview_sink is not None:
+            try:
+                if paused:
+                    self._preview_sink.stop()
+                    self._audio_resume_restart = True
+                else:
+                    self._preview_sink.stop()
+                    self._preview_sink.start(self._preview_stream)
+            except Exception:
+                self._preview_audio_failed = True
+        self._play_clock.seek(pos_ms,
+                              wait_for_audio=(self._preview_sink is not None))
+
+    def _discard_preview_audio(self):
+        self._close_audio_sink()
+        self._preview_stream = None
+        self._preview_mix = None
+        self._preview_audio_key = None
+        self._preview_audio_missing = False
+        self._preview_audio_failed = False
+        self._audio_resume_restart = False
+
+    def _clear_preview_audio(self):
+        self._discard_preview_audio()
+
+    def _shutdown_audio(self):
+        self.stop_play()
+        self.shutdown_preview()
+        self._discard_preview_audio()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_resize_timer"):
+            self._resize_timer.start()
+
+    # --- inspector -------------------------------------------------------
+    def _clip_selected(self, track, index):
+        self._project().selected = (track, index)
+        self._rebuild_inspector()
+        self.timeline.update()
+
+    def _selected_clip(self):
+        project = self.project
+        if project is None:
+            return None, None, -1
+        track, index = project.selected
+        target = project.overlays if track == "overlay" else project.clips
+        if 0 <= index < len(target):
+            return track, target[index], index
+        return None, None, -1
+
+    def _rebuild_inspector(self):
+        if not hasattr(self, "inspector"):
+            return
+        self._inspector_guard = True
+        _clear_qt_layout(self.inspector)
+        project = self.project
+        if project is None:
+            label = QLabel("Start a video project first.")
+            label.setWordWrap(True)
+            self.inspector.addWidget(label)
+            self._inspector_guard = False
+            return
+        profile = mode_profile(getattr(project, "genre", "normal"))
+        mode = profile["mode"]
+        mode_group = QGroupBox("WORKSTATION")
+        mode_box = QVBoxLayout(mode_group)
+        mode_name = QLabel("<b>%s</b>" % mode["label"])
+        mode_box.addWidget(mode_name)
+        if profile["aim"]:
+            mode_aim = QLabel(profile["aim"])
+            mode_aim.setWordWrap(True)
+            mode_aim.setStyleSheet("color: #d4d4d8;")
+            mode_box.addWidget(mode_aim)
+        mode_note = QLabel(mode["note"])
+        mode_note.setWordWrap(True)
+        mode_note.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        mode_box.addWidget(mode_note)
+        if profile["delivery"]:
+            mode_delivery = QLabel("Delivery: " + profile["delivery"])
+            mode_delivery.setWordWrap(True)
+            mode_delivery.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+            mode_box.addWidget(mode_delivery)
+        named_rows = getattr(project, "row_names", None) or {}
+        if isinstance(named_rows, dict) and named_rows:
+            mode_rows = QLabel("Sound rows: " + ", ".join(
+                str(named_rows[key]) for key in sorted(named_rows)))
+            mode_rows.setWordWrap(True)
+            mode_rows.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+            mode_box.addWidget(mode_rows)
+        mode_form = QFormLayout()
+        spin_guide = QDoubleSpinBox()
+        spin_guide.setRange(0.0, 60.0)
+        spin_guide.setSingleStep(0.5)
+        spin_guide.setDecimals(1)
+        spin_guide.setSuffix(" s")
+        spin_guide.setValue(float(getattr(project, "cut_guide", 0.0) or 0.0))
+        spin_guide.setToolTip("Draw a guide line on the timeline at this beat. "
+                              "0 turns the guide off.")
+        spin_guide.valueChanged.connect(self._cut_guide_changed)
+        mode_form.addRow("Cut guide:", spin_guide)
+        spin_target = QDoubleSpinBox()
+        spin_target.setRange(0.0, 7200.0)
+        spin_target.setSingleStep(5.0)
+        spin_target.setDecimals(1)
+        spin_target.setSuffix(" s")
+        spin_target.setValue(float(getattr(project, "target_seconds", 0.0) or 0.0))
+        spin_target.setToolTip("The length to aim for. An amber line marks it on "
+                               "the timeline. 0 turns the line off.")
+        spin_target.valueChanged.connect(self._target_changed)
+        mode_form.addRow("Target length:", spin_target)
+        mode_frame = QLabel("%d x %d" % (project.width, project.height))
+        mode_form.addRow("Frame:", mode_frame)
+        mode_box.addLayout(mode_form)
+        length = float(project.duration_seconds())
+        target = float(getattr(project, "target_seconds", 0.0) or 0.0)
+        if target > 0.1:
+            gap = length - target
+            text = "Edit: %s.  Target: %s." % (fmt_clock(length, 1),
+                                                fmt_clock(target, 0))
+            if abs(gap) >= 1.0:
+                text += "  %s by %s." % ("Over" if gap > 0 else "Under",
+                                          fmt_clock(abs(gap), 0))
+            mode_left = QLabel(text)
+            mode_left.setWordWrap(True)
+            mode_left.setStyleSheet("color: %s; font-size: 11px;"
+                                    % ("#fbbf24" if gap > 0 else "#a1a1aa"))
+            mode_box.addWidget(mode_left)
+        if profile["cues"]:
+            cue_text = "; ".join("%s uses %s at %d %%" % (row, preset, level)
+                                 for row, preset, level in profile["cues"])
+            mode_cues = QLabel("Music cue: " + cue_text)
+            mode_cues.setWordWrap(True)
+            mode_cues.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+            mode_box.addWidget(mode_cues)
+        btn_mode_music = QPushButton("Make the Music Bed")
+        btn_mode_music.setToolTip("Write the music cue of this mode with the "
+                                  "built-in sound maker")
+        btn_mode_music.setEnabled(bool(profile["cues"]))
+        btn_mode_music.clicked.connect(
+            lambda _checked=False: self.make_mode_music())
+        mode_box.addWidget(btn_mode_music)
+        if profile["shots"]:
+            btn_mode_shots = QPushButton("Add the Shot List")
+            btn_mode_shots.setToolTip("Put the starter shots on the TEXT row as "
+                                      "a plan")
+            btn_mode_shots.clicked.connect(
+                lambda _checked=False: self.add_mode_shots())
+            mode_box.addWidget(btn_mode_shots)
+        if profile["title_card"]:
+            btn_mode_title = QPushButton("Add the Title Card")
+            btn_mode_title.setToolTip("Put the project name on screen as a title")
+            btn_mode_title.clicked.connect(
+                lambda _checked=False: self.add_mode_title())
+            mode_box.addWidget(btn_mode_title)
+        btn_normal = QPushButton("Back to Normal mode")
+        btn_normal.clicked.connect(lambda _checked=False: self._normal_mode())
+        mode_box.addWidget(btn_normal)
+        if profile["checks"]:
+            mode_box.addWidget(QLabel("<b>Check list</b>"))
+            ticks = getattr(project, "mode_checks", None) or {}
+            for text in profile["checks"]:
+                tick = QCheckBox(text)
+                tick.setChecked(bool(ticks.get(text)))
+                tick.setToolTip("Tick the step when it is done. The project keeps it.")
+                tick.toggled.connect(
+                    lambda on, label=text: self._mode_check_toggled(label, on))
+                mode_box.addWidget(tick)
+        self.inspector.addWidget(mode_group)
+
+        clip_group = QGroupBox("CLIP")
+        clip_box = QVBoxLayout(clip_group)
+        track, clip, index = self._selected_clip()
+        if clip is None:
+            hint = QLabel("Click a clip on the timeline to trim it, add a transition "
+                          "or change its sound.")
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color: #a1a1aa;")
+            clip_box.addWidget(hint)
+        else:
+            info = QLabel(f"{clip.label}\n{track.upper()} track  •  "
+                          f"{clip.length()} frames")
+            info.setWordWrap(True)
+            info.setStyleSheet("color: #d4d4d8;")
+            clip_box.addWidget(info)
+            form = QFormLayout()
+            spin_start = QSpinBox()
+            spin_start.setRange(0, 2000000)
+            spin_start.setValue(clip.start)
+            spin_start.setSuffix(" f")
+            spin_start.valueChanged.connect(
+                lambda value, c=clip: self._set_start(c, value))
+            form.addRow("Starts at:", spin_start)
+            spin_len = QSpinBox()
+            spin_len.setRange(1, 2000000)
+            spin_len.setValue(clip.length())
+            spin_len.setSuffix(" f")
+            spin_len.valueChanged.connect(
+                lambda value, c=clip: self._set_length(c, value))
+            form.addRow("Length:", spin_len)
+            if clip.kind == "video":
+                spin_in = QSpinBox()
+                spin_in.setRange(0, max(0, clip.source_count - 1))
+                spin_in.setValue(clip.in_frame)
+                spin_in.setSuffix(" f")
+                spin_in.valueChanged.connect(
+                    lambda value, c=clip: self._set_in_point(c, value))
+                form.addRow("Source starts:", spin_in)
+            combo = QComboBox()
+            for label, key in (("None", "none"), ("Fade from black", "fade"),
+                               ("Dissolve with the clip before", "dissolve")):
+                combo.addItem(label, key)
+            combo.setCurrentIndex(max(0, combo.findData(clip.transition)))
+            combo.currentIndexChanged.connect(
+                lambda _row, c=clip, w=combo: self._set_transition(c, w.currentData()))
+            form.addRow("Transition:", combo)
+            spin_tf = QSpinBox()
+            spin_tf.setRange(0, 240)
+            spin_tf.setValue(int(clip.transition_frames))
+            spin_tf.setSuffix(" f")
+            spin_tf.valueChanged.connect(
+                lambda value, c=clip: self._set_transition_frames(c, value))
+            form.addRow("Transition length:", spin_tf)
+            spin_opacity = QSpinBox()
+            spin_opacity.setRange(0, 100)
+            spin_opacity.setValue(int(round(clip.opacity * 100)))
+            spin_opacity.setSuffix(" %")
+            spin_opacity.valueChanged.connect(
+                lambda value, c=clip: self._set_opacity(c, value))
+            form.addRow("Opacity:", spin_opacity)
+            spin_scale = QSpinBox()
+            spin_scale.setRange(10, 100)
+            spin_scale.setValue(int(round(clip.scale * 100)))
+            spin_scale.setSuffix(" %")
+            spin_scale.setToolTip("The size of this picture on the frame; the PIP track uses it too")
+            spin_scale.valueChanged.connect(
+                lambda value, c=clip: self._set_scale(c, value))
+            form.addRow("Size:", spin_scale)
+            spin_volume = QSpinBox()
+            spin_volume.setRange(0, 200)
+            spin_volume.setValue(int(clip.volume))
+            spin_volume.setSuffix(" %")
+            spin_volume.valueChanged.connect(
+                lambda value, c=clip: self._set_volume(c, value))
+            form.addRow("Sound level:", spin_volume)
+            clip_box.addLayout(form)
+            row = QHBoxLayout()
+            btn_split = QPushButton("Split")
+            btn_split.setToolTip("Cut the selected clip at the playhead")
+            btn_split.clicked.connect(self.split_selected)
+            btn_delete = QPushButton("Delete")
+            btn_delete.setToolTip("Remove the selected clip from the timeline")
+            btn_delete.clicked.connect(self.delete_selected)
+            btn_move = QPushButton("Send to PIP" if track == "main" else "Send to Main")
+            btn_move.clicked.connect(self._move_selected)
+            row.addWidget(btn_split)
+            row.addWidget(btn_delete)
+            row.addWidget(btn_move)
+            clip_box.addLayout(row)
+        self.inspector.addWidget(clip_group)
+
+        captions = QGroupBox("TEXT && CAPTIONS")
+        cap_box = QVBoxLayout(captions)
+        self.caption_list = QListWidget()
+        self.caption_list.setMaximumHeight(112)
+        for i, cap in enumerate(project.captions):
+            item = QListWidgetItem(f"{fmt_clock(float(cap.get('start', 0)), 1)}  "
+                                   f"{str(cap.get('text', ''))[:34]}")
+            item.setData(Qt.ItemDataRole.UserRole, i)
+            self.caption_list.addItem(item)
+        self.caption_list.itemDoubleClicked.connect(
+            lambda item: self._caption_edit(int(item.data(Qt.ItemDataRole.UserRole))))
+        cap_box.addWidget(self.caption_list)
+        row = QHBoxLayout()
+        btn_add = QPushButton("Add Text...")
+        btn_add.clicked.connect(self._caption_add)
+        btn_edit = QPushButton("Edit")
+        btn_edit.clicked.connect(self._caption_edit_current)
+        btn_del = QPushButton("Delete")
+        btn_del.clicked.connect(self._caption_delete)
+        row.addWidget(btn_add)
+        row.addWidget(btn_edit)
+        row.addWidget(btn_del)
+        cap_box.addLayout(row)
+        row = QHBoxLayout()
+        btn_in = QPushButton("Import SRT...")
+        btn_in.clicked.connect(self.import_captions)
+        btn_out = QPushButton("Export SRT...")
+        btn_out.clicked.connect(self.export_captions)
+        row.addWidget(btn_in)
+        row.addWidget(btn_out)
+        cap_box.addLayout(row)
+        btn_auto = QPushButton("Auto Transcribe...")
+        btn_auto.setToolTip("Make captions from the sound with Whisper, when it is installed")
+        btn_auto.clicked.connect(self.transcribe_captions)
+        cap_box.addWidget(btn_auto)
+        self.inspector.addWidget(captions)
+
+        settings = QGroupBox("VIDEO")
+        set_box = QVBoxLayout(settings)
+        info = QLabel(f"{project.width} x {project.height}  •  "
+                      f"{project.fps:.0f} fps  •  {fmt_clock(project.duration_seconds(), 1)}")
+        info.setStyleSheet("color: #d4d4d8;")
+        set_box.addWidget(info)
+        self.edit_watermark = QLineEdit(project.watermark_text)
+        self.edit_watermark.setPlaceholderText("Watermark text (optional)")
+        self.edit_watermark.editingFinished.connect(self._watermark_changed)
+        set_box.addWidget(self.edit_watermark)
+        self.combo_watermark_preset = QComboBox()
+        for label, _key, _size, _opacity in WATERMARK_PRESETS:
+            self.combo_watermark_preset.addItem(label)
+        try:
+            chosen_preset = (project.watermark_preset
+                             or brand_in_use(load_brand_kit()).get(
+                                 "watermark_preset")
+                             or WATERMARK_PRESETS[0][0])
+        except Exception:
+            chosen_preset = WATERMARK_PRESETS[0][0]
+        row_preset = self.combo_watermark_preset.findText(chosen_preset)
+        if row_preset >= 0:
+            self.combo_watermark_preset.setCurrentIndex(row_preset)
+        self.combo_watermark_preset.setToolTip(
+            "Where the watermark sits and how strong it is")
+        self.combo_watermark_preset.currentTextChanged.connect(
+            self._watermark_preset_changed)
+        set_box.addWidget(self.combo_watermark_preset)
+        music = project.music_path or "No music bed"
+        self.lbl_music = QLabel(os.path.basename(music) if project.music_path else music)
+        self.lbl_music.setWordWrap(True)
+        self.lbl_music.setStyleSheet("color: #a1a1aa;")
+        set_box.addWidget(self.lbl_music)
+        row = QHBoxLayout()
+        btn_music = QPushButton("Choose Music...")
+        btn_music.clicked.connect(self.add_music)
+        btn_clear = QPushButton("Clear")
+        btn_clear.clicked.connect(self._clear_music)
+        row.addWidget(btn_music)
+        row.addWidget(btn_clear)
+        set_box.addLayout(row)
+        form = QFormLayout()
+        spin_music = QSpinBox()
+        spin_music.setRange(0, 100)
+        spin_music.setValue(int(project.music_volume))
+        spin_music.setSuffix(" %")
+        spin_music.valueChanged.connect(self._music_volume_changed)
+        form.addRow("Music level:", spin_music)
+        check_duck = QCheckBox("Duck the music under the clip sound")
+        check_duck.setChecked(bool(project.duck_music))
+        check_duck.toggled.connect(self._duck_changed)
+        form.addRow("", check_duck)
+        for number in sorted({int(item.get("row", 1) or 1)
+                              for item in project.audio_clips}):
+            if number <= 0:
+                continue
+            levels = [int(item.get("volume", 100))
+                      for item in project.audio_clips
+                      if int(item.get("row", 1) or 1) == number]
+            spin_row = QSpinBox()
+            spin_row.setRange(0, 100)
+            spin_row.setSuffix(" %")
+            spin_row.setValue(int(levels[0]) if levels else 100)
+            spin_row.setToolTip("How loud the sound on audio row %d is"
+                                % (number + 1))
+            spin_row.valueChanged.connect(
+                lambda value, row=number: self._audio_row_level_changed(row, value))
+            form.addRow("Audio row %d level:" % (number + 1), spin_row)
+        set_box.addLayout(form)
+        row = QHBoxLayout()
+        btn_save = QPushButton("Save Project...")
+        btn_save.clicked.connect(self.save_project)
+        btn_open = QPushButton("Open Project...")
+        btn_open.clicked.connect(self.open_project)
+        btn_thumb = QPushButton("Thumbnail...")
+        btn_thumb.clicked.connect(self.save_thumbnail)
+        row.addWidget(btn_save)
+        row.addWidget(btn_open)
+        set_box.addLayout(row)
+        set_box.addWidget(btn_thumb)
+        self.inspector.addWidget(settings)
+        self.inspector.addStretch(1)
+        self._inspector_guard = False
+
+    def _move_selected(self):
+        track, clip, index = self._selected_clip()
+        if clip is None:
+            self._say("Select a clip first.")
+            return
+        to_track = "overlay" if track == "main" else "main"
+        moved = self.project.move_clip(track, index, to_track)
+        if moved is None:
+            return
+        if to_track == "overlay" and moved.scale >= 0.95:
+            moved.scale = 0.34
+        elif to_track == "main" and moved.scale < 0.95:
+            moved.scale = 1.0
+        target = self.project.overlays if to_track == "overlay" else self.project.clips
+        self.project.selected = (to_track, target.index(moved))
+        self._mark_dirty()
+        self.refresh()
+        self._say("The clip is now on the " +
+                  ("PIP" if to_track == "overlay" else "main") + " track.")
+
+    def _set_start(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.start = max(0, int(value))
+        self._clip_changed()
+
+    def _set_length(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.set_length(max(1, int(value)))
+        self._clip_changed()
+
+    def _set_in_point(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.set_in_point(value)
+        self._clip_changed()
+
+    def _set_transition(self, clip, key):
+        if self._inspector_guard:
+            return
+        clip.transition = str(key or "none")
+        self._clip_changed()
+
+    def _set_transition_frames(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.transition_frames = max(0, int(value))
+        self._clip_changed()
+
+    def _set_opacity(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.opacity = max(0.0, min(1.0, float(value) / 100.0))
+        self._clip_changed()
+
+    def _set_scale(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.scale = max(0.05, min(1.0, float(value) / 100.0))
+        self._clip_changed()
+
+    def _set_volume(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.volume = max(0, min(200, int(value)))
+        self._clip_changed()
+
+    def _clip_changed(self):
+        self._mark_dirty()
+        self._update_transport()
+        self.timeline.update()
+        self.update_preview()
+
+    def _timeline_moved(self):
+        if self.project is None:
+            return
+        self._mark_dirty()
+        self._update_transport()
+        self.timeline.set_playhead(self.playhead)
+        self.update_preview()
+
+    def _watermark_changed(self):
+        if self.project is None or self._inspector_guard:
+            return
+        self.project.watermark_text = self.edit_watermark.text().strip()
+        self._mark_dirty()
+        self.update_preview()
+
+    def _watermark_preset_changed(self, text):
+        if self.project is None or self._inspector_guard:
+            return
+        self.project.watermark_preset = str(text or "")
+        self._mark_dirty()
+        self.update_preview()
+
+    def _clear_music(self):
+        if self.project is None:
+            return
+        self.project.music_path = ""
+        self._mark_dirty()
+        self.refresh()
+        self._say("The music bed is gone.")
+
+    def _music_volume_changed(self, value):
+        if self.project is None or self._inspector_guard:
+            return
+        self.project.music_volume = int(value)
+        self._mark_dirty()
+
+    def _audio_row_level_changed(self, row, value):
+        """Set the level of every sound on one extra audio row."""
+        if self.project is None or self._inspector_guard:
+            return
+        row = max(1, int(row or 1))
+        linked = self._linked_item(row)
+        if linked is not None and self.app is not None:
+            if self.app._set_linked_level(linked, int(value)):
+                self.timeline.update()
+                self._mark_dirty()
+            return
+        changed = False
+        for item in self.project.audio_clips:
+            if int(item.get("row", 1) or 1) == row:
+                item["volume"] = max(0, min(100, int(value)))
+                changed = True
+        if not changed:
+            return
+        self.project.touch()
+        self._mark_dirty()
+        self.timeline.update()
+        self._say("Audio row %d level: %d%%." % (row + 1, int(value)))
+
+    def _duck_changed(self, checked):
+        if self.project is None or self._inspector_guard:
+            return
+        self.project.duck_music = bool(checked)
+        self._mark_dirty()
+
+    # --- clip and caption actions ---------------------------------------
+    def split_selected(self):
+        if self.project is None:
+            return
+        made = self.project.split_at(self.playhead)
+        if made is None:
+            self._say("Put the playhead inside a clip to split it.")
+            return
+        if made in self.project.clips:
+            self.project.selected = ("main", self.project.clips.index(made))
+        self._mark_dirty()
+        self.refresh()
+        self._say("The clip is now two clips.")
+
+    def delete_selected(self):
+        project = self.project
+        if project is None:
+            return
+        track, index = project.selected
+        if project.remove_clip(track, index):
+            project.selected = (track, -1)
+            self._mark_dirty()
+            self.refresh()
+            self._say("The clip is gone.")
+        else:
+            self._say("Select a clip first.")
+
+    def _caption_add(self):
+        if self.project is None:
+            return
+        start = self.playhead / float(self.project.fps)
+        dialog = CaptionDialog(
+            start=start, end=start + 2.5, parent=self,
+            style=str(getattr(self.project, "caption_style", "caption") or "caption"))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        if not values["text"]:
+            return
+        self.project.add_caption(values["text"], values["start"], values["end"],
+                                 values["style"], values["size"], values)
+        self._mark_dirty()
+        self.refresh()
+        self._say("Text added. Double-click it on the TEXT track to change it.")
+
+    def _caption_edit_current(self):
+        if not hasattr(self, "caption_list") or self.caption_list.currentItem() is None:
+            self._say("Pick a caption in the list first.")
+            return
+        self._caption_edit(int(self.caption_list.currentItem().data(
+            Qt.ItemDataRole.UserRole)))
+
+    def _caption_edit(self, index):
+        if self.project is None or not (0 <= index < len(self.project.captions)):
+            return
+        cap = self.project.captions[index]
+        dialog = CaptionDialog(cap, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        if not values["text"]:
+            self.project.remove_caption(index)
+        else:
+            cap.update(values)
+            self.project.captions.sort(key=lambda c: float(c.get("start", 0)))
+            self.project.touch()
+        self._mark_dirty()
+        self.refresh()
+
+    def _caption_delete(self):
+        if not hasattr(self, "caption_list") or self.caption_list.currentItem() is None:
+            self._say("Pick a caption in the list first.")
+            return
+        index = int(self.caption_list.currentItem().data(Qt.ItemDataRole.UserRole))
+        if self.project is not None and self.project.remove_caption(index):
+            self._mark_dirty()
+            self.refresh()
+
+    def transcribe_captions(self):
+        """Make captions from the sound with Whisper, when it is installed."""
+        project = self.project
+        if project is None or not project.has_content():
+            self._say("Add a clip first.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            import faster_whisper  # noqa: F401
+            backend = "faster"
+        except Exception:
+            try:
+                import whisper  # noqa: F401
+                backend = "whisper"
+            except Exception:
+                QApplication.restoreOverrideCursor()
+                QMessageBox.information(
+                    self, "Auto Transcribe",
+                    "Auto transcribe needs a speech model. Install one of these "
+                    "in a terminal, then try again:\n\n"
+                    "pip install faster-whisper\n\nor\n\npip install openai-whisper\n\n"
+                    "The model downloads the first time and needs internet.")
+                return
+        QApplication.restoreOverrideCursor()
+        music = project.music_path
+        project.music_path = ""
+        try:
+            audio = project.build_audio(project.duration_seconds())
+        finally:
+            project.music_path = music
+        if audio is None:
+            QMessageBox.information(self, "Auto Transcribe",
+                                    "The timeline has no sound to listen to.")
+            return
+        temp_dir = tempfile.mkdtemp(prefix="omnipixel_speech_")
+        wav = os.path.join(temp_dir, "speech.wav")
+        progress = QProgressDialog(
+            "Listening to the sound. The first run also downloads the model...",
+            "", 0, 0, self)
+        progress.setWindowTitle("Auto Transcribe")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setCancelButton(None)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+        found = []
+        error = ""
+        try:
+            write_wav(wav, audio[0], audio[1], bit_depth=16)
+            if backend == "faster":
+                from faster_whisper import WhisperModel
+                model = WhisperModel("base", device="cpu", compute_type="int8")
+                segments, _info = model.transcribe(wav, vad_filter=True)
+                for segment in segments:
+                    text = str(getattr(segment, "text", "")).strip()
+                    if text:
+                        found.append((float(segment.start), float(segment.end), text))
+            else:
+                import whisper
+                model = whisper.load_model("base")
+                result = model.transcribe(wav)
+                for segment in result.get("segments", []):
+                    text = str(segment.get("text", "")).strip()
+                    if text:
+                        found.append((float(segment.get("start", 0)),
+                                      float(segment.get("end", 0)), text))
+        except Exception as exc:
+            error = str(exc)
+        finally:
+            progress.close()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        if error:
+            QMessageBox.critical(self, "Auto Transcribe",
+                                 "The speech model did not finish:\n" + error[:500])
+            return
+        if not found:
+            QMessageBox.information(self, "Auto Transcribe",
+                                    "No speech was found in the sound.")
+            return
+        for start, end, text in found:
+            project.add_caption(text, start, end)
+        self._mark_dirty()
+        self.refresh()
+        self._say(f"Auto transcribe made {len(found)} captions. Check the words "
+                  "before you export.")
+
+    def import_captions(self):
+        if self.project is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Import Captions", "",
+                                              "SubRip captions (*.srt);;All Files (*)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+                text = handle.read()
+            found = parse_srt(text)
+        except Exception as exc:
+            QMessageBox.critical(self, "Captions", f"Could not read the file:\n{exc}")
+            return
+        for cap in found:
+            self.project.add_caption(cap[2], cap[0], cap[1])
+        self._mark_dirty()
+        self.refresh()
+        self._say(f"Added {len(found)} captions from {os.path.basename(path)}.")
+
+    def export_captions(self):
+        if self.project is None or not self.project.captions:
+            self._say("There are no captions to write.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export Captions",
+                                              os.path.join(data_subfolder("exports"),
+                                                           "captions.srt"),
+                                              "SubRip captions (*.srt)")
+        if not path:
+            return
+        if not path.lower().endswith(".srt"):
+            path += ".srt"
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(make_srt(self.project.captions))
+            self._say(f"Wrote {os.path.basename(path)}.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Captions", f"Could not write the file:\n{exc}")
+
+    # --- files -----------------------------------------------------------
+    def save_project(self):
+        project = self.project
+        if project is None:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Video Project",
+            os.path.join(data_subfolder("projects"),
+                         (project.title or "video") + ".omvp"),
+            "OmniPixel Video Project (*.omvp)")
+        if not path:
+            return
+        if not path.lower().endswith(".omvp"):
+            path += ".omvp"
+        try:
+            project.save(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Video Project", f"Could not save:\n{exc}")
+            return
+        if self.app is not None:
+            self.app._doc_name = project.title
+            self.app._dirty = False
+            self.app._sync_tab_name()
+            self.app._update_title()
+            self.app._add_recent(path)
+            self.app._remember_media(path)
+            self.app.current_project_path = path
+            self.app._snapshot_version(path)
+            self.app.docs[self.app.current_doc] = self.app._capture_doc()
+        self._say(f"Saved {os.path.basename(path)}.")
+
+    def open_project(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Open Video Project", "",
+                                              "OmniPixel Video Project (*.omvp);;All Files (*)")
+        if not path:
+            return
+        try:
+            project = VideoProject.load(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Video Project", f"Could not open:\n{exc}")
+            return
+        if self.app is not None:
+            self.app._open_video_editor(project=project)
+
+    def save_thumbnail(self):
+        project = self.project
+        if project is None or not project.has_content():
+            self._say("Add a clip before you make a thumbnail.")
+            return
+        title, ok = QInputDialog.getText(self, "Thumbnail",
+                                         "Words on the thumbnail:",
+                                         QLineEdit.EchoMode.Normal, project.title)
+        if not ok:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the Thumbnail",
+            os.path.join(data_subfolder("exports"),
+                         (project.title or "video") + "-thumbnail.png"),
+            "PNG picture (*.png);;JPEG picture (*.jpg)")
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".png"
+        try:
+            rgb = project.render_frame(self.playhead, (1280, 720))
+            brand = brand_in_use(load_brand_kit())
+            if title.strip():
+                rgb = draw_text_block(rgb, title.strip(), "lower",
+                                      brand.get("accent"), brand.get("font"),
+                                      1.0)
+            rgb = draw_text_block(rgb, brand.get("handle", ""), "caption",
+                                  brand.get("accent"), brand.get("font"), 0.45)
+            image = Image.fromarray(rgb)
+            if os.path.splitext(path)[1].lower() in (".jpg", ".jpeg"):
+                image.save(path, quality=93, optimize=True)
+            else:
+                image.save(path)
+            self._say(f"Wrote the thumbnail {os.path.basename(path)}.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Thumbnail", f"Could not write the picture:\n{exc}")
+
+    # --- export ----------------------------------------------------------
+    def _progress_dialog(self, label, total):
+        dialog = QProgressDialog(label, "Stop", 0, max(1, total), self)
+        dialog.setWindowTitle("Video")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setValue(0)
+        dialog.show()
+        QApplication.processEvents()
+        return dialog
+
+    def _run_export(self, path, width, height, fps, with_audio=True,
+                    options=None):
+        project = self.project
+        if project is None:
+            return False
+        total = max(1, int(round(project.duration_seconds() * fps)))
+        dialog = self._progress_dialog("Rendering the video...", total)
+
+        def progress(index, count):
+            dialog.setMaximum(max(1, count))
+            dialog.setValue(index)
+            QApplication.processEvents()
+            return not dialog.wasCanceled()
+
+        try:
+            ok = project.write_video(path, (width, height), fps, with_audio,
+                                     progress, options)
+        except Exception as exc:
+            dialog.close()
+            QMessageBox.critical(self, "Export Video", f"The video was not written:\n{exc}")
+            return False
+        dialog.close()
+        if not ok:
+            self._say("The export stopped.")
+            return False
+        self._say(f"Wrote {os.path.basename(path)}.")
+        return True
+
+    def export_video(self):
+        project = self.project
+        if project is None or not project.has_content():
+            self._say("Add a clip first.")
+            return
+        dialog = VideoExportDialog(project, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        width, height, fps, path, audio, variants = dialog.values()
+        if not path:
+            self._say("Pick a file name first.")
+            return
+        folder = os.path.dirname(path) or data_subfolder("exports")
+        if not os.path.isdir(folder):
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except Exception as exc:
+                QMessageBox.critical(self, "Export Video", f"Could not make the folder:\n{exc}")
+                return
+        if not self._run_export(path, width, height, fps, audio):
+            return
+        message = f"Saved:\n{path}"
+        if variants:
+            stem, ext = os.path.splitext(path)
+            for label, vw, vh in (("9x16", 1080, 1920), ("1x1", 1080, 1080)):
+                extra = f"{stem}_{label}{ext or '.mp4'}"
+                if self._run_export(extra, vw, vh, fps, audio):
+                    message += f"\n{extra}"
+        QMessageBox.information(self, "Export Video", message)
+
+    @staticmethod
+    def _remembered_export(values):
+        """The Save As plan that the project keeps for the next window."""
+        settings = dict(values.get("options") or {})
+        for key in ("ext", "width", "height", "fps", "audio", "variants",
+                    "poster", "open_folder"):
+            if key in values:
+                settings[key] = values[key]
+        return settings
+
+    def save_as_video(self):
+        """Save the video as any file type, size, quality and sound."""
+        project = self.project
+        if project is None or not project.has_content():
+            self._say("Add a clip first.")
+            return
+        dialog = VideoSaveAsDialog(project, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        path = values.get("path") or ""
+        if not path:
+            self._say("Pick a file name first.")
+            return
+        folder = os.path.dirname(path) or data_subfolder("exports")
+        if not os.path.isdir(folder):
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except Exception as exc:
+                QMessageBox.critical(self, "Save the Video As",
+                                     "Could not make the folder:\n%s" % exc)
+                return
+        options = values["options"]
+        if not self._run_export(path, values["width"], values["height"],
+                                values["fps"], values["audio"], options):
+            return
+        saved = [path]
+        if values["variants"]:
+            stem, ext = os.path.splitext(path)
+            for label, vw, vh in (("9x16", 1080, 1920), ("1x1", 1080, 1080)):
+                extra = "%s_%s%s" % (stem, label, ext or ".mp4")
+                if self._run_export(extra, vw, vh, values["fps"],
+                                    values["audio"], options):
+                    saved.append(extra)
+        if values["poster"]:
+            poster = os.path.splitext(path)[0] + "-poster.png"
+            try:
+                rgb = project.render_frame(0, (1280, 720))
+                Image.fromarray(rgb).save(poster)
+                saved.append(poster)
+            except Exception:
+                pass
+        if values["remember"]:
+            project.export_options = self._remembered_export(values)
+            project.touch()
+            self._mark_dirty()
+        if values["open_folder"]:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+        QMessageBox.information(self, "Save the Video As",
+                                "Saved:\n" + "\n".join(saved))
+        self._say("Wrote %s." % os.path.basename(path))
+
+    def publish(self):
+        project = self.project
+        if project is None or not project.has_content():
+            self._say("Add a clip first.")
+            return
+        dialog = PublishDialog(project, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        values = dialog.values()
+        if not values:
+            return
+        name, path, width, height, audio = values
+        if not self._run_export(path, width, height, project.fps, audio):
+            return
+        page = UPLOAD_PAGES.get(name)
+        if page:
+            QDesktopServices.openUrl(QUrl(page))
+        QMessageBox.information(
+            self, "Publish",
+            f"The file is ready:\n{path}\n\nThe upload page is open in your browser. "
+            "Choose the file there.")
+
+    # --- recording -------------------------------------------------------
+    def record_capture(self, mode="screen"):
+        """Open the one record window, then start a screen or webcam take."""
+        if not find_ffmpeg():
+            QMessageBox.information(self, "Record",
+                                    "Recording needs ffmpeg. Install imageio-ffmpeg "
+                                    "or put ffmpeg on the PATH.")
+            return
+        if self._recording is not None:
+            control = self._recording.get("control")
+            if control is not None:
+                control.show()
+                control.raise_()
+            return
+        dialog = CaptureDialog(self, mode=mode)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        options = dialog.values()
+        path = options.get("path") or ""
+        if not path:
+            return
+        if not os.path.splitext(path)[1]:
+            path += ".mp4"
+            options["path"] = path
+        folder = os.path.dirname(path) or data_subfolder("exports")
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Record", f"Could not make the folder:\n{exc}")
+            return
+        if os.path.exists(path):
+            answer = QMessageBox.question(
+                self, "Record", f"{os.path.basename(path)} already exists. Replace it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        try:
+            command = build_record_command(dialog.ffmpeg, options)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Record", str(exc))
+            return
+        if options.get("countdown", 0):
+            screen = (options.get("screen") or {}).get("screen")
+            countdown = CountdownDialog(int(options["countdown"]), screen, self)
+            countdown.start()
+            if countdown.exec() != QDialog.DialogCode.Accepted:
+                return
+        self._start_recording(command, options)
+
+    def _start_recording(self, command, options):
+        fd, log_path = tempfile.mkstemp(prefix="omnipixel_record_", suffix=".log",
+                                        dir=data_subfolder("logs"))
+        log = os.fdopen(fd, "wb")
+        try:
+            process = subprocess.Popen(
+                command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=log,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as exc:
+            log.close()
+            try:
+                os.unlink(log_path)
+            except Exception:
+                pass
+            QMessageBox.critical(self, "Record", f"Could not start the recorder:\n{exc}")
+            return
+        finally:
+            if not log.closed:
+                log.close()
+        project = self._project()
+        app = self.app
+        if app is not None:
+            try:
+                doc = app.docs[app.current_doc]
+                doc.video_project = project
+                doc.video_playhead = self.playhead
+                app.docs[app.current_doc] = doc
+            except Exception:
+                pass
+        screen = self._control_screen(options)
+        selected_screen = (options.get("screen") or {}).get("screen")
+        if options.get("mode") != "screen":
+            bar_note = "This bar stays outside the webcam picture."
+        elif selected_screen is None or selected_screen is screen:
+            bar_note = "This bar is inside the picture. Drag it to a corner."
+        else:
+            bar_note = "This bar is on another screen, so it stays out of the recording."
+        fixed = int(options.get("seconds", 10)) if options.get("fixed", True) else 0
+        label = ("Screen recording" if options.get("mode") == "screen" else
+                 "Webcam recording") + " — " + os.path.basename(options["path"])
+        # Keep the bar independent of the video tab, so it stays visible (and
+        # can stop the take) after the user switches to another project.
+        control = RecordingControl(label, fixed, screen, None, note=bar_note)
+        control.stopRequested.connect(self._stop_recording)
+        self._recording = {
+            "process": process, "path": options["path"], "options": options,
+            "log": log_path, "control": control, "project": project,
+            "stopped": False, "finished": False,
+        }
+        control.start()
+        self._record_poll.start()
+        self._say("Recording. Use Stop on the small red bar when you are done.")
+
+    def _poll_recording(self):
+        rec = self._recording
+        if rec is not None and not rec.get("finished"):
+            if rec["process"].poll() is not None:
+                self._finish_recording()
+
+    def _stop_recording(self):
+        rec = self._recording
+        if rec is None or rec.get("finished") or rec.get("stopping"):
+            return
+        rec["stopping"] = True
+        process = rec["process"]
+        if process.poll() is None:
+            try:
+                if process.stdin is not None:
+                    process.stdin.write(b"q")
+                    process.stdin.flush()
+            except Exception:
+                pass
+            try:
+                process.wait(timeout=6)
+            except Exception:
+                try:
+                    process.terminate()
+                    process.wait(timeout=3)
+                except Exception:
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+        rec["user_stopped"] = True
+        self._finish_recording()
+
+    def _finish_recording(self):
+        rec = self._recording
+        if rec is None or rec.get("finished"):
+            return
+        rec["finished"] = True
+        self._record_poll.stop()
+        control = rec.get("control")
+        if control is not None:
+            try:
+                control.finish()
+            except Exception:
+                pass
+        path = rec["path"]
+        process = rec["process"]
+        log_path = rec["log"]
+        error = ""
+        try:
+            with open(log_path, "rb") as handle:
+                error = handle.read().decode("utf-8", "replace").strip()
+        except Exception:
+            pass
+        try:
+            os.unlink(log_path)
+        except Exception:
+            pass
+        self._recording = None
+        if not os.path.isfile(path) or os.path.getsize(path) < 1000:
+            QMessageBox.critical(self, "Record",
+                                 "The recording did not make a video file.\n"
+                                 + ffmpeg_user_text(error)[-700:])
+            return
+        if process.returncode not in (0, None) and not rec.get("user_stopped"):
+            QMessageBox.critical(self, "Record",
+                                 "The recorder stopped with an error.\n"
+                                 + ffmpeg_user_text(error)[-700:])
+            return
+        if rec["options"].get("add", True):
+            project = rec.get("project") or self._project()
+            if not self._add_recording_clip(project, path):
+                return
+            self._say(f"Recording added to the timeline: {os.path.basename(path)}")
+        else:
+            self._say(f"Recording saved: {os.path.basename(path)}")
+
+    def _add_recording_clip(self, project, path):
+        """Add a finished take to the video document that started it."""
+        app = self.app
+        target_doc = None
+        if app is not None:
+            for candidate in app.docs:
+                if getattr(candidate, "video_project", None) is project:
+                    target_doc = candidate
+                    break
+            if target_doc is None:
+                self._say(f"Recording saved, but its video tab was closed: "
+                          f"{os.path.basename(path)}")
+                return False
+        try:
+            clip = project.add_media(path)
+            target = project.clips
+            if clip is not None and clip in target:
+                project.selected = ("main", target.index(clip))
+        except Exception as exc:
+            QMessageBox.warning(self, "Record",
+                                "The recording saved, but it could not be added "
+                                f"to the timeline:\n{exc}")
+            return False
+        if app is None:
+            return True
+        if target_doc is None:
+            return True
+        app._remember_media(path)
+        target_doc.dirty = True
+        target_doc.doc_name = project.title
+        target_doc.video_project = project
+        try:
+            index = app.docs.index(target_doc)
+        except ValueError:
+            return True
+        app.docs[index] = target_doc
+        app.tab_bar.blockSignals(True)
+        app.tab_bar.setTabText(index, target_doc.title())
+        app.tab_bar.blockSignals(False)
+        if index == app.current_doc:
+            app._dirty = True
+            app._doc_name = project.title
+            if self.project is not project:
+                self.project = project
+                self.timeline.set_project(project)
+            self.refresh()
+            app._sync_tab_name()
+            app._update_title()
+        return True
+
+    def _control_screen(self, options):
+        """Put the stop bar on a free screen so a one-screen take stays clean."""
+        primary = QApplication.primaryScreen()
+        if options.get("mode") != "screen":
+            return primary
+        selected = (options.get("screen") or {}).get("screen")
+        if selected is None:
+            return primary
+        try:
+            monitors = record_monitors()
+        except Exception:
+            return selected
+        def same(first, second):
+            if first is second:
+                return True
+            return (first is not None and second is not None and
+                    first.name() == second.name() and first.geometry() == second.geometry())
+        others = [item for item in monitors if item.get("screen") is not None
+                  and not same(item["screen"], selected)]
+        if not others:
+            return selected or primary
+        for item in others:
+            if item.get("primary"):
+                return item["screen"]
+        return others[0]["screen"]
+
+    def _abort_recording(self):
+        """Stop the recorder when the app closes, but keep the file."""
+        rec = self._recording
+        if rec is None:
+            return
+        rec["finished"] = True
+        self._record_poll.stop()
+        control = rec.get("control")
+        if control is not None:
+            try:
+                control.finish()
+            except Exception:
+                pass
+        process = rec.get("process")
+        if process is not None and process.poll() is None:
+            try:
+                if process.stdin is not None:
+                    process.stdin.write(b"q")
+                    process.stdin.flush()
+                process.wait(timeout=3)
+            except Exception:
+                try:
+                    process.terminate()
+                except Exception:
+                    pass
+        try:
+            os.unlink(rec.get("log", ""))
+        except Exception:
+            pass
+        self._recording = None
+
+
+class BrandKitDialog(QDialog):
+    """The colours, font, logo and handle used by templates and watermarks."""
+
+    FONTS = ("segoeuib.ttf", "segoeui.ttf", "arialbd.ttf", "arial.ttf",
+             "impact.ttf", "georgiab.ttf", "georgia.ttf", "Verdana.ttf",
+             "consolab.ttf", "consola.ttf")
+    COLOUR_KEYS = (("primary", "Primary colour"),
+                   ("accent", "Accent colour"),
+                   ("background", "Background colour"))
+
+    def __init__(self, brand, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Brand Kit")
+        self.setMinimumWidth(1040)
+        self.brand = copy.deepcopy(brand)
+        for key, value in DEFAULT_BRAND.items():
+            self.brand.setdefault(key, copy.deepcopy(value))
+        self._loading = False
+        root = QVBoxLayout(self)
+        self.check_enabled = QCheckBox("Use the brand kit")
+        self.check_enabled.setChecked(bool(self.brand.get("enabled", True)))
+        self.check_enabled.setToolTip(
+            "Apply the brand colours, font, handle and logo to templates, "
+            "thumbnails and videos")
+        root.addWidget(self.check_enabled)
+        body = QHBoxLayout()
+        left = QVBoxLayout()
+        form = QFormLayout()
+        self.edit_studio = QLineEdit(str(self.brand.get("studio", "")))
+        self.edit_handle = QLineEdit(str(self.brand.get("handle", "")))
+        self.edit_tagline = QLineEdit(str(self.brand.get("tagline", "")))
+        self.edit_website = QLineEdit(str(self.brand.get("website", "")))
+        form.addRow("Studio name:", self.edit_studio)
+        form.addRow("Handle:", self.edit_handle)
+        form.addRow("Tagline:", self.edit_tagline)
+        form.addRow("Website:", self.edit_website)
+
+        self.combo_starter = QComboBox()
+        self.combo_starter.addItem("Choose a starter kit...", None)
+        for name, _preset in BRAND_PRESETS:
+            self.combo_starter.addItem(name, name)
+        self.combo_starter.setToolTip(
+            "Fill the colours, the fonts and the voice defaults from a starter kit")
+        self.combo_starter.currentIndexChanged.connect(self._starter_picked)
+        self.combo_palette = QComboBox()
+        self.combo_palette.addItem("Choose a palette...", None)
+        for name, primary, accent, background in BRAND_PALETTES:
+            self.combo_palette.addItem(
+                name, ([primary[0], primary[1], primary[2]],
+                       [accent[0], accent[1], accent[2]],
+                       [background[0], background[1], background[2]]))
+        self.combo_palette.setToolTip(
+            "Fill the three colours from a ready-made palette")
+        self.combo_palette.currentIndexChanged.connect(self._palette_picked)
+        self.btn_palette_picture = QPushButton("From Picture...")
+        self.btn_palette_picture.setToolTip(
+            "Take the three colours from a picture file")
+        self.btn_palette_picture.clicked.connect(self._palette_from_picture_dialog)
+        palette_row = QHBoxLayout()
+        palette_row.addWidget(self.combo_starter, 1)
+        palette_row.addWidget(self.combo_palette, 1)
+        palette_row.addWidget(self.btn_palette_picture)
+        form.addRow("Starter / palette:", palette_row)
+
+        self.hex_buttons = {}
+        self.hex_edits = {}
+        for key, label in self.COLOUR_KEYS:
+            button = QPushButton(label)
+            button.clicked.connect(lambda checked=False, k=key: self._pick(k))
+            edit = QLineEdit(rgb_to_hex(self._colour(key)))
+            edit.setFixedWidth(96)
+            edit.setMaxLength(9)
+            edit.setToolTip("Type a hex colour, like #2563eb")
+            edit.textEdited.connect(lambda text, k=key: self._hex_edited(k, text))
+            row = QHBoxLayout()
+            row.addWidget(button, 1)
+            row.addWidget(edit)
+            form.addRow(label.split()[0] + ":", row)
+            self.hex_buttons[key] = button
+            self.hex_edits[key] = edit
+
+        harmony_row = QHBoxLayout()
+        self.combo_harmony = QComboBox()
+        self.combo_harmony.addItems(list(BRAND_HARMONIES))
+        self.combo_harmony.setToolTip(
+            "A colour rule that picks an accent which goes with the primary colour")
+        self.btn_harmony = QPushButton("Suggest Accent")
+        self.btn_harmony.setToolTip(
+            "Set the accent colour from the primary colour and the rule")
+        self.btn_harmony.clicked.connect(self._suggest_accent)
+        harmony_row.addWidget(self.combo_harmony, 1)
+        harmony_row.addWidget(self.btn_harmony)
+        form.addRow("Harmony:", harmony_row)
+
+        self.combo_font_pair = QComboBox()
+        self.combo_font_pair.addItem("Custom")
+        for name, _head, _body in BRAND_FONT_PAIRS:
+            self.combo_font_pair.addItem(name)
+        self.combo_font_pair.setToolTip(
+            "Pick a heading face and a body face that go together")
+        self.combo_font_pair.currentTextChanged.connect(self._font_pair_picked)
+        form.addRow("Font pair:", self.combo_font_pair)
+        self.combo_font = QComboBox()
+        for name in self.FONTS:
+            self.combo_font.addItem(name)
+        self.combo_font.currentTextChanged.connect(self._fonts_edited)
+        form.addRow("Heading font:", self.combo_font)
+        self.combo_body_font = QComboBox()
+        for name in self.FONTS:
+            self.combo_body_font.addItem(name)
+        self.combo_body_font.currentTextChanged.connect(self._fonts_edited)
+        form.addRow("Body font:", self.combo_body_font)
+
+        self.combo_watermark = QComboBox()
+        for label, _key, _size, _opacity in WATERMARK_PRESETS:
+            self.combo_watermark.addItem(label)
+        self.combo_watermark.setToolTip(
+            "Where the brand watermark sits and how strong it is")
+        self.combo_watermark.currentTextChanged.connect(self._refresh_preview)
+        form.addRow("Watermark preset:", self.combo_watermark)
+
+        self.edit_voice_title = QLineEdit(str(self.brand.get("voice_title", "")))
+        self.edit_voice_subtitle = QLineEdit(str(self.brand.get("voice_subtitle", "")))
+        self.edit_voice_cta = QLineEdit(str(self.brand.get("voice_cta", "")))
+        self.edit_voice_hashtag = QLineEdit(str(self.brand.get("voice_hashtag", "")))
+        form.addRow("Voice title:", self.edit_voice_title)
+        form.addRow("Voice subtitle:", self.edit_voice_subtitle)
+        form.addRow("Call to action:", self.edit_voice_cta)
+        form.addRow("Hashtag:", self.edit_voice_hashtag)
+
+        logo_row = QHBoxLayout()
+        self.edit_logo = QLineEdit(str(self.brand.get("logo", "")))
+        btn_logo = QPushButton("Browse...")
+        btn_logo.clicked.connect(self._pick_logo)
+        self.btn_logo_clear = QPushButton("Clear")
+        self.btn_logo_clear.clicked.connect(self.edit_logo.clear)
+        logo_row.addWidget(self.edit_logo, 1)
+        logo_row.addWidget(btn_logo)
+        logo_row.addWidget(self.btn_logo_clear)
+        form.addRow("Logo:", logo_row)
+        left.addLayout(form)
+
+        self.lbl_contrast = QLabel("")
+        self.lbl_contrast.setWordWrap(True)
+        self.lbl_contrast.setStyleSheet("color: #a1a1aa;")
+        left.addWidget(self.lbl_contrast)
+
+        kit_row = QHBoxLayout()
+        for label, slot, tip in (
+                ("Reset to Defaults", self._reset,
+                 "Put every field back to the starting value"),
+                ("Import Kit...", self._import_kit,
+                 "Read a brand kit from a JSON file"),
+                ("Export Kit...", self._export_kit,
+                 "Write this brand kit to a JSON file")):
+            btn = QPushButton(label)
+            btn.setToolTip(tip)
+            btn.clicked.connect(slot)
+            kit_row.addWidget(btn)
+        kit_row.addStretch(1)
+        left.addLayout(kit_row)
+        left.addStretch(1)
+        body.addLayout(left, 1)
+
+        right = QVBoxLayout()
+        preview_title = QLabel("Live preview")
+        preview_title.setStyleSheet("font-weight: bold;")
+        right.addWidget(preview_title)
+        self.lbl_preview = QLabel()
+        self.lbl_preview.setFixedSize(400, 250)
+        self.lbl_preview.setToolTip(
+            "A sample brand sheet drawn from the values in this window")
+        self.lbl_preview.setStyleSheet(
+            "border: 1px solid #3f3f46; background: #18181b;")
+        right.addWidget(self.lbl_preview)
+        self.combo_vision = QComboBox()
+        for label, _matrix in COLOUR_BLIND_TYPES:
+            self.combo_vision.addItem(label)
+        self.combo_vision.setToolTip(
+            "Show the preview as a person with this colour vision may see it")
+        self.combo_vision.currentTextChanged.connect(self._refresh_preview)
+        vision_row = QHBoxLayout()
+        vision_row.addWidget(QLabel("Colour vision:"))
+        vision_row.addWidget(self.combo_vision, 1)
+        right.addLayout(vision_row)
+        right.addStretch(1)
+        body.addLayout(right)
+        root.addLayout(body)
+
+        note = QLabel("The brand kit is used by the template studio, the thumbnail "
+                      "maker and the video watermark. While it is off, they use "
+                      "the plain look.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        root.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self.edit_studio.textChanged.connect(self._refresh_preview)
+        self.edit_handle.textChanged.connect(self._refresh_preview)
+        self.edit_tagline.textChanged.connect(self._refresh_preview)
+        self.edit_website.textChanged.connect(self._refresh_preview)
+        self.edit_logo.textChanged.connect(self._refresh_preview)
+        self.edit_voice_title.textChanged.connect(self._refresh_preview)
+        self.edit_voice_subtitle.textChanged.connect(self._refresh_preview)
+        self.edit_voice_cta.textChanged.connect(self._refresh_preview)
+        self.edit_voice_hashtag.textChanged.connect(self._refresh_preview)
+        self.check_enabled.toggled.connect(self._refresh_preview)
+        self._load_fields()
+
+    def _colour(self, key):
+        """One colour of the kit as three values from 0 to 255."""
+        value = self.brand.get(key)
+        try:
+            if isinstance(value, (list, tuple)) and len(value) >= 3:
+                return [max(0, min(255, int(v))) for v in value[:3]]
+        except Exception:
+            pass
+        return brand_colour(DEFAULT_BRAND, key)
+
+    def _update_swatches(self):
+        for key, _label in self.COLOUR_KEYS:
+            colour = self._colour(key)
+            ink = readable_ink(colour)
+            self.hex_buttons[key].setStyleSheet(
+                f"background-color: rgb({colour[0]}, {colour[1]}, {colour[2]});"
+                f" color: rgb({ink[0]}, {ink[1]}, {ink[2]});"
+                " font-weight: bold; padding: 6px;")
+            edit = self.hex_edits[key]
+            text = rgb_to_hex(colour)
+            if edit.text().strip().lower() != text:
+                edit.blockSignals(True)
+                edit.setText(text)
+                edit.blockSignals(False)
+            edit.setStyleSheet("")
+        self._update_contrast()
+
+    def _update_contrast(self):
+        lines = []
+        for key, label in self.COLOUR_KEYS:
+            colour = self._colour(key)
+            ink = readable_ink(colour)
+            ratio = contrast_ratio(colour, ink)
+            name = "White" if ink == (255, 255, 255) else "Dark"
+            lines.append(
+                f"{label.replace(' colour', '')} {rgb_to_hex(colour)}: "
+                f"{name.lower()} text reads {ratio:.1f}:1 ({contrast_grade(ratio)})")
+        ratio = contrast_ratio(self._colour("primary"), self._colour("accent"))
+        lines.append(
+            f"Primary and accent: {ratio:.1f}:1 ({contrast_grade(ratio)})")
+        self.lbl_contrast.setText("\n".join(lines))
+
+    def _hex_edited(self, key, text):
+        colour = hex_to_rgb(text)
+        edit = self.hex_edits[key]
+        if colour is None:
+            edit.setStyleSheet("border: 1px solid #ef4444;")
+            return
+        self.brand[key] = colour
+        self._update_swatches()
+        self._refresh_preview()
+
+    def _pick(self, key):
+        colour = QColorDialog.getColor(QColor(*self._colour(key)), self,
+                                       "Pick a colour")
+        if colour.isValid():
+            self.brand[key] = [colour.red(), colour.green(), colour.blue()]
+            self._update_swatches()
+            self._refresh_preview()
+
+    def _palette_picked(self, _index):
+        if self._loading:
+            return
+        data = self.combo_palette.currentData()
+        if not data:
+            return
+        primary, accent, background = data
+        self.brand["primary"] = list(primary)
+        self.brand["accent"] = list(accent)
+        self.brand["background"] = list(background)
+        self._update_swatches()
+        self._refresh_preview()
+
+    def _starter_picked(self, _index):
+        if self._loading:
+            return
+        name = self.combo_starter.currentData()
+        if not name:
+            return
+        self.brand = brand_with_preset(self._current_brand(), str(name))
+        self._load_fields()
+
+    def _font_pair_picked(self, text):
+        if self._loading or not text or text == "Custom":
+            return
+        for name, head, body in BRAND_FONT_PAIRS:
+            if name != text:
+                continue
+            self._loading = True
+            try:
+                self.combo_font.setCurrentText(head)
+                self.combo_body_font.setCurrentText(body)
+            finally:
+                self._loading = False
+            self.brand["font_pair"] = name
+            self._refresh_preview()
+            return
+
+    def _fonts_edited(self, *_args):
+        if self._loading:
+            return
+        if self.combo_font_pair.currentText() != "Custom":
+            self.combo_font_pair.blockSignals(True)
+            self.combo_font_pair.setCurrentText("Custom")
+            self.combo_font_pair.blockSignals(False)
+        self._refresh_preview()
+
+    def _palette_from_picture_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Pick a Picture", "",
+            "Pictures (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All Files (*)")
+        if path:
+            self._palette_from_picture(path)
+
+    def _palette_from_picture(self, path):
+        """Take the three brand colours from a picture file."""
+        try:
+            colours = palette_from_image(path)
+            chosen = palette_to_brand(colours)
+        except Exception:
+            return False
+        self.brand.update(chosen)
+        self.brand["font_pair"] = brand_font_pair_name(self.brand)
+        self.combo_palette.blockSignals(True)
+        self.combo_palette.setCurrentIndex(0)
+        self.combo_palette.blockSignals(False)
+        self.combo_starter.blockSignals(True)
+        self.combo_starter.setCurrentIndex(0)
+        self.combo_starter.blockSignals(False)
+        self._load_fields()
+        return True
+
+    def _suggest_accent(self):
+        mode = self.combo_harmony.currentText()
+        self.brand["accent"] = brand_harmony(self._colour("primary"), mode)
+        self._update_swatches()
+        self._refresh_preview()
+
+    def _pick_logo(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Pick the Logo", "",
+            "Pictures (*.png *.jpg *.jpeg *.webp);;All Files (*)")
+        if path:
+            self.edit_logo.setText(path)
+
+    def _reset(self):
+        self.brand = copy.deepcopy(DEFAULT_BRAND)
+        self._load_fields()
+
+    def _load_fields(self):
+        """Show the values of self.brand in the widgets."""
+        self._loading = True
+        try:
+            self.check_enabled.blockSignals(True)
+            self.check_enabled.setChecked(bool(self.brand.get("enabled", True)))
+            self.check_enabled.blockSignals(False)
+            for widget, key in ((self.edit_studio, "studio"),
+                                (self.edit_handle, "handle"),
+                                (self.edit_tagline, "tagline"),
+                                (self.edit_website, "website"),
+                                (self.edit_voice_title, "voice_title"),
+                                (self.edit_voice_subtitle, "voice_subtitle"),
+                                (self.edit_voice_cta, "voice_cta"),
+                                (self.edit_voice_hashtag, "voice_hashtag"),
+                                (self.edit_logo, "logo")):
+                widget.blockSignals(True)
+                widget.setText(str(self.brand.get(key, "") or ""))
+                widget.blockSignals(False)
+            heading, body = brand_fonts(self.brand)
+            for combo, value in ((self.combo_font, heading),
+                                 (self.combo_body_font, body)):
+                combo.blockSignals(True)
+                if combo.findText(value) < 0 and value:
+                    combo.addItem(value)
+                row = combo.findText(value)
+                if row >= 0:
+                    combo.setCurrentIndex(row)
+                combo.blockSignals(False)
+            self.combo_font_pair.blockSignals(True)
+            row = self.combo_font_pair.findText(brand_font_pair_name(self.brand))
+            if row >= 0:
+                self.combo_font_pair.setCurrentIndex(row)
+            self.combo_font_pair.blockSignals(False)
+            self.combo_palette.blockSignals(True)
+            self.combo_palette.setCurrentIndex(0)
+            self.combo_palette.blockSignals(False)
+            self.combo_starter.blockSignals(True)
+            self.combo_starter.setCurrentIndex(0)
+            self.combo_starter.blockSignals(False)
+            self.combo_watermark.blockSignals(True)
+            row = self.combo_watermark.findText(
+                str(self.brand.get("watermark_preset") or ""))
+            if row >= 0:
+                self.combo_watermark.setCurrentIndex(row)
+            self.combo_watermark.blockSignals(False)
+            self.combo_vision.blockSignals(True)
+            self.combo_vision.setCurrentIndex(0)
+            self.combo_vision.blockSignals(False)
+        finally:
+            self._loading = False
+        self._update_swatches()
+        self._refresh_preview()
+
+    def _export_to(self, path):
+        """Write the values in the window to a brand kit file."""
+        return save_brand_kit(self._current_brand(), path)
+
+    def _import_from(self, path):
+        """Read a brand kit file into the window."""
+        self.brand = load_brand_kit(path)
+        self._load_fields()
+        return True
+
+    def _export_kit(self):
+        default = os.path.join(data_subfolder("config"), "brand-kit.json")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Brand Kit", default, "Brand kit (*.json)")
+        if not path:
+            return
+        if self._export_to(path):
+            QMessageBox.information(self, "Export Brand Kit",
+                                    "Brand kit written to:\n" + path)
+        else:
+            QMessageBox.critical(self, "Export Brand Kit",
+                                 "The brand kit file could not be written.")
+
+    def _import_kit(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Brand Kit", data_subfolder("config"),
+            "Brand kit (*.json)")
+        if not path:
+            return
+        try:
+            self._import_from(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Import Brand Kit",
+                                 f"The brand kit file could not be read:\n{exc}")
+
+    def _current_brand(self):
+        brand = copy.deepcopy(self.brand)
+        brand["studio"] = self.edit_studio.text().strip() or "Your Studio"
+        brand["handle"] = self.edit_handle.text().strip()
+        brand["tagline"] = self.edit_tagline.text().strip()
+        brand["website"] = self.edit_website.text().strip()
+        brand["font"] = self.combo_font.currentText()
+        brand["body_font"] = self.combo_body_font.currentText()
+        brand["font_pair"] = self.combo_font_pair.currentText()
+        brand["watermark_preset"] = self.combo_watermark.currentText()
+        brand["voice_title"] = self.edit_voice_title.text().strip()
+        brand["voice_subtitle"] = self.edit_voice_subtitle.text().strip()
+        brand["voice_cta"] = self.edit_voice_cta.text().strip()
+        brand["voice_hashtag"] = self.edit_voice_hashtag.text().strip()
+        brand["logo"] = self.edit_logo.text().strip()
+        brand["enabled"] = self.check_enabled.isChecked()
+        for key, _label in self.COLOUR_KEYS:
+            brand[key] = self._colour(key)
+        return brand
+
+    def _refresh_preview(self, *_args):
+        """Draw the brand sheet from the values on screen."""
+        try:
+            sheet = build_brand_sheet(self._current_brand(), 640, 400)
+            vision = (self.combo_vision.currentText()
+                      if hasattr(self, "combo_vision") else "Normal")
+            if vision and vision != "Normal":
+                sheet = simulate_colour_blind(sheet, vision)
+            pixmap = pil_to_qpixmap(sheet)
+            self.lbl_preview.setPixmap(
+                pixmap.scaled(self.lbl_preview.size(),
+                              Qt.AspectRatioMode.KeepAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation))
+        except Exception:
+            self.lbl_preview.setText("Preview is not ready.")
+        self._update_contrast()
+
+    def values(self):
+        return self._current_brand()
+
+
+TEMPLATE_FORMATS = (
+    ("YouTube thumbnail", 1280, 720),
+    ("YouTube video", 1920, 1080),
+    ("Short / Reel / TikTok", 1080, 1920),
+    ("Square post", 1080, 1080),
+    ("X / Twitter post", 1600, 900),
+    ("Channel banner", 2560, 1440),
+)
+TEMPLATE_STYLES = ("Bold Title", "Thumbnail Punch", "Lower Third",
+                   "Quote Card", "End Screen")
+
+
+class ColourBlindDialog(QDialog):
+    """Show the brand sheet as a person with a colour vision type may see it."""
+
+    def __init__(self, brand, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Colour-Blind Preview")
+        self.setMinimumWidth(520)
+        self.brand = brand if isinstance(brand, dict) else DEFAULT_BRAND
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Colour vision:"))
+        self.combo_vision = QComboBox()
+        for label, _matrix in COLOUR_BLIND_TYPES:
+            self.combo_vision.addItem(label)
+        row.addWidget(self.combo_vision, 1)
+        layout.addLayout(row)
+        self.lbl_preview = QLabel()
+        self.lbl_preview.setFixedSize(480, 300)
+        self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview.setStyleSheet(
+            "border: 1px solid #3f3f46; background: #18181b;")
+        layout.addWidget(self.lbl_preview, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.lbl_note = QLabel("")
+        self.lbl_note.setWordWrap(True)
+        self.lbl_note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.lbl_note)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+        self.combo_vision.currentTextChanged.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self, *_args):
+        kind = self.combo_vision.currentText()
+        try:
+            sheet = build_brand_sheet(self.brand, 800, 500)
+            if kind and kind != "Normal":
+                sheet = simulate_colour_blind(sheet, kind)
+            pixmap = pil_to_qpixmap(sheet)
+            self.lbl_preview.setPixmap(
+                pixmap.scaled(self.lbl_preview.size(),
+                              Qt.AspectRatioMode.KeepAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation))
+            self.lbl_note.setText(
+                f"Preview: {kind}. Check that the words, the swatches and "
+                "the accent still read clearly.")
+        except Exception:
+            self.lbl_preview.setText("Preview is not ready.")
+        return kind
+
+
+class BrandCheckDialog(QDialog):
+    """A short report about the brand kit and the open picture."""
+
+    def __init__(self, brand, image=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Brand Check")
+        self.setMinimumSize(540, 320)
+        self.brand = brand if isinstance(brand, dict) else DEFAULT_BRAND
+        self.notes = brand_check(self.brand, image)
+        layout = QVBoxLayout(self)
+        title = QLabel("Brand kit check")
+        title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(title)
+        self.label = QLabel("\n".join("• " + note for note in self.notes))
+        self.label.setWordWrap(True)
+        self.label.setAlignment(Qt.AlignmentFlag.AlignTop |
+                                Qt.AlignmentFlag.AlignLeft)
+        self.label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.label.setStyleSheet("color: #d4d4d8;")
+        layout.addWidget(self.label, 1)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+
+    def text(self):
+        return "\n".join(self.notes)
+
+
+class TemplateStudioDialog(QDialog):
+    """Make a starting picture in a platform size, with the brand colours."""
+
+    def __init__(self, brand, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Template Studio")
+        self.setMinimumWidth(520)
+        self.brand = brand if isinstance(brand, dict) else DEFAULT_BRAND
+        self._refreshing = False
+        voice = brand_voice(self.brand)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.combo_format = QComboBox()
+        for label, w, h in TEMPLATE_FORMATS:
+            self.combo_format.addItem(f"{label}  ({w} x {h})", (w, h))
+        form.addRow("Format:", self.combo_format)
+        self.combo_style = QComboBox()
+        self.combo_style.addItems(TEMPLATE_STYLES)
+        form.addRow("Template:", self.combo_style)
+        self.edit_title = QLineEdit(voice["title"])
+        form.addRow("Title:", self.edit_title)
+        self.edit_subtitle = QLineEdit(voice["subtitle"])
+        form.addRow("Subtitle:", self.edit_subtitle)
+        self.edit_handle = QLineEdit(str(self.brand.get("handle") or "@yourhandle"))
+        form.addRow("Handle:", self.edit_handle)
+        self.check_gradient = QCheckBox("Gradient background")
+        self.check_gradient.setToolTip(
+            "Fill the background with the primary to accent gradient")
+        form.addRow("", self.check_gradient)
+        layout.addLayout(form)
+        preview_title = QLabel("Live brand preview")
+        preview_title.setStyleSheet("font-weight: bold;")
+        layout.addWidget(preview_title)
+        self.lbl_preview = QLabel()
+        self.lbl_preview.setFixedSize(440, 248)
+        self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_preview.setStyleSheet(
+            "border: 1px solid #3f3f46; background: #18181b;")
+        layout.addWidget(self.lbl_preview, 0, Qt.AlignmentFlag.AlignHCenter)
+        note = QLabel("The template becomes a normal picture tab. Every text layer "
+                      "stays editable with Layer > Edit Text.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Make the Picture")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        for signal in (self.edit_title.textChanged,
+                       self.edit_subtitle.textChanged,
+                       self.edit_handle.textChanged,
+                       self.combo_format.currentIndexChanged,
+                       self.combo_style.currentIndexChanged,
+                       self.check_gradient.toggled):
+            signal.connect(self._refresh_preview)
+        self._refresh_preview()
+
+    def values(self):
+        width, height = self.combo_format.currentData() or (1280, 720)
+        return {"width": int(width), "height": int(height),
+                "style": self.combo_style.currentText(),
+                "title": self.edit_title.text().strip(),
+                "subtitle": self.edit_subtitle.text().strip(),
+                "handle": self.edit_handle.text().strip(),
+                "gradient": bool(self.check_gradient.isChecked()),
+                "brand": self.brand}
+
+    def _refresh_preview(self, *_args):
+        """Draw the chosen template with the live brand values."""
+        if self._refreshing:
+            return
+        self._refreshing = True
+        try:
+            width, height = self.combo_format.currentData() or (1280, 720)
+            scale = min(440.0 / max(1, width), 248.0 / max(1, height))
+            preview_w = max(32, int(width * scale))
+            preview_h = max(32, int(height * scale))
+            spec = self.values()
+            spec["width"], spec["height"] = preview_w, preview_h
+            engine = PhotoshopEngine()
+            build_template_picture(engine, preview_w, preview_h, spec)
+            rgba = engine.render_rgba(1.0)
+            if rgba is None:
+                raise RuntimeError("The preview is empty.")
+            array = np.asarray(rgba, np.uint8)
+            flat = array[:, :, :3].astype(np.float32) / 255.0
+            alpha = array[:, :, 3:4].astype(np.float32) / 255.0
+            rgb = np.clip((flat * alpha + (1.0 - alpha)) * 255.0,
+                          0, 255).astype(np.uint8)
+            pixmap = pil_to_qpixmap(Image.fromarray(rgb))
+            self.lbl_preview.setPixmap(
+                pixmap.scaled(self.lbl_preview.size(),
+                              Qt.AspectRatioMode.KeepAspectRatio,
+                              Qt.TransformationMode.SmoothTransformation))
+        except Exception:
+            self.lbl_preview.setText("Preview is not ready.")
+        finally:
+            self._refreshing = False
+
+
+class MediaBinDialog(QDialog):
+    """One list of the pictures, sounds and videos used in this studio."""
+
+    def __init__(self, app_ref, parent=None):
+        super().__init__(parent)
+        self.app = app_ref
+        self.setWindowTitle("Media Bin")
+        self.setMinimumSize(560, 420)
+        layout = QVBoxLayout(self)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _item: self.open_selected())
+        layout.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        for label, slot in (("Open", self.open_selected),
+                            ("Add to Video", self.add_to_video),
+                            ("Add as Layer", self.add_as_layer),
+                            ("Open in Sound", self.open_in_sound),
+                            ("Add Files...", self.add_files),
+                            ("Remove", self.remove_selected),
+                            ("Clear", self.clear_all)):
+            btn = QPushButton(label)
+            btn.clicked.connect(slot)
+            row.addWidget(btn)
+        layout.addLayout(row)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+        self.refresh()
+
+    def refresh(self):
+        self.list.clear()
+        for path in getattr(self.app, "media_files", []):
+            kind = media_kind(path)
+            item = QListWidgetItem(f"{os.path.basename(path)}   [{kind}]\n{path}")
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.list.addItem(item)
+        if not self.list.count():
+            self.list.addItem("No media yet. Open a file or use Add Files.")
+
+    def _selected(self):
+        item = self.list.currentItem()
+        if item is None:
+            return None
+        return item.data(Qt.ItemDataRole.UserRole)
+
+    def open_selected(self):
+        path = self._selected()
+        if path:
+            self.app._open_media_path(path)
+
+    def add_to_video(self):
+        path = self._selected()
+        if path:
+            self.app._add_media_to_video(path)
+
+    def add_as_layer(self):
+        path = self._selected()
+        if path:
+            self.app._add_media_as_layer(path)
+
+    def open_in_sound(self):
+        path = self._selected()
+        if path:
+            self.app._open_audio_editor(path)
+
+    def add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Add Files to the Media Bin", "",
+                                                "All supported (*.png *.jpg *.jpeg *.webp "
+                                                "*.bmp *.tif *.tiff *.mp4 *.mov *.avi "
+                                                "*.mkv *.webm *.wav *.mp3 *.flac *.ogg "
+                                                "*.m4a);;All Files (*)")
+        for path in paths:
+            self.app._remember_media(path)
+        self.refresh()
+
+    def remove_selected(self):
+        path = self._selected()
+        if path:
+            self.app._forget_media(path)
+            self.refresh()
+
+    def clear_all(self):
+        self.app.media_files = []
+        self.app._save_media()
+        self.refresh()
+
+
+class VersionHistoryDialog(QDialog):
+    """The saved copies of the project, with the newest at the top."""
+
+    def __init__(self, app_ref, parent=None):
+        super().__init__(parent)
+        self.app = app_ref
+        self.setWindowTitle("Version History")
+        self.setMinimumSize(600, 420)
+        layout = QVBoxLayout(self)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _item: self.restore_selected())
+        layout.addWidget(self.list, 1)
+        row = QHBoxLayout()
+        btn_restore = QPushButton("Restore This Copy")
+        btn_restore.clicked.connect(self.restore_selected)
+        btn_folder = QPushButton("Open the Folder")
+        btn_folder.clicked.connect(self.open_folder)
+        row.addWidget(btn_restore)
+        row.addWidget(btn_folder)
+        row.addStretch(1)
+        layout.addLayout(row)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+        self.refresh()
+
+    def refresh(self):
+        self.list.clear()
+        for path, when, size in self.app.list_project_versions():
+            item = QListWidgetItem(f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(when))}"
+                                   f"   {size / 1024.0 / 1024.0:.2f} MB\n{path}")
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.list.addItem(item)
+        if not self.list.count():
+            self.list.addItem("No saved copies yet. Save a project first.")
+
+    def _selected(self):
+        item = self.list.currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+
+    def restore_selected(self):
+        path = self._selected()
+        if path:
+            self.app.restore_project_version(path)
+            self.refresh()
+
+    def open_folder(self):
+        folder = self.app.versions_folder()
+        try:
+            os.makedirs(folder, exist_ok=True)
+        except Exception:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+
+PLUGIN_DIR = data_subfolder("plugins")
+
+
+class PluginManagerDialog(QDialog):
+    """A small, honest plugin path: Python files with a run(studio) function."""
+
+    def __init__(self, app_ref, parent=None):
+        super().__init__(parent)
+        self.app = app_ref
+        self.setWindowTitle("Plugins")
+        self.setMinimumSize(560, 400)
+        layout = QVBoxLayout(self)
+        self.list = QListWidget()
+        layout.addWidget(self.list, 1)
+        self.message = QLabel("A plugin is a .py file in the plugins folder with a "
+                              "run(studio) function.")
+        self.message.setWordWrap(True)
+        self.message.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(self.message)
+        row = QHBoxLayout()
+        for label, slot in (("Run Selected", self.run_selected),
+                            ("Open Folder", self.open_folder),
+                            ("Make an Example", self.make_example),
+                            ("Reload", self.refresh)):
+            btn = QPushButton(label)
+            btn.clicked.connect(slot)
+            row.addWidget(btn)
+        layout.addLayout(row)
+        close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(self.reject)
+        layout.addWidget(close)
+        self.refresh()
+
+    def refresh(self):
+        self.list.clear()
+        try:
+            os.makedirs(PLUGIN_DIR, exist_ok=True)
+            names = sorted(n for n in os.listdir(PLUGIN_DIR) if n.lower().endswith(".py"))
+        except Exception as exc:
+            self.message.setText(f"Could not read the plugin folder: {exc}")
+            return
+        for name in names:
+            self.list.addItem(name)
+        if not names:
+            self.list.addItem("No plugins yet. Press Make an Example.")
+
+    def _selected(self):
+        item = self.list.currentItem()
+        if item is None:
+            return None
+        name = item.text()
+        if not name.lower().endswith(".py"):
+            return None
+        return os.path.join(PLUGIN_DIR, name)
+
+    def run_selected(self):
+        path = self._selected()
+        if not path:
+            self.message.setText("Pick a plugin file first.")
+            return
+        ok, text = self.app.run_plugin(path)
+        self.message.setText(text)
+
+    def open_folder(self):
+        try:
+            os.makedirs(PLUGIN_DIR, exist_ok=True)
+        except Exception:
+            pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(PLUGIN_DIR))
+
+    def make_example(self):
+        try:
+            os.makedirs(PLUGIN_DIR, exist_ok=True)
+            path = os.path.join(PLUGIN_DIR, "hello_studio.py")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    '"""An example OmniPixel plugin."""\n\n'
+                    'def run(studio):\n'
+                    '    studio.status_label.setText("Hello from the plugin folder.")\n'
+                    '    studio.status_label.repaint()\n'
+                    '    return "The plugin ran. It set the status line."\n')
+            self.refresh()
+            self.message.setText(f"Made {os.path.basename(path)}. Press Run Selected.")
+        except Exception as exc:
+            self.message.setText(f"Could not write the example: {exc}")
+
+
+def _srt_time(seconds):
+    seconds = max(0.0, float(seconds))
+    hours = int(seconds // 3600)
+    minutes = int((seconds - hours * 3600) // 60)
+    rest = seconds - hours * 3600 - minutes * 60
+    whole = int(rest)
+    millis = int(round((rest - whole) * 1000))
+    if millis >= 1000:
+        whole += 1
+        millis -= 1000
+    return f"{hours:02d}:{minutes:02d}:{whole:02d},{millis:03d}"
+
+
+def make_srt(captions):
+    """The captions as SubRip text."""
+    lines = []
+    for number, cap in enumerate(sorted(captions,
+                                        key=lambda c: float(c.get("start", 0))), 1):
+        lines.append(str(number))
+        lines.append(f"{_srt_time(cap.get('start', 0))} --> {_srt_time(cap.get('end', 0))}")
+        lines.append(str(cap.get("text", "")))
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _parse_srt_time(text):
+    text = str(text).strip().replace(".", ",")
+    match = re.match(r"(\d+):(\d+):(\d+)[,\.](\d+)", text)
+    if not match:
+        raise ValueError(f"Bad caption time: {text}")
+    hours, minutes, seconds, millis = (int(v) for v in match.groups())
+    return hours * 3600 + minutes * 60 + seconds + millis / 1000.0
+
+
+def parse_srt(text):
+    """Read SubRip text into (start, end, text) groups."""
+    found = []
+    blocks = str(text).replace("\r\n", "\n").replace("\r", "\n").strip().split("\n\n")
+    for block in blocks:
+        lines = [line.strip("\ufeff") for line in block.split("\n") if line.strip()]
+        if len(lines) < 2:
+            continue
+        if "-->" not in lines[1] and len(lines) > 2:
+            lines = lines[1:]
+        if len(lines) < 2 or "-->" not in lines[1]:
+            continue
+        try:
+            left, right = [part.strip() for part in lines[1].split("-->", 1)]
+            start = _parse_srt_time(left)
+            end = _parse_srt_time(right.split()[0] if right.split() else right)
+        except Exception:
+            continue
+        body = " ".join(lines[2:]).strip()
+        if body:
+            found.append((start, end, body))
+    return found
+
+
+def _template_text_width(text, font_name, size):
+    font = _creator_font(size, font_name)
+    try:
+        return float(font.getlength(str(text)))
+    except Exception:
+        return len(str(text)) * size * 0.6
+
+
+def _template_wrap(text, font_name, size, max_width):
+    lines = []
+    for paragraph in str(text).split("\n"):
+        words = paragraph.split()
+        if not words:
+            continue
+        line = words[0]
+        for word in words[1:]:
+            test = line + " " + word
+            if _template_text_width(test, font_name, size) <= max_width:
+                line = test
+            else:
+                lines.append(line)
+                line = word
+        lines.append(line)
+    return lines or [""]
+
+
+def _add_text_line(engine, text, size, colour, x, y, font_name):
+    """Add one editable line of text at a top-left point."""
+    engine.add_text_layer(text, colour, size, (int(x), int(y)), font_name)
+    return engine.active_layer()
+
+
+def build_template_picture(engine, width, height, spec):
+    """Fill a new project with a brand template. Returns the layer count."""
+    brand = brand_in_use(spec.get("brand") or load_brand_kit())
+    primary = tuple(int(v) for v in (brand.get("primary") or DEFAULT_BRAND["primary"]))
+    accent = tuple(int(v) for v in (brand.get("accent") or DEFAULT_BRAND["accent"]))
+    font, body_font = brand_fonts(brand)
+    voice = brand_voice(brand)
+    title = spec.get("title") or voice["title"]
+    subtitle = spec.get("subtitle") or ""
+    handle = spec.get("handle") or brand.get("handle") or ""
+    style = spec.get("style") or "Bold Title"
+    width, height = int(width), int(height)
+    engine.canvas_size = (width, height)
+
+    if spec.get("gradient"):
+        gradient = build_brand_gradient(brand, width, height, "Diagonal")
+        rgb = np.asarray(gradient.convert("RGB"), np.float32) / 255.0
+    else:
+        yy = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
+        top = np.array(primary, np.float32) / 255.0 * 0.62 + 0.03
+        bottom = np.array([0.035, 0.035, 0.05], np.float32)
+        rgb = top[None, None, :] * (1.0 - yy) + bottom[None, None, :] * yy
+    background = np.ones((height, width, 4), np.float32)
+    background[:, :, :3] = np.clip(rgb, 0.0, 1.0)
+    engine.layers = [Layer("Background", background)]
+    engine.groups = []
+
+    shape = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(shape)
+    if style == "Thumbnail Punch":
+        draw.polygon([(int(width * 0.70), 0), (width, 0), (width, height),
+                      (int(width * 0.82), height)], fill=primary + (255,))
+        draw.rectangle([0, 0, int(width * 0.02), height], fill=accent + (255,))
+    elif style == "Lower Third":
+        draw.rectangle([0, int(height * 0.66), width, height], fill=(8, 8, 12, 150))
+        draw.rectangle([int(width * 0.05), int(height * 0.70),
+                        int(width * 0.075), int(height * 0.92)], fill=accent + (255,))
+    elif style == "Quote Card":
+        draw.ellipse([int(width * 0.06), int(height * 0.08),
+                      int(width * 0.22), int(height * 0.30)], fill=primary + (120,))
+        draw.rectangle([0, int(height * 0.86), width, int(height * 0.875)],
+                       fill=accent + (255,))
+    elif style == "End Screen":
+        draw.rectangle([int(width * 0.30), int(height * 0.66),
+                        int(width * 0.70), int(height * 0.70)], fill=accent + (255,))
+    else:
+        draw.polygon([(int(width * 0.62), 0), (width, 0), (width, int(height * 0.34)),
+                      (int(width * 0.80), 0)], fill=accent + (235,))
+        draw.rectangle([int(width * 0.06), int(height * 0.10),
+                        int(width * 0.20), int(height * 0.108)], fill=accent + (255,))
+
+    rgba = np.asarray(shape, dtype=np.float32) / 255.0
+    if rgba[:, :, 3].max() > 0:
+        engine.layers.append(Layer("Accent shape", rgba))
+
+    landscape = width >= height
+    margin = int(width * 0.07)
+    max_text = int(width * 0.80)
+    if style == "Quote Card":
+        size = int(height * (0.070 if landscape else 0.052))
+        lines = _template_wrap(title, font, size, int(width * 0.82))
+        block_h = len(lines) * int(size * 1.25)
+        y = int((height - block_h) / 2 - height * 0.02)
+        for i, line in enumerate(lines):
+            tw = _template_text_width(line, font, size)
+            _add_text_line(engine, line, size, (255, 255, 255),
+                           (width - tw) / 2, y + i * int(size * 1.25), font)
+        if subtitle:
+            small = int(size * 0.42)
+            tw = _template_text_width(subtitle, body_font, small)
+            _add_text_line(engine, subtitle, small, accent,
+                           (width - tw) / 2, y + block_h + int(size * 0.25), body_font)
+        if handle:
+            small = max(14, int(height * 0.028))
+            _add_text_line(engine, handle, small, (220, 220, 224),
+                           margin, int(height * 0.91), body_font)
+    elif style == "End Screen":
+        size = int(height * (0.095 if landscape else 0.065))
+        lines = _template_wrap(title or "Thanks for watching", font, size,
+                               int(width * 0.82))
+        block_h = len(lines) * int(size * 1.22)
+        y = int(height * 0.32 - block_h / 2)
+        for i, line in enumerate(lines):
+            tw = _template_text_width(line, font, size)
+            _add_text_line(engine, line, size, (255, 255, 255),
+                           (width - tw) / 2, y + i * int(size * 1.22), font)
+        small = max(16, int(height * 0.035))
+        if handle:
+            tw = _template_text_width(handle, body_font, small)
+            _add_text_line(engine, handle, small, accent,
+                           (width - tw) / 2, int(height * 0.74), body_font)
+        studio = brand.get("studio") or ""
+        if studio:
+            tiny = max(12, int(height * 0.024))
+            tw = _template_text_width(studio, body_font, tiny)
+            _add_text_line(engine, studio, tiny, (200, 200, 205),
+                           (width - tw) / 2, int(height * 0.80), body_font)
+        cta = str(brand.get("voice_cta") or "").strip()
+        if cta and brand.get("enabled", True):
+            csize = max(14, int(height * 0.030))
+            tw = _template_text_width(cta, body_font, csize)
+            _add_text_line(engine, cta, csize, accent,
+                           (width - tw) / 2, int(height * 0.88), body_font)
+    elif style == "Lower Third":
+        size = int(height * (0.060 if landscape else 0.042))
+        lines = _template_wrap(title, font, size, int(width * 0.60))
+        y = int(height * 0.735)
+        for i, line in enumerate(lines):
+            _add_text_line(engine, line, size, (255, 255, 255),
+                           margin + int(width * 0.02), y + i * int(size * 1.2), font)
+        if subtitle:
+            small = int(size * 0.46)
+            _add_text_line(engine, subtitle, small, (215, 215, 220),
+                           margin + int(width * 0.023), y + len(lines) * int(size * 1.2), body_font)
+        if handle:
+            small = max(14, int(height * 0.028))
+            _add_text_line(engine, handle, small, accent, margin,
+                           int(height * 0.91), body_font)
+    else:
+        size = int(height * (0.115 if landscape else 0.070))
+        lines = _template_wrap(title, font, size, max_text)
+        y = int(height * (0.27 if landscape else 0.30))
+        for i, line in enumerate(lines[:3]):
+            _add_text_line(engine, line, size, (255, 255, 255),
+                           margin, y + i * int(size * 1.12), font)
+        used = y + min(3, len(lines)) * int(size * 1.12)
+        if subtitle:
+            small = max(16, int(size * 0.32))
+            subs = _template_wrap(subtitle, body_font, small, max_text)
+            for i, line in enumerate(subs[:2]):
+                _add_text_line(engine, line, small, (225, 225, 230),
+                               margin, used + int(size * 0.18) + i * int(small * 1.3), body_font)
+        if style == "Thumbnail Punch":
+            badge = max(16, int(height * 0.030))
+            _add_text_line(engine, "NEW", badge, (20, 20, 24),
+                           margin, int(height * 0.10), font)
+        if handle:
+            small = max(14, int(height * 0.028))
+            _add_text_line(engine, handle, small, (220, 220, 224),
+                           margin, int(height * 0.91), body_font)
+
+    logo = brand.get("logo")
+    if logo and os.path.isfile(logo):
+        try:
+            mark = load_any_image(logo).convert("RGBA")
+            target = int(height * 0.10)
+            ratio = target / float(max(1, mark.height))
+            mark = mark.resize((max(1, int(mark.width * ratio)), target),
+                               Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+            canvas.alpha_composite(mark, (width - mark.width - margin,
+                                           int(height * 0.055)))
+            engine.layers.append(Layer("Logo", np.asarray(canvas, np.float32) / 255.0))
+        except Exception:
+            pass
+
+    engine.active_layer_idx = max(0, len(engine.layers) - 1)
+    engine.version = getattr(engine, "version", 0) + 1
+    return len(engine.layers)
+
+
+def measure_lufs(data, rate):
+    """The loudness of a sound in LUFS.
+
+    This is the meter of the Music Studio too, so a tune shows the same number
+    in the studio and in the audio editor. It follows ITU-R BS.1770: it
+    weights the sound like the ear does, cuts the sound into 400 ms blocks and
+    skips the quiet parts.
+    """
+    return float(create_audio.loudness_lufs(data, rate))
+
+
+def normalize_loudness(data, rate, target=-14.0, ceiling=0.89):
+    """Bring a sound to a loudness target, then keep the peak below a ceiling.
+
+    Returns (new sound, loudness before, loudness after).
+    """
+    sound = np.asarray(data, np.float32)
+    before = measure_lufs(sound, rate)
+    if before <= -69.0 or not sound.size:
+        return sound.copy(), before, before
+    gain_db = max(-40.0, min(40.0, float(target) - before))
+    out = sound * (10.0 ** (gain_db / 20.0))
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > ceiling:
+        out = out * (float(ceiling) / peak)
+    out = np.ascontiguousarray(np.clip(out, -1.0, 1.0), np.float32)
+    return out, before, measure_lufs(out, rate)
+
+
+def music_bed_mix(voice, music, rate, music_percent=25, duck_db=-11.0,
+                  loop=True):
+    """Put music under a voice, with the music lower while the voice is loud."""
+    voice = np.asarray(voice, np.float32)
+    if voice.ndim == 1:
+        voice = voice[:, None]
+    music = np.asarray(music, np.float32)
+    if music.ndim == 1:
+        music = music[:, None]
+    if not voice.size or not music.size:
+        return voice.copy()
+    channels = max(voice.shape[1], music.shape[1])
+    if voice.shape[1] < channels:
+        voice = np.repeat(voice, channels, axis=1)
+    if music.shape[1] < channels:
+        music = np.repeat(music, channels, axis=1)
+    if loop:
+        reps = int(np.ceil(voice.shape[0] / float(music.shape[0])))
+        music = np.tile(music, (max(1, reps), 1))
+    if music.shape[0] < voice.shape[0]:
+        music = np.concatenate([music,
+                                np.zeros((voice.shape[0] - music.shape[0], channels),
+                                         np.float32)], axis=0)
+    music = music[:voice.shape[0]] * (max(0.0, float(music_percent)) / 100.0)
+    if duck_db < 0:
+        envelope = voice.mean(axis=1)
+        gain = _duck_gain(envelope, rate, float(duck_db), 0.02)
+        music = music * gain[:, None]
+    return np.ascontiguousarray(voice + music, np.float32)
+
+
+def mix_track_list(tracks):
+    """Mix a list of {data, gain_db, mute} tracks into one sound.
+
+    The first track is the lead. A track with duck=True goes under it.
+    """
+    usable = [t for t in tracks if not t.get("mute")
+              and t.get("data") is not None and len(t.get("data"))]
+    if not usable:
+        return None
+    rate = max(1, int(usable[0].get("rate") or 44100))
+    prepared = []
+    for track in usable:
+        data = resample_audio_data(track["data"], track.get("rate") or rate, rate)
+        if data.ndim == 1:
+            data = data[:, None]
+        prepared.append((data, float(track.get("gain_db", 0.0)),
+                         bool(track.get("duck"))))
+    channels = max(data.shape[1] for data, _gain, _duck in prepared)
+    count = max(data.shape[0] for data, _gain, _duck in prepared)
+    out = np.zeros((count, channels), np.float32)
+    lead = None
+    for index, (data, gain_db, duck) in enumerate(prepared):
+        if data.shape[1] < channels:
+            data = np.repeat(data, channels, axis=1)
+        data = data * (10.0 ** (gain_db / 20.0))
+        if index > 0 and duck and lead is not None:
+            curve = _duck_gain(lead.mean(axis=1), rate, -11.0, 0.02)
+            data = data * curve[:data.shape[0], None]
+        out[:data.shape[0]] += data
+        if index == 0:
+            lead = data
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    if peak > 0.98:
+        out = out * (0.98 / peak)
+    return np.ascontiguousarray(np.clip(out, -1.0, 1.0), np.float32), rate
+
+
+class MusicBedDialog(QDialog):
+    """Choose music and how far it goes down under the voice."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Music Bed")
+        self.setMinimumWidth(480)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        row = QHBoxLayout()
+        self.edit_file = QLineEdit()
+        self.edit_file.setPlaceholderText("Choose a music file")
+        btn_browse = QPushButton("Browse...")
+        btn_browse.clicked.connect(self._browse)
+        row.addWidget(self.edit_file, 1)
+        row.addWidget(btn_browse)
+        form.addRow("Music file:", row)
+        self.spin_level = QSpinBox()
+        self.spin_level.setRange(1, 100)
+        self.spin_level.setValue(25)
+        self.spin_level.setSuffix(" %")
+        self.spin_level.setToolTip("The level of the music under the voice")
+        form.addRow("Music level:", self.spin_level)
+        self.spin_duck = QSpinBox()
+        self.spin_duck.setRange(-30, 0)
+        self.spin_duck.setValue(-11)
+        self.spin_duck.setSuffix(" dB")
+        self.spin_duck.setToolTip("How far the music goes down while the voice is loud")
+        form.addRow("Auto duck:", self.spin_duck)
+        layout.addLayout(form)
+        note = QLabel("The music is looped to the length of this sound and mixed in. "
+                      "The edit can be undone.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose Music", "",
+            "Sound files (*.wav *.mp3 *.flac *.ogg *.opus *.m4a *.aac);;All Files (*)")
+        if path:
+            self.edit_file.setText(path)
+
+    def values(self):
+        return (self.edit_file.text().strip(), int(self.spin_level.value()),
+                int(self.spin_duck.value()))
+
+
+class MixTracksDialog(QDialog):
+    """Mix several sounds with a level for each one."""
+
+    def __init__(self, editor, parent=None):
+        super().__init__(parent)
+        self.editor = editor
+        self.setWindowTitle("Mix Tracks")
+        self.setMinimumSize(620, 400)
+        layout = QVBoxLayout(self)
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["Sound", "Level %", "Duck under track 1"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        btn_current = QPushButton("Add This Sound")
+        btn_current.clicked.connect(self.add_current)
+        btn_files = QPushButton("Add Files...")
+        btn_files.clicked.connect(self.add_files)
+        btn_remove = QPushButton("Remove")
+        btn_remove.clicked.connect(self.remove_row)
+        row.addWidget(btn_current)
+        row.addWidget(btn_files)
+        row.addWidget(btn_remove)
+        row.addStretch(1)
+        layout.addLayout(row)
+        note = QLabel("The first row is the lead. The other sounds can duck under it. "
+                      "The mix opens in a new audio tab.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                   QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Mix to a New Tab")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        if editor is not None and editor.data is not None:
+            self.add_current()
+
+    def add_current(self):
+        if self.editor is None or self.editor.data is None:
+            return
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        item = QTableWidgetItem("This sound (current tab)")
+        item.setData(Qt.ItemDataRole.UserRole, "")
+        self.table.setItem(row, 0, item)
+        self.table.setItem(row, 1, QTableWidgetItem("0"))
+        duck = QTableWidgetItem()
+        duck.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        duck.setCheckState(Qt.CheckState.Unchecked)
+        self.table.setItem(row, 2, duck)
+
+    def add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Add Sounds", "",
+            "Sound files (*.wav *.mp3 *.flac *.ogg *.opus *.m4a *.aac);;All Files (*)")
+        for path in paths:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            item = QTableWidgetItem(os.path.basename(path))
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            self.table.setItem(row, 0, item)
+            self.table.setItem(row, 1, QTableWidgetItem("0"))
+            duck = QTableWidgetItem()
+            duck.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+            duck.setCheckState(Qt.CheckState.Checked if row > 0 else Qt.CheckState.Unchecked)
+            self.table.setItem(row, 2, duck)
+
+    def remove_row(self):
+        row = self.table.currentRow()
+        if row >= 0:
+            self.table.removeRow(row)
+
+    def rows(self):
+        found = []
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 0)
+            if item is None:
+                continue
+            path = item.data(Qt.ItemDataRole.UserRole) or ""
+            try:
+                level = float(self.table.item(row, 1).text())
+            except Exception:
+                level = 0.0
+            duck_item = self.table.item(row, 2)
+            duck = bool(duck_item and duck_item.checkState() == Qt.CheckState.Checked)
+            found.append({"path": path, "level": max(-60.0, min(24.0, level)),
+                          "duck": duck})
+        return found
+
+
+DEFAULT_WINDOW_SIZE = (1920, 1080)
 
 
 class OmniPixelApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("OmniPixel Studio — Photoshop-Class Image Editor")
-        self.resize(1560, 940)
+        self.resize(*DEFAULT_WINDOW_SIZE)
         self._fit_to_screen()
         self.engine = PhotoshopEngine()
         self.sliders = {}
@@ -20204,12 +34251,14 @@ class OmniPixelApp(QMainWindow):
         self.png_filter = "PNG (*.png)"
         self.brush_presets = [list(p) for p in BRUSH_PRESETS]
         self.pen_mode = "Path"
-        self.recent_path = os.path.join(os.path.expanduser("~"), ".omnipixel_recent.json")
+        self.recent_path = os.path.join(data_subfolder("config"), "recent.json")
         self.recent_files = self._load_recent()
         self._preview_thread = None
         self._preview_composite = None
         self._preview_fingerprint = None
         self._preview_job_scale = 0.0
+        # The preview engine lives between jobs, so its tile cache stays warm.
+        self._preview_engine_box = {"engine": None}
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.timeout.connect(self._run_preview_job)
@@ -20223,10 +34272,10 @@ class OmniPixelApp(QMainWindow):
         self._syncing_tabs = False
         self._autosaved_version = -1
         self._doc_name = "Untitled"
-        self.autosave_path = os.path.join(os.path.expanduser("~"), ".omnipixel_autosave.omp")
+        self.autosave_path = os.path.join(data_subfolder("autosave"), "autosave.omp")
         self.autosave_meta_path = self.autosave_path + ".json"
         self._dirty = False
-        self.tools_path = os.path.join(os.path.expanduser("~"), ".omnipixel_tools.json")
+        self.tools_path = os.path.join(data_subfolder("config"), "tools.json")
         self.tool_order = [t[2] for t in DEFAULT_TOOLS]
         self.tool_hidden = set()
         self.tool_cols = 1
@@ -20265,6 +34314,9 @@ class OmniPixelApp(QMainWindow):
         self.play_timer.timeout.connect(self._play_next)
         self._video_slider_guard = False
         self._video_frame_version = -1
+        self.brand = load_brand_kit()
+        self.media_files = load_media_list()
+        self.current_project_path = None
 
         self._setup_ui()
         self._setup_menu()
@@ -20281,11 +34333,13 @@ class OmniPixelApp(QMainWindow):
         self.tab_name_timer.timeout.connect(self._sync_tab_name)
         self.tab_name_timer.start()
         self.update_swatches()
+        self._autosave_thread = None
         self.autosave_timer = QTimer(self)
         self.autosave_timer.setInterval(120000)
-        self.autosave_timer.timeout.connect(self._autosave)
+        self.autosave_timer.timeout.connect(self._autosave_timer_tick)
         self.autosave_timer.start()
         QTimer.singleShot(900, self._check_recovery)
+        QTimer.singleShot(2500, self._run_first_hardware_test)
 
     # ---------- UI ----------
     def _apply_dark_theme(self):
@@ -20722,10 +34776,15 @@ class OmniPixelApp(QMainWindow):
         self.canvas = PhotoshopCanvas(self)
         self.view3d = ObjectEditor3D(self)
         self.audio_editor = AudioEditor(self)
+        self.video_workspace = VideoWorkspace(self)
+        self.video_workspace.setSizePolicy(QSizePolicy.Policy.Ignored,
+                                           QSizePolicy.Policy.Ignored)
+        self.video_workspace.setVisible(False)
         self.center_stack = QStackedWidget()
         self.center_stack.addWidget(self.canvas)
         self.center_stack.addWidget(self.view3d)
         self.center_stack.addWidget(self.audio_editor)
+        self.setAcceptDrops(True)
         center_layout.addWidget(self.center_stack, stretch=1)
         center_layout.addLayout(self.doc_tab_row)
 
@@ -20737,9 +34796,9 @@ class OmniPixelApp(QMainWindow):
         video_row = QHBoxLayout()
         video_row.setContentsMargins(0, 0, 0, 0)
         video_row.setSpacing(4)
-        btn_video_open = QPushButton("Open Video")
-        btn_video_open.setToolTip("Open a video and edit it frame by frame")
-        btn_video_open.clicked.connect(self.open_video_frames)
+        btn_video_open = QPushButton("Add Video...")
+        btn_video_open.setToolTip("Pick a video and put it on the timeline")
+        btn_video_open.clicked.connect(self.add_video_frames)
         self.btn_video_play = QPushButton("Play")
         self.btn_video_play.setToolTip("Play the frames at this frame rate")
         self.btn_video_play.clicked.connect(self.toggle_play)
@@ -21082,6 +35141,26 @@ class OmniPixelApp(QMainWindow):
         self._action(m_file, "Image Converter...", self.open_converter, "Ctrl+Shift+C")
         self._action(m_file, "Batch Process...", self.open_batch, "Ctrl+Alt+B")
         m_file.addSeparator()
+        m_create = m_file.addMenu("Create")
+        self._action(m_create, "Layout and Vector Studio...",
+                     self.open_layout_studio)
+        self._action(m_create, "Mockup Studio...", self.open_mockup_studio)
+        self._action(m_create, "Comic and Storyboard...", self.open_comic_studio)
+        self._action(m_create, "Pixel Art Studio...", self.open_pixel_studio)
+        self._action(m_create, "Sprite Sheet from Layers...",
+                     self.open_sprite_sheet)
+        self._action(m_create, "Tile Set from Picture...", self.open_tile_set)
+        self._action(m_create, "Pattern Maker (Stitch Chart)...",
+                     self.open_pattern_maker)
+        self._action(m_create, "Pattern Lab...", self.open_pattern_lab)
+        self._action(m_create, "Font Maker...", self.open_font_maker)
+        m_create.addSeparator()
+        self._action(m_create, "Export Pen Paths as SVG...",
+                     self.export_paths_svg)
+        m_file.addSeparator()
+        self._action(m_file, "Media Bin...", self.open_media_bin, "Ctrl+Alt+M")
+        self._action(m_file, "Version History...", self.open_version_history)
+        m_file.addSeparator()
         self._action(m_file, "Quit", self.close, "Ctrl+Q")
 
         m_file = [a for a in bar.actions() if a.text() == "&File"][0].menu()
@@ -21089,6 +35168,28 @@ class OmniPixelApp(QMainWindow):
             m_file.addSeparator()
             self._action(m_file, "New Project Tab", self.add_tab)
             self._action(m_file, "Close This Tab", lambda: self.close_tab(self.current_doc))
+            # File commands of the sound tab and the video tab. They sit at
+            # the top of File, and ITEM_KINDS shows them on their own tab.
+            anchor = m_file.actions()[0]
+            for label, slot in (
+                    ("Open Sound...", self.open_audio_file),
+                    ("Record from Microphone...", self.record_audio),
+                    ("Save Sound As...", lambda: self.audio_editor.save_as()),
+                    ("Export Selection...",
+                     lambda: self.audio_editor.export_selection()),
+                    ("Export Stems...", lambda: self.audio_editor.export_stems()),
+                    ("New Video Project", lambda: self._open_video_editor()),
+                    ("Open Video Project...",
+                     lambda: self._video_call("open_project")),
+                    ("Save Video Project...",
+                     lambda: self._video_call("save_project")),
+                    ("Export Video...",
+                     lambda: self._video_call("export_video")),
+                    ("Save Video As...",
+                     lambda: self._video_call("save_as_video"))):
+                act = self._action(m_file, label, slot)
+                m_file.removeAction(act)
+                m_file.insertAction(anchor, act)
 
         m_edit = bar.addMenu("&Edit")
         self._action(m_edit, "Undo", self.undo, "Ctrl+Z")
@@ -21108,6 +35209,33 @@ class OmniPixelApp(QMainWindow):
         self._action(m_edit, "Free Transform...", self._free_transform, "Ctrl+T")
         self._action(m_edit, "Flip Layer Horizontal", lambda: self._flip_layer(True))
         self._action(m_edit, "Flip Layer Vertical", lambda: self._flip_layer(False))
+        # Edit commands of the sound tab and the video tab.
+        m_edit.addSeparator()
+        for label, slot in (
+                ("Select All", lambda: self.audio_editor.select_all()),
+                ("Clear Selection", lambda: self.audio_editor.clear_selection()),
+                ("Trim to Selection",
+                 lambda: self.audio_editor.trim_to_selection()),
+                ("Silence", lambda: self.audio_editor.silence()),
+                ("Reverse", lambda: self.audio_editor.reverse()),
+                ("Split at Playhead",
+                 lambda: self._video_call("split_selected")),
+                ("Delete Clip", lambda: self._video_call("delete_selected"))):
+            self._action(m_edit, label, slot)
+        m_edit.addSeparator()
+        self._chord_sep = m_edit.addSeparator()
+        m_chord = m_edit.addMenu("Chord Names")
+        self.m_chord_names = m_chord
+        self._chord_actions = {}
+        for label, style in (("Letters", "letters"),
+                             ("Numbers (1 4 5 6m)", "numbers"),
+                             ("Roman numerals", "roman")):
+            act = self._action(m_chord, label, self._chord_style_chosen,
+                               checkable=True)
+            act.setData(style)
+            self._chord_actions[style] = act
+        self._sync_chord_style()
+        self._show_chord_menu(False)
 
         m_image = bar.addMenu("&Image")
         m_adj = m_image.addMenu("Adjustments")
@@ -21210,9 +35338,9 @@ class OmniPixelApp(QMainWindow):
         self._action(m_filter, "Vignette...", lambda: self._filter("vignette", True))
 
         m_view = bar.addMenu("&View")
-        self._action(m_view, "Zoom In", lambda: self.canvas.zoom_by(1.25), "Ctrl++")
-        self._action(m_view, "Zoom Out", lambda: self.canvas.zoom_by(1 / 1.25), "Ctrl+-")
-        self._action(m_view, "Fit on Screen", self.canvas.fit_to_window, "Ctrl+0")
+        self._action(m_view, "Zoom In", lambda: self._view_zoom(1.25), "Ctrl++")
+        self._action(m_view, "Zoom Out", lambda: self._view_zoom(1 / 1.25), "Ctrl+-")
+        self._action(m_view, "Fit on Screen", self._view_fit, "Ctrl+0")
         self._action(m_view, "Actual Pixels (100%)", self.canvas.actual_size, "Ctrl+1")
         self._action(m_view, "Rotate View Left", lambda: self.canvas.rotate_view(-15.0), "Ctrl+,")
         self._action(m_view, "Rotate View Right", lambda: self.canvas.rotate_view(15.0), "Ctrl+.")
@@ -21225,7 +35353,17 @@ class OmniPixelApp(QMainWindow):
                                          "Ctrl+\\", checkable=True)
         self._action(m_view, "Show Transparency Checker", self._toggle_checker, checkable=True,
                      checked=True)
+        self.pixel_grid_action = self._action(
+            m_view, "Pixel Grid", self._toggle_pixel_grid, checkable=True)
         self._action(m_view, "Show / Hide Panels", self._toggle_panels, "Tab")
+        self.full_screen_action = self._action(
+            m_view, "Full Screen", self._toggle_full_screen, "F11",
+            checkable=True)
+        # View commands of the video tab: the preview transport.
+        m_view.addSeparator()
+        self._action(m_view, "Play / Pause",
+                     lambda: self._video_call("toggle_play"))
+        self._action(m_view, "Stop", lambda: self._video_call("stop_play"))
         m_sketch = bar.addMenu("&Sketch")
         self._action(m_sketch, "Create Sketch",
                      lambda: self.menu_3d("Sketcher", "new_sketch"))
@@ -21260,9 +35398,17 @@ class OmniPixelApp(QMainWindow):
                      lambda: self.menu_3d("Part Design", "open_in_freecad"))
         self._action(m_part_design, "Check Geometry",
                      lambda: self.menu_3d("Part Design", "check_geometry"))
+        m_part_design.addSeparator()
+        self._action(m_part_design, "Texture Painter...",
+                     self.open_texture_painter)
+        self._action(m_part_design, "Print Prep (Slicer)...",
+                     self.open_print_prep)
+        self._action(m_part_design, "World Builder...",
+                     self.open_world_builder)
 
         m_view.addSeparator()
         self._action(m_view, "Speed and Memory...", self.open_performance)
+        self._action(m_view, "Encoding and Rendering...", self.open_hardware)
 
         m_tools = bar.addMenu("&Tools")
         tool_menu = [
@@ -21284,6 +35430,8 @@ class OmniPixelApp(QMainWindow):
         for label, key, shortcut in tool_menu:
             self._action(m_tools, label,
                          lambda checked=False, k=key: self._select_tool(k), shortcut)
+        m_tools.addSeparator()
+        self._action(m_tools, "Plugins...", self.open_plugins)
 
         m_convert = bar.addMenu("&Convert")
         self._action(m_convert, "Image File Type Converter...", self.open_converter)
@@ -21302,15 +35450,23 @@ class OmniPixelApp(QMainWindow):
         self._action(m_mode, "3D Object Editor", self.open_object_editor)
         m_mode.addSeparator()
         self._action(m_mode, "Audio Editor", self.open_audio_editor, "Ctrl+Alt+E")
+        self._action(m_mode, "Audio Session (Tracks and Clips)...",
+                     self.open_audio_session)
         self._action(m_mode, "Open Audio File...", self.open_audio_file)
-        self._action(m_mode, "Record from Microphone...", self.record_audio)
 
         # Menu bar of the audio tab. It shows only while a sound tab is open.
         self.m_audio = bar.addMenu("&Audio")
         self._audio_actions = []
         for label, slot in (
                 ("Open Sound...", self.open_audio_file),
+                ("New Empty Track", lambda: self.audio_editor.new_track()),
+                ("Add Tracks...", lambda: self.audio_editor.add_tracks_from_files()),
+                ("Export Stems...", lambda: self.audio_editor.export_stems()),
                 ("Record from Microphone...", self.record_audio),
+                ("Music Studio...", self.open_music_studio),
+                ("Audio Session (Tracks and Clips)...", self.open_audio_session),
+                ("Publish for Podcast or Audiobook...",
+                 lambda: self.audio_editor.publish_audio()),
                 ("Save As...", lambda: self.audio_editor.save_as()),
                 ("Export Selection...", lambda: self.audio_editor.export_selection()),
                 ("Play / Pause", lambda: self.audio_editor.toggle_play()),
@@ -21328,7 +35484,58 @@ class OmniPixelApp(QMainWindow):
             self._audio_actions.append(self._action(self.m_audio, label, slot))
         self.m_audio.menuAction().setVisible(False)
 
+        self.m_video = bar.addMenu("&Video")
+        self._video_actions = []
+        video_menu = (
+            ("Add Video...", lambda: self._video_call("add_videos"), "Ctrl+Alt+V"),
+            ("Add Image...", lambda: self._video_call("add_image"), None),
+            ("Add Music...", lambda: self._video_call("add_music"), None),
+            (None, None, None),
+            ("New Video Project", lambda: self._open_video_editor(), None),
+            ("Open Video Project...", lambda: self._video_call("open_project"), None),
+            ("Save Video Project...", lambda: self._video_call("save_project"), None),
+            (None, None, None),
+            ("Add Text or Caption...", lambda: self._video_call("_caption_add"), None),
+            ("Auto Transcribe (Whisper)...", lambda: self._video_call("transcribe_captions"), None),
+            ("Import Captions (SRT)...", lambda: self._video_call("import_captions"), None),
+            ("Export Captions (SRT)...", lambda: self._video_call("export_captions"), None),
+            (None, None, None),
+            ("Add Audio Row", lambda: self._video_call("add_audio_row"), None),
+            ("Add PIP Row", lambda: self._video_call("add_pip_row"), None),
+            (None, None, None),
+            ("Split at Playhead", lambda: self._video_call("split_selected"), None),
+            ("Delete Clip", lambda: self._video_call("delete_selected"), None),
+            (None, None, None),
+            ("Record...", lambda: self._video_call("record_capture"), None),
+            ("Open Sound of the Video...",
+             lambda: self._video_call("open_sound_of_video"), None),
+            ("Save Thumbnail...", lambda: self._video_call("save_thumbnail"), None),
+            ("Export Video...", lambda: self._video_call("export_video"), None),
+            ("Save As (Any Format)...",
+             lambda: self._video_call("save_as_video"), "Ctrl+Alt+S"),
+            ("Publish...", lambda: self._video_call("publish"), "Ctrl+Alt+P"),
+        )
+        for label, slot, shortcut in video_menu:
+            if label is None:
+                self.m_video.addSeparator()
+                continue
+            self._video_actions.append(
+                self._action(self.m_video, label, slot, shortcut))
+        self.m_video.menuAction().setVisible(False)
+
         m_work = bar.addMenu("&Workstation")
+        # The film-kind picker of the video tab sits at the top of this menu.
+        picker = getattr(getattr(self, "video_workspace", None),
+                         "mode_widget", None)
+        self._mode_action = None
+        self._mode_sep = None
+        if picker is not None:
+            self._mode_action = QWidgetAction(m_work)
+            self._mode_action.setDefaultWidget(picker)
+            m_work.addAction(self._mode_action)
+            self._mode_sep = m_work.addSeparator()
+            self._mode_action.setVisible(False)
+            self._mode_sep.setVisible(False)
         self._action(m_work, "Arrange Tools...", self.open_tool_layout)
         m_place = m_work.addMenu("Put the Tool Panel")
         self._place_group = QActionGroup(self)
@@ -21354,16 +35561,38 @@ class OmniPixelApp(QMainWindow):
                 act = self._action(menu, label, slot)
                 act.setVisible(False)
                 self._actions_3d.append(act)
-            add_3d(m_file, "New 3D Object", lambda: self._open_object_editor())
-            add_3d(m_file, "Open 3D Object...", lambda: self.open_3d_object())
-            add_3d(m_file, "Import STL / OBJ...", lambda: self.menu_3d("Part Design", "import_stl"))
-            add_3d(m_file, "Export STL...", lambda: self.menu_3d("Part Design", "export_stl"))
-            add_3d(m_file, "Export OBJ...", lambda: self.menu_3d("Part Design", "export_obj"))
-            add_3d(m_view, "Fit All", lambda: self.menu_3d("Part Design", "fit_view"))
-            add_3d(m_view, "Isometric", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(-38.0, 24.0)))
-            add_3d(m_view, "Front", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(0.0, 0.0)))
-            add_3d(m_view, "Top", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(0.0, 89.0)))
-            add_3d(m_view, "Right", lambda: self.menu_3d("Part Design", lambda: self.view3d.look(-90.0, 0.0)))
+                return act
+            # The 3D commands sit at the top of File while a 3D tab is open.
+            file_top = m_file.actions()[0]
+            for label, slot in (
+                    ("New 3D Object", lambda: self._open_object_editor()),
+                    ("Open 3D Object...", lambda: self.open_3d_object()),
+                    ("Import STL / OBJ...",
+                     lambda: self.menu_3d("Part Design", "import_stl")),
+                    ("Export STL...",
+                     lambda: self.menu_3d("Part Design", "export_stl")),
+                    ("Export OBJ...",
+                     lambda: self.menu_3d("Part Design", "export_obj"))):
+                act = add_3d(m_file, label, slot)
+                m_file.removeAction(act)
+                m_file.insertAction(file_top, act)
+            # The 3D views sit above the encoder options in View.
+            view_tail = next((a for a in m_view.actions()
+                              if a.text() == "Speed and Memory..."), None)
+            for label, slot in (
+                    ("Fit All", lambda: self.menu_3d("Part Design", "fit_view")),
+                    ("Isometric", lambda: self.menu_3d("Part Design",
+                                                      lambda: self.view3d.look(-38.0, 24.0))),
+                    ("Front", lambda: self.menu_3d("Part Design",
+                                                   lambda: self.view3d.look(0.0, 0.0))),
+                    ("Top", lambda: self.menu_3d("Part Design",
+                                                 lambda: self.view3d.look(0.0, 89.0))),
+                    ("Right", lambda: self.menu_3d("Part Design",
+                                                   lambda: self.view3d.look(-90.0, 0.0)))):
+                act = add_3d(m_view, label, slot)
+                if view_tail is not None:
+                    m_view.removeAction(act)
+                    m_view.insertAction(view_tail, act)
 
         m_help = bar.addMenu("&Help")
         m_help.setToolTipsVisible(True)
@@ -21372,6 +35601,9 @@ class OmniPixelApp(QMainWindow):
         discord.setToolTip(DISCORD_URL)
         discord.setStatusTip(DISCORD_URL)
         m_help.addSeparator()
+        self.tool_search_action = self._action(
+            m_help, "Search Tools...", self.open_tool_search, "Ctrl+Shift+F")
+        m_help.addSeparator()
         self._action(m_help, "Shortcuts & Tool Guide", self._show_help)
         self._action(m_help, "About OmniPixel", self._show_about)
         m_help.addSeparator()
@@ -21379,6 +35611,51 @@ class OmniPixelApp(QMainWindow):
                      lambda: self.check_for_updates(True))
         self._action(m_help, "Check for Updates at Start", self._set_auto_update,
                      checkable=True, checked=getattr(self, "auto_update", True))
+
+        # The brand kit has its own menu at the top, right of Help. The label
+        # shows whether the kit is on, and every brand kit tool lives here.
+        self.m_brand = bar.addMenu(self._brand_menu_title())
+        self._brand_menu_action = self.m_brand.menuAction()
+        self.m_brand.setToolTipsVisible(True)
+        self.brand_toggle_action = self._action(
+            self.m_brand, "Use Brand Kit", self._set_brand_enabled,
+            checkable=True, checked=bool(self.brand.get("enabled", True)))
+        self.brand_toggle_action.setToolTip(
+            "Apply the brand colours, font, handle and logo to templates, "
+            "thumbnails and videos")
+        self.m_brand.addSeparator()
+        self._action(self.m_brand, "Edit Brand Kit...", self.open_brand_kit)
+        m_starters = self.m_brand.addMenu("Starter Kits")
+        for preset_name, _preset in BRAND_PRESETS:
+            self._action(
+                m_starters, preset_name,
+                lambda checked=False, n=preset_name: self.use_brand_preset(n))
+        self.m_brand.addSeparator()
+        self._action(self.m_brand, "Make a Brand Sheet", self.make_brand_sheet)
+        self._action(self.m_brand, "Make a Brand Card", self.make_brand_card)
+        self._action(self.m_brand, "Make a Logo Mark", self.make_brand_logo)
+        self._action(self.m_brand, "Make a Brand Pattern", self.make_brand_pattern)
+        self._action(self.m_brand, "Make a Brand Gradient", self.make_brand_gradient)
+        self._action(self.m_brand, "Copy Brand Colours", self.copy_brand_colours)
+        self._action(self.m_brand, "Copy Brand Voice", self.copy_brand_voice)
+        self.m_brand.addSeparator()
+        self._action(self.m_brand, "Apply Brand Watermark", self.apply_brand_watermark)
+        self._action(self.m_brand, "Batch Watermark...", self.batch_watermark)
+        self._action(self.m_brand, "Palette from Picture...",
+                     self.palette_from_picture)
+        self._action(self.m_brand, "Colour-Blind Preview...",
+                     self.open_colour_blind)
+        self._action(self.m_brand, "Brand Check...", self.open_brand_check)
+        self.m_brand.addSeparator()
+        self._action(self.m_brand, "Template Studio...", self.open_template_studio)
+        self._action(self.m_brand, "Make Video Intro and Outro",
+                     self.make_brand_intro_outro)
+        self._action(self.m_brand, "Export Social Pack...", self.export_social_pack)
+        self.m_brand.addSeparator()
+        self._action(self.m_brand, "Export App Icons...", self.export_brand_icons)
+        self._action(self.m_brand, "Export Brand Kit...", self.export_brand_kit)
+        self._action(self.m_brand, "Import Brand Kit...", self.import_brand_kit)
+        self._action(self.m_brand, "Reset Brand Kit", self.reset_brand_kit)
 
         # FreeCAD's own menus. They show only on a 3D tab.
         self.m_3d_macro = bar.addMenu("&Macro")
@@ -21408,35 +35685,244 @@ class OmniPixelApp(QMainWindow):
             "The 3D tab uses FreeCAD.\n\nFreeCAD is free software under the "
             "LGPL licence.\nhttps://www.freecad.org\n\nEngine: " + where)
 
-    def _set_audio_menus(self, on):
-        """The sound menu, and the picture menus that go away on an audio tab."""
-        audio = getattr(self, "m_audio", None)
-        if audio is not None:
-            audio.menuAction().setVisible(bool(on))
-        if not on:
+    def _sync_chord_style(self, *_ignored):
+        """Tick the chord name entry that is in use now."""
+        try:
+            style = create_audio.chord_name_style()
+        except Exception:
             return
-        bar = self.menuBar()
-        for name in ("&Image", "&Layer", "&Select", "F&ilter"):
-            action = next((a for a in bar.actions() if a.text() == name), None)
-            if action is not None:
-                action.setVisible(False)
+        for key, act in getattr(self, "_chord_actions", {}).items():
+            act.blockSignals(True)
+            act.setChecked(key == style)
+            act.blockSignals(False)
+
+    def _chord_style_chosen(self, checked=False):
+        """Use the chord names the user picked in the Edit menu."""
+        act = self.sender()
+        if not checked or act is None:
+            self._sync_chord_style()
+            return
+        style = create_audio.set_chord_name_style(str(act.data() or "letters"))
+        self._sync_chord_style()
+        self.status_label.setText("Chords now use %s."
+                                  % act.text().lower())
+        return style
+
+    def _show_chord_menu(self, on):
+        """Show the Chord Names menu of Edit only on an audio tab."""
+        chord = getattr(self, "m_chord_names", None)
+        if chord is not None:
+            chord.menuAction().setVisible(bool(on))
+        sep = getattr(self, "_chord_sep", None)
+        if sep is not None:
+            sep.setVisible(bool(on))
+
+    # The top-level menus of the menu bar, and the tabs that can use each
+    # one. A tab shows only the menus listed for its kind: "image", "audio",
+    # "video" or "3d". Tools and View hold the canvas tools and zoom, so they
+    # stay on the picture tab and do not show where they do nothing.
+    MENUS_FOR_KIND = {
+        "&File": ("image", "audio", "video", "3d"),
+        "&Edit": ("image", "audio", "video", "3d"),
+        "&Image": ("image",),
+        "&Layer": ("image",),
+        "&Select": ("image",),
+        "F&ilter": ("image",),
+        "&View": ("image", "audio", "video", "3d"),
+        "&Sketch": ("3d",),
+        "&Part Design": ("3d",),
+        "&Tools": ("image",),
+        "&Convert": ("image", "audio", "video"),
+        "&Mode": ("image", "audio", "video", "3d"),
+        "&Audio": ("audio",),
+        "&Video": ("video",),
+        "&Workstation": ("image", "video"),
+        "&Help": ("image", "audio", "video", "3d"),
+        "&Brand Kit": ("image", "audio", "video", "3d"),
+        "&Macro": ("3d",),
+        "&Windows": ("3d",),
+    }
+
+    # The commands of the File and Edit menus, and the tabs that can use
+    # each one. A command shows only on its own tabs, so the two menus change
+    # with the editor. A command that is not here keeps its own visibility.
+    ITEM_KINDS = {
+        # File: picture tab
+        "New Canvas": ("image",),
+        "Open Image / RAW...": ("image",),
+        "Import Image as Layer...": ("image",),
+        "Open 3D Object (STL / OBJ)...": ("image",),
+        "Open Recent": ("image", "audio", "video", "3d"),
+        "Open Project (.omp)...": ("image", "audio", "video", "3d"),
+        "Save Project (.omp)...": ("image", "audio", "video", "3d"),
+        "Export As...": ("image",),
+        "Export Layers as PSD...": ("image",),
+        "Export Normal Map...": ("image",),
+        "Export Height Map...": ("image",),
+        "Image Converter...": ("image",),
+        "Batch Process...": ("image",),
+        "Create": ("image",),
+        "Media Bin...": ("image", "video"),
+        "Version History...": ("image",),
+        "New Project Tab": ("image", "audio", "video", "3d"),
+        "Close This Tab": ("image", "audio", "video", "3d"),
+        "Quit": ("image", "audio", "video", "3d"),
+        # File: sound tab
+        "Open Sound...": ("audio",),
+        "Record from Microphone...": ("audio",),
+        "Save Sound As...": ("audio",),
+        "Export Selection...": ("audio",),
+        "Export Stems...": ("audio",),
+        # File: video tab
+        "New Video Project": ("video",),
+        "Open Video Project...": ("video",),
+        "Save Video Project...": ("video",),
+        "Export Video...": ("video",),
+        "Save Video As...": ("video",),
+        # File: 3D tab
+        "New 3D Object": ("3d",),
+        "Open 3D Object...": ("3d",),
+        "Import STL / OBJ...": ("3d",),
+        "Export STL...": ("3d",),
+        "Export OBJ...": ("3d",),
+        # Edit: the tabs with undo and redo
+        "Undo": ("image", "audio", "3d"),
+        "Redo": ("image", "audio", "3d"),
+        "Redo (Ctrl+Y)": ("image", "audio", "3d"),
+        # Edit: picture tab
+        "Cut to New Layer": ("image",),
+        "Copy": ("image",),
+        "Paste": ("image",),
+        "Fill with Foreground": ("image",),
+        "Fill with Background": ("image",),
+        "Content-Aware Fill": ("image",),
+        "Stroke Selection...": ("image",),
+        "Actions...": ("image",),
+        "Free Transform...": ("image",),
+        "Flip Layer Horizontal": ("image",),
+        "Flip Layer Vertical": ("image",),
+        # Edit: sound tab
+        "Chord Names": ("audio",),
+        "Select All": ("audio",),
+        "Clear Selection": ("audio",),
+        "Trim to Selection": ("audio",),
+        "Silence": ("audio",),
+        "Reverse": ("audio",),
+        # Edit: video tab
+        "Split at Playhead": ("video",),
+        "Delete Clip": ("video",),
+        # View: picture and sound tabs
+        "Zoom In": ("image", "audio"),
+        "Zoom Out": ("image", "audio"),
+        "Fit on Screen": ("image", "audio"),
+        "Actual Pixels (100%)": ("image",),
+        "Rotate View Left": ("image",),
+        "Rotate View Right": ("image",),
+        "Reset Rotation and Pan": ("image",),
+        "Clear Guides": ("image",),
+        "Show Rulers": ("image",),
+        "Show Guides": ("image",),
+        "Before / After Split": ("image",),
+        "Show Transparency Checker": ("image",),
+        "Pixel Grid": ("image",),
+        "Show / Hide Panels": ("image",),
+        # View: the whole window, on every tab
+        "Full Screen": ("image", "audio", "video", "3d"),
+        # View: video tab
+        "Play / Pause": ("video",),
+        "Stop": ("video",),
+        # View: 3D tab
+        "Fit All": ("3d",),
+        "Isometric": ("3d",),
+        "Front": ("3d",),
+        "Top": ("3d",),
+        "Right": ("3d",),
+        # View: the encoder and render options on every tab
+        "Speed and Memory...": ("image", "audio", "video", "3d"),
+        "Encoding and Rendering...": ("image", "audio", "video", "3d"),
+    }
+
+    @staticmethod
+    def _tidy_menu_separators(menu):
+        """Hide the gaps that hidden commands leave inside a menu."""
+        actions = list(menu.actions())
+        shown = [i for i, a in enumerate(actions)
+                 if not a.isSeparator() and a.isVisible()]
+        keep = set()
+        if shown:
+            previous_sep = True
+            for i in range(shown[0], shown[-1] + 1):
+                if actions[i].isSeparator():
+                    if not previous_sep:
+                        keep.add(i)
+                        previous_sep = True
+                elif actions[i].isVisible():
+                    keep.add(i)
+                    previous_sep = False
+        for i, action in enumerate(actions):
+            if action.isSeparator():
+                action.setVisible(i in keep)
+
+    def _menu_key(self, action):
+        """The stable name of a top-level menu, though its label may change."""
+        if action is getattr(self, "_brand_menu_action", None):
+            return "&Brand Kit"
+        return action.text()
+
+    def _view_zoom(self, factor):
+        """Zoom the active view: the picture canvas or the sound wave."""
+        if (getattr(self, "_doc_kind", "image") == "audio"
+                and hasattr(self, "audio_editor")):
+            self.audio_editor.zoom_by(factor)
+        else:
+            self.canvas.zoom_by(factor)
+
+    def _view_fit(self):
+        """Fit the active view: the picture canvas or the sound wave."""
+        if (getattr(self, "_doc_kind", "image") == "audio"
+                and hasattr(self, "audio_editor")):
+            self.audio_editor.fit_view()
+        else:
+            self.canvas.fit_to_window()
+
+    def _apply_kind_menus(self, kind):
+        """Show only the menus and File/Edit/View commands of this kind of tab."""
+        maker = getattr(self, "menuBar", None)
+        bar = maker() if callable(maker) else None
+        if bar is None:
+            return
+        kinds = ("image", "audio", "video", "3d")
+        for action in bar.actions():
+            if action.isSeparator() or action.menu() is None:
+                continue
+            # The Brand Kit label shows the state, so use its stable name.
+            allowed = self.MENUS_FOR_KIND.get(self._menu_key(action), kinds)
+            action.setVisible(kind in allowed)
+            if action.text() not in ("&File", "&Edit", "&View"):
+                continue
+            menu = action.menu()
+            for item in menu.actions():
+                if item.isSeparator():
+                    continue
+                allowed = self.ITEM_KINDS.get(item.text())
+                if allowed is not None:
+                    item.setVisible(kind in allowed)
+            self._tidy_menu_separators(menu)
+
+    def _set_audio_menus(self, on):
+        """The chord names menu, and the menus of an audio tab."""
+        self._show_chord_menu(on)
+        if on:
+            self._apply_kind_menus("audio")
 
     def _set_freecad_menus(self, on):
         """The menu bar order and names of FreeCAD, while a 3D tab is open."""
         bar = self.menuBar()
-        audio = getattr(self, "m_audio", None)
-        if audio is not None:
-            audio.menuAction().setVisible(False)
+        self._show_chord_menu(False)
+        self._apply_kind_menus("3d" if on else "image")
         home = getattr(self, "_menu_home_order", None)
         actions = [a for a in bar.actions() if not a.isSeparator()]
         by_name = {a.text(): a for a in actions}
-        for name in ("&Image", "&Layer", "&Select", "F&ilter",
-                     "&Convert", "&Mode", "&Workstation"):
-            if name in by_name:
-                by_name[name].setVisible(not on)
-        for name in ("&Macro", "&Windows", "&Sketch", "&Part Design"):
-            if name in by_name:
-                by_name[name].setVisible(on)
         for action in getattr(self, "_actions_3d", []):
             action.setVisible(on)
         if not on:
@@ -21463,6 +35949,122 @@ class OmniPixelApp(QMainWindow):
         if help_action is not None:
             bar.removeAction(help_action)
             bar.addAction(help_action)
+        brand_action = getattr(self, "_brand_menu_action", None)
+        if help_action is not None and brand_action is not None:
+            bar.removeAction(brand_action)
+            bar.addAction(brand_action)
+
+    @staticmethod
+    def _plain_command_name(text):
+        return str(text or "").replace("&", "").strip()
+
+    def _command_where(self, widget):
+        """A short name for the part of the window that holds a button."""
+        parent = widget.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QToolBar):
+                return "Toolbar: " + (parent.windowTitle() or "Tools")
+            parent = parent.parentWidget()
+        for known, label in (
+                (getattr(self, "tool_dock", None), "Tool panel"),
+                (getattr(self, "right_scroll", None), "Right panel"),
+                (getattr(self, "video_panel", None), "Video frame bar"),
+                (getattr(self, "video_workspace", None), "Video studio"),
+                (getattr(self, "audio_editor", None), "Audio editor"),
+                (getattr(self, "view3d", None), "3D tab"),
+                (getattr(self, "top_bar_widget", None), "Top bar"),
+                (getattr(self, "bottom_bar_widget", None), "Bottom bar")):
+            if known is not None and known.isAncestorOf(widget):
+                return label
+        return "Main window"
+
+    @staticmethod
+    def _button_command_name(button):
+        name = OmniPixelApp._plain_command_name(button.text())
+        if not name or not any(ch.isalnum() for ch in name):
+            name = OmniPixelApp._plain_command_name(
+                str(button.toolTip() or "").split("\n")[0])
+        if not name or len(name) > 90 or not any(ch.isalnum() for ch in name):
+            return ""
+        return name
+
+    def searchable_commands(self):
+        """Every menu command and every toolbar or panel button that can run.
+
+        Menu actions and their nesting give the full command list. The button
+        pass adds tools that exist only on a toolbar or panel, such as the 3D
+        shape buttons. A button with no useful name is skipped.
+        """
+        found = []
+        seen_actions = set()
+        seen_widgets = set()
+
+        def add_action(action, path, kind="menu"):
+            if action is None or action.isSeparator():
+                return
+            if action is getattr(self, "tool_search_action", None):
+                return
+            name = self._plain_command_name(action.text())
+            if not name:
+                return
+            marker = id(action)
+            if marker in seen_actions:
+                return
+            seen_actions.add(marker)
+            shortcut = action.shortcut().toString()
+            tip = str(action.toolTip() or action.statusTip() or "").strip()
+            found.append({"name": name, "path": path, "shortcut": shortcut,
+                          "tip": tip, "kind": kind, "action": action,
+                          "widget": None})
+
+        def scan_menu(menu, parents, kind="menu"):
+            if menu is None:
+                return
+            for action in menu.actions():
+                if action.isSeparator():
+                    continue
+                name = self._plain_command_name(action.text())
+                sub = action.menu()
+                if sub is not None:
+                    scan_menu(sub, parents + ([name] if name else []), kind)
+                    continue
+                add_action(action, " > ".join(parents), kind)
+
+        for top in self.menuBar().actions():
+            # The Brand Kit menu lists its tools under the plain name.
+            title = self._plain_command_name(self._menu_key(top))
+            if top.menu() is not None:
+                scan_menu(top.menu(), [title] if title else [])
+
+        for button in self.findChildren(QToolButton):
+            if button.window() is not self or id(button) in seen_widgets:
+                continue
+            where = self._command_where(button)
+            name = self._button_command_name(button)
+            seen_widgets.add(id(button))
+            if name:
+                found.append({"name": name, "path": where, "shortcut": "",
+                              "tip": str(button.toolTip() or "").strip(),
+                              "kind": "toolbar" if where.startswith("Toolbar:")
+                              else "button", "action": None, "widget": button})
+            if button.menu() is not None:
+                scan_menu(button.menu(),
+                          [where] + ([name] if name else []), "toolbar")
+
+        for button in self.findChildren(QPushButton):
+            if button.window() is not self or id(button) in seen_widgets:
+                continue
+            name = self._button_command_name(button)
+            if not name:
+                continue
+            where = self._command_where(button)
+            seen_widgets.add(id(button))
+            found.append({"name": name, "path": where, "shortcut": "",
+                          "tip": str(button.toolTip() or "").strip(),
+                          "kind": "toolbar" if where.startswith("Toolbar:")
+                          else "button", "action": None, "widget": button})
+
+        return found
 
     def _action(self, menu, label, slot, shortcut=None, checkable=False, checked=False):
         act = QAction(label, self)
@@ -22174,6 +36776,26 @@ class OmniPixelApp(QMainWindow):
         self.status_label.setText("Text layer updated.")
 
     # ---------- view toggles ----------
+    def open_full_screen(self):
+        """Open the program window over the whole screen."""
+        self.showFullScreen()
+
+    def _toggle_full_screen(self, checked):
+        """Fill the whole screen, or go back to a normal window."""
+        if checked:
+            self.showFullScreen()
+        else:
+            self.showNormal()
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange:
+            action = getattr(self, "full_screen_action", None)
+            if action is not None:
+                action.blockSignals(True)
+                action.setChecked(self.isFullScreen())
+                action.blockSignals(False)
+        super().changeEvent(event)
+
     def _toggle_rulers(self, on):
         self.canvas.show_rulers = bool(on)
         self.canvas.update()
@@ -22230,6 +36852,7 @@ class OmniPixelApp(QMainWindow):
                         layer.rgba = np.ascontiguousarray(np.flip(layer.rgba, axis))
                         if layer.mask is not None:
                             layer.mask = np.ascontiguousarray(np.flip(layer.mask, axis))
+                        touch_layer(layer, full=True)
                 elif op == "trim":
                     self.engine.trim()
                 else:
@@ -22258,7 +36881,8 @@ class OmniPixelApp(QMainWindow):
             path = self._tab_autosave_path(index)
             if os.path.exists(path):
                 entries.append({"index": index, "name": doc.doc_name,
-                                "file": path, "active": index == self.current_doc})
+                                "file": path, "active": index == self.current_doc,
+                                "kind": getattr(doc, "kind", "image")})
         return entries
 
     def _write_autosave_index(self):
@@ -22270,51 +36894,189 @@ class OmniPixelApp(QMainWindow):
             except OSError:
                 pass
             return
-        with open(self.autosave_meta_path, "w", encoding="utf-8") as fh:
-            json.dump({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                       "count": len(entries), "entries": entries}, fh)
+        omp_support.atomic_write_text(
+            self.autosave_meta_path,
+            json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "count": len(entries), "entries": entries}))
 
-    def _autosave(self):
-        """Save a recovery copy of every open tab."""
-        if not self.docs or not hasattr(self, "tab_bar"):
-            return False
+    def _autosave_engine_copy(self, engine):
+        """A light engine copy for the writer thread.
+
+        Layer pixels are shared, so the window does not stall while a big
+        picture is compressed. A dab during the write may tear one small spot
+        in a recovery copy; the saved project is never touched.
+        """
+        clone = PhotoshopEngine()
+        clone.canvas_size = engine.canvas_size
+        clone.params = dict(engine.params)
+        clone.groups = copy.deepcopy(engine.groups)
+        clone.layers = []
+        for layer in engine.layers:
+            copy_layer = Layer(
+                layer.name, layer.rgba, layer.visible, layer.opacity,
+                layer.blend_mode, layer.mask, layer.locked,
+                None if layer.effects is None else copy.deepcopy(layer.effects),
+                None if layer.adjust is None else copy.deepcopy(layer.adjust))
+            copy_layer.group = layer.group
+            copy_layer.clipped = layer.clipped
+            copy_layer.text_info = (None if layer.text_info is None
+                                    else copy.deepcopy(layer.text_info))
+            copy_layer.version = getattr(layer, "version", 0)
+            copy_layer._paint_version = getattr(layer, "_paint_version", 0)
+            clone.layers.append(copy_layer)
+        clone.active_layer_idx = min(engine.active_layer_idx,
+                                     max(0, len(clone.layers) - 1))
+        return clone
+
+    def _autosave_jobs(self):
+        """Capture what to write, on the window thread."""
         try:
             self.docs[self.current_doc] = self._capture_doc()
-        except Exception:
-            pass
-        wrote = False
-        for index, doc in enumerate(self.docs):
-            if getattr(doc, "kind", "image") == "audio":
+        except Exception as exc:
+            omp_support.log_error("Autosave capture", exc)
+        jobs = []
+        for index, doc in enumerate(list(self.docs)):
+            kind = getattr(doc, "kind", "image")
+            path = self._tab_autosave_path(index)
+            if kind == "audio":
+                state = getattr(doc, "audio", None)
+                if state is None and index == self.current_doc and hasattr(self, "audio_editor"):
+                    try:
+                        state = self.audio_editor.snapshot()
+                    except Exception as exc:
+                        omp_support.log_error("Autosave audio snapshot", exc)
+                        state = None
+                if state is not None:
+                    jobs.append({"kind": "audio", "path": path,
+                                 "state": state, "index": index, "doc": doc})
+                continue
+            if kind == "video":
+                project = getattr(doc, "video_project", None)
+                if project is None:
+                    continue
+                try:
+                    data = project.to_dict()
+                except Exception as exc:
+                    omp_support.log_error("Autosave video snapshot", exc)
+                    continue
+                jobs.append({"kind": "video", "path": path, "data": data,
+                             "index": index, "doc": doc})
                 continue
             if doc.engine is None or not doc.engine.layers:
                 continue
-            path = self._tab_autosave_path(index)
             version = getattr(doc.engine, "version", 0)
-            if getattr(doc, "kind", "image") == "3d" and doc.scene is not None:
+            if kind == "3d" and doc.scene is not None:
                 version = (version, int(getattr(doc.scene, "version", 0)))
             if doc.autosaved_version == version and os.path.exists(path):
                 continue
             try:
                 scene = (doc.scene.to_dict()
-                         if getattr(doc, "kind", "image") == "3d" and doc.scene else None)
-                doc.engine.save_project(
-                    path, scene,
-                    doc.timeline.to_dict() if getattr(doc, "timeline", None) else None)
-                doc.autosaved_version = version
-                if index == self.current_doc:
-                    self._autosaved_version = version
+                         if kind == "3d" and doc.scene else None)
+                snapshot = self._autosave_engine_copy(doc.engine)
+                timeline = (doc.timeline.to_dict()
+                            if getattr(doc, "timeline", None) else None)
+            except Exception as exc:
+                omp_support.log_error("Autosave image snapshot", exc)
+                continue
+            jobs.append({"kind": "image", "path": path, "engine": snapshot,
+                         "scene": scene, "timeline": timeline,
+                         "index": index, "doc": doc, "version": version})
+        return jobs
+
+    def _write_autosave_jobs(self, jobs):
+        """Write the captured jobs now. Returns True when one file was made."""
+        wrote = False
+        for job in jobs:
+            try:
+                kind = job.get("kind")
+                path = job["path"]
+                if kind == "audio":
+                    write_audio_recovery(path, job["state"])
+                elif kind == "video":
+                    omp_support.atomic_write_text(
+                        path, json.dumps(job["data"]))
+                else:
+                    job["engine"].save_project(path, job.get("scene"),
+                                               job.get("timeline"))
+                doc = job.get("doc")
+                if kind == "image" and doc is not None:
+                    doc.autosaved_version = job.get("version")
+                    if job.get("index") == self.current_doc:
+                        self._autosaved_version = job.get("version")
                 wrote = True
-            except Exception:
-                pass
+            except Exception as exc:
+                omp_support.log_error("Autosave %s" % job.get("path"), exc)
+        return wrote
+
+    def _autosave(self, background=False):
+        """Save a recovery copy of every open tab.
+
+        No argument writes the files now, as before. background=True hands the
+        writing to a worker thread; the timer uses that path.
+        """
+        if not self.docs or not hasattr(self, "tab_bar"):
+            return False
+        jobs = self._autosave_jobs()
+        if background:
+            thread = getattr(self, "_autosave_thread", None)
+            if thread is not None:
+                try:
+                    if thread.isRunning():
+                        return False
+                except RuntimeError:
+                    self._autosave_thread = None
+            if not jobs:
+                try:
+                    self._write_autosave_index()
+                except Exception as exc:
+                    omp_support.log_error("Autosave index", exc)
+                return False
+            thread = AutosaveWorker(jobs, self)
+            self._autosave_thread = thread
+            thread.done.connect(self._on_autosave_done)
+            thread.start()
+            return True
+        wrote = self._write_autosave_jobs(jobs)
         try:
             self._write_autosave_index()
-        except Exception:
+        except Exception as exc:
+            omp_support.log_error("Autosave index", exc)
             return False
         if wrote:
             count = len(self._autosave_entries())
             self.status_label.setText(f"Auto-saved {count} tab(s) for recovery.")
             self._update_title()
         return wrote
+
+    def _autosave_timer_tick(self):
+        """The two-minute timer asks for a background recovery save."""
+        self._autosave(background=True)
+
+    def _on_autosave_done(self, wrote, saved, errors):
+        """A background recovery save finished. Update the window here."""
+        thread = getattr(self, "_autosave_thread", None)
+        if thread is not None:
+            try:
+                if thread.isRunning():
+                    thread.wait(3000)
+            except Exception:
+                pass
+        for job in saved or []:
+            if job.get("kind") != "image":
+                continue
+            doc = job.get("doc")
+            if doc is not None and hasattr(doc, "autosaved_version"):
+                doc.autosaved_version = job.get("version")
+                if job.get("index") == getattr(self, "current_doc", -1):
+                    self._autosaved_version = job.get("version")
+        try:
+            self._write_autosave_index()
+        except Exception as exc:
+            omp_support.log_error("Autosave index", exc)
+        if wrote and hasattr(self, "status_label"):
+            count = len(self._autosave_entries())
+            self.status_label.setText(f"Auto-saved {count} tab(s) for recovery.")
+            self._update_title()
 
     def _drop_autosave(self, index):
         """Forget the recovery copy of one tab, after a real save."""
@@ -22366,8 +37128,59 @@ class OmniPixelApp(QMainWindow):
             self._recover_tabs(entries)
         self._clear_autosave()
 
+    def _recovery_kind(self, entry, path):
+        """The editor type for a recovery file, from the index or the file."""
+        kind = str(entry.get("kind") or "").strip().lower()
+        if kind in ("image", "3d", "audio", "video"):
+            return kind
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict) and ("clips" in data or "audio_clips" in data
+                                          or "captions" in data or "music" in data):
+                return "video"
+        except Exception:
+            pass
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if "__audio_meta__" in data.files:
+                    return "audio"
+        except Exception:
+            pass
+        return "image"
+
+    def _recover_one_tab(self, entry, path, kind, name):
+        """Put one recovery file into the current tab in its own editor."""
+        if kind in ("image", "3d"):
+            self._load_project_file(path, quiet=True, doc_name=name)
+            if kind == "3d" and getattr(self, "_doc_kind", "image") != "3d":
+                doc = self._blank_doc(640, 480)
+                doc.kind = "3d"
+                doc.scene = Scene3D()
+                doc.doc_name = name
+                self.docs[self.current_doc] = doc
+                self._apply_doc(doc)
+        elif kind == "video":
+            project = VideoProject.load(path)
+            if name:
+                project.title = name
+            doc = self._blank_doc(640, 480)
+            doc.kind = "video"
+            doc.video_project = project
+            doc.doc_name = project.title or name
+            self.docs[self.current_doc] = doc
+            self._apply_doc(doc)
+        elif kind == "audio":
+            state = load_audio_recovery(path)
+            doc = self._blank_doc(640, 480)
+            doc.kind = "audio"
+            doc.audio = state
+            doc.doc_name = name or state.get("name") or "Audio"
+            self.docs[self.current_doc] = doc
+            self._apply_doc(doc)
+
     def _recover_tabs(self, entries):
-        """Open each recovery copy in its own tab."""
+        """Open each recovery copy in its own tab, in its own editor."""
         reused = False
         active_index = -1
         for entry in entries:
@@ -22378,8 +37191,12 @@ class OmniPixelApp(QMainWindow):
                 reused = True
             else:
                 self.add_tab()
-            self._load_project_file(path, quiet=True,
-                                    doc_name=entry.get("name") or "Untitled")
+            kind = self._recovery_kind(entry, path)
+            name = entry.get("name") or "Untitled"
+            try:
+                self._recover_one_tab(entry, path, kind, name)
+            except Exception:
+                self._load_project_file(path, quiet=True, doc_name=name)
             self.docs[self.current_doc] = self._capture_doc()
             self.docs[self.current_doc].dirty = False
             self._dirty = False
@@ -22404,10 +37221,10 @@ class OmniPixelApp(QMainWindow):
 
     def _save_recent(self):
         try:
-            with open(self.recent_path, "w", encoding="utf-8") as fh:
-                json.dump(self.recent_files[:8], fh)
-        except Exception:
-            pass
+            omp_support.atomic_write_text(
+                self.recent_path, json.dumps(self.recent_files[:8]))
+        except Exception as exc:
+            omp_support.log_error("Save recent files", exc)
 
     def _add_recent(self, path):
         path = os.path.abspath(path)
@@ -22500,6 +37317,11 @@ class OmniPixelApp(QMainWindow):
         auto_update = True
         performance = DEFAULT_PERFORMANCE
         gpu_colour = True
+        gpu_video = True
+        gpu_render = "auto"
+        video_encoder = "auto"
+        audio_output = ""
+        hardware = {}
         try:
             with open(self.tools_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -22509,6 +37331,11 @@ class OmniPixelApp(QMainWindow):
             auto_update = bool(data.get("auto_update", True))
             performance = str(data.get("performance") or DEFAULT_PERFORMANCE)
             gpu_colour = bool(data.get("gpu_colour", True))
+            gpu_video = bool(data.get("gpu_video", True))
+            gpu_render = str(data.get("gpu_render") or "auto")
+            video_encoder = str(data.get("video_encoder") or "auto")
+            audio_output = str(data.get("audio_output") or "")
+            hardware = data.get("hardware") or {}
         except Exception:
             pass
         if not isinstance(order, list):
@@ -22516,26 +37343,63 @@ class OmniPixelApp(QMainWindow):
         order = [k for k in order if k in keys]
         order += [k for k in keys if k not in order]
         self.tool_order = order
+        self.audio_output_id = audio_output
+        try:
+            create_audio.remember_audio_output(audio_output)
+        except Exception:
+            pass
         self.tool_hidden = {k for k in hidden if k in keys}
         self.tool_place = place if place in ("left", "right", "bottom", "float") else "left"
         self.auto_update = auto_update
         self.performance = (performance if performance in PERFORMANCE_LABELS
                             else DEFAULT_PERFORMANCE)
-        GPU_COLOUR_ON["on"] = bool(gpu_colour)
+        GPU_RENDER_MODE["mode"] = (gpu_render if gpu_render in ("auto", "gpu", "cpu")
+                                  else "auto")
+        GPU_COLOUR_ON["on"] = bool(gpu_colour) and GPU_RENDER_MODE["mode"] != "cpu"
+        VIDEO_ENCODER_CHOICE["name"] = (video_encoder if video_encoder in ("auto", "cpu")
+                                         or encoder_label(video_encoder) else "auto")
+        # The encoder choice is the one answer. An older settings file kept a
+        # separate on/off switch, so ignore it here.
+        VIDEO_GPU_ON["on"] = VIDEO_ENCODER_CHOICE["name"] != "cpu"
+        if isinstance(hardware, dict) and hardware.get("tested"):
+            HARDWARE_RESULTS.update(
+                tested=True,
+                encoders={str(name): bool(works) for name, works
+                          in (hardware.get("encoders") or {}).items()},
+                ffmpeg=str(hardware.get("ffmpeg") or ""))
+            VIDEO_GPU_INFO["checked"] = False
 
     def _save_tool_layout(self):
         try:
-            with open(self.tools_path, "w", encoding="utf-8") as f:
-                json.dump({"order": list(self.tool_order),
-                           "hidden": sorted(self.tool_hidden),
-                           "place": getattr(self, "tool_place", "left"),
-                           "auto_update": bool(getattr(self, "auto_update", True)),
-                           "performance": getattr(self, "performance",
-                                                 DEFAULT_PERFORMANCE),
-                           "gpu_colour": bool(GPU_COLOUR_ON["on"])},
-                          f, indent=1)
+            omp_support.atomic_json_dump(
+                self.tools_path,
+                {"order": list(self.tool_order),
+                 "hidden": sorted(self.tool_hidden),
+                 "place": getattr(self, "tool_place", "left"),
+                 "auto_update": bool(getattr(self, "auto_update", True)),
+                 "performance": getattr(self, "performance",
+                                       DEFAULT_PERFORMANCE),
+                 "gpu_colour": bool(GPU_COLOUR_ON["on"]),
+                 "gpu_render": str(GPU_RENDER_MODE.get("mode", "auto")),
+                 "gpu_video": bool(VIDEO_GPU_ON["on"]),
+                 "video_encoder": str(VIDEO_ENCODER_CHOICE.get("name", "auto")),
+                 "hardware": {
+                     "tested": bool(HARDWARE_RESULTS.get("tested")),
+                     "ffmpeg": str(HARDWARE_RESULTS.get("ffmpeg") or ""),
+                     "encoders": dict(HARDWARE_RESULTS.get("encoders") or {})},
+                 "audio_output": str(getattr(self, "audio_output_id", ""))},
+                indent=1)
+        except Exception as exc:
+            omp_support.log_error("Save tool layout", exc)
+
+    def _remember_audio_output(self, device_id):
+        """Save the speakers or headphones picked for preview sound."""
+        self.audio_output_id = str(device_id or "")
+        try:
+            create_audio.remember_audio_output(self.audio_output_id)
         except Exception:
             pass
+        self._save_tool_layout()
 
     def _set_auto_update(self, checked):
         """Turn the update check at start on or off, and keep the choice."""
@@ -22704,29 +37568,27 @@ class OmniPixelApp(QMainWindow):
         self._save_tool_layout()
         self.status_label.setText("Tool layout is back to the default order, on the left.")
 
-    # ---------- video frames ----------
+    # ---------- video tab ----------
+    def add_video_frames(self, paths=None):
+        """Pick a video, then put it on the video timeline."""
+        if isinstance(paths, bool):
+            paths = None
+        if paths is None:
+            paths, _ = QFileDialog.getOpenFileNames(
+                self, "Add Video", "", VIDEO_FILE_FILTER)
+        if not paths:
+            return
+        return self._video_call("add_videos", paths)
+
     def open_video_frames(self):
-        """Open a video and edit it one frame at a time."""
-        path, _ = QFileDialog.getOpenFileName(self, "Open Video for Frame Editing", "",
-                                              VIDEO_INPUT_FILTER)
-        if not path:
-            return
-        try:
-            src = VideoSource(path)
-        except Exception as exc:
-            QMessageBox.critical(self, "Video", f"Could not open the video:\n{exc}")
-            return
-        self._close_video()
-        self.video = src
-        self.frame_mode = "video"
-        self.frame_items = [("src", i) for i in range(max(1, src.count))]
-        self.video_fps.setValue(min(120.0, max(1.0, src.fps)))
-        self.video_slider.setRange(0, max(0, src.count - 1))
-        self.video_panel.setVisible(True)
-        self._video_show_frame(0)
-        self.status_label.setText(
-            f"Video mode: {os.path.basename(path)} — {src.count} frames at {src.fps:.0f} fps."
-            " Edit the frame, then press Next.")
+        """Open the video studio in a new tab. No file dialog is forced."""
+        return self._open_video_editor()
+
+    def _video_call(self, method, *args):
+        """Run a video command, opening the video tab first when needed."""
+        if getattr(self, "_doc_kind", "image") != "video":
+            self._open_video_editor()
+        return getattr(self.video_workspace, method)(*args)
 
     def open_timeline(self):
         """Open the keyframe timeline window."""
@@ -23492,7 +38354,9 @@ class OmniPixelApp(QMainWindow):
         if arr is None:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Frame", f"frame_{self.video_index + 1:05d}.png",
+            self, "Save Frame",
+            os.path.join(data_subfolder("exports"),
+                         f"frame_{self.video_index + 1:05d}.png"),
             "PNG (*.png);;JPEG (*.jpg);;WebP (*.webp)")
         if not path:
             return
@@ -23511,7 +38375,9 @@ class OmniPixelApp(QMainWindow):
             QMessageBox.information(self, "Frames", "Open an animation or a video first.")
             return
         self.stop_play()
-        path, _ = QFileDialog.getSaveFileName(self, "Export Video", "edited_video.mp4",
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Video",
+            os.path.join(data_subfolder("exports"), "edited_video.mp4"),
                                               "MP4 video (*.mp4);;AVI video (*.avi)")
         if not path:
             return
@@ -23556,7 +38422,8 @@ class OmniPixelApp(QMainWindow):
             kind = "gif"
         ext = "." + kind
         path, chosen = QFileDialog.getSaveFileName(
-            self, "Export Animation", "animation" + ext,
+            self, "Export Animation",
+            os.path.join(data_subfolder("exports"), "animation" + ext),
             f"{ANIMATION_TYPE_LABELS[kind]} (*{ext});;All Files (*)")
         if not path:
             return
@@ -23770,12 +38637,17 @@ class OmniPixelApp(QMainWindow):
             old = previous[i] if (share and i < len(previous)) else None
             share_rgba = share_mask = None
             if old is not None and old.name == layer.name:
-                # A cheap summary is enough to tell an unchanged layer.
-                if (_small_signature(old.rgba) == _small_signature(layer.rgba)
-                        and getattr(old, "_paint_version", 0) ==
-                        getattr(layer, "_paint_version", 0)):
+                # Exact version numbers: an unchanged layer shares its array.
+                if (old.rgba is layer.rgba
+                        and int(getattr(old, "version", 0)) ==
+                        int(getattr(layer, "version", 0))):
                     share_rgba = old.rgba
-                if _small_signature(old.mask) == _small_signature(layer.mask):
+                elif (int(getattr(old, "version", -1)) ==
+                      int(getattr(layer, "version", -2))
+                      and _small_signature(old.rgba) == _small_signature(layer.rgba)):
+                    # First snapshot: the older copy shares the same version.
+                    share_rgba = old.rgba
+                if (_small_signature(old.mask) == _small_signature(layer.mask)):
                     share_mask = old.mask
             layers.append(layer.clone(share_rgba=share_rgba, share_mask=share_mask))
         return {
@@ -24247,6 +39119,7 @@ class OmniPixelApp(QMainWindow):
             layer.rgba = np.ascontiguousarray(layer.rgba[y1:y2, x1:x2])
             if layer.mask is not None:
                 layer.mask = np.ascontiguousarray(layer.mask[y1:y2, x1:x2])
+            touch_layer(layer, full=True)
         self.engine.canvas_size = (x2 - x1, y2 - y1)
         self.engine.selection = None
         self.canvas.selection_rect = None
@@ -24276,6 +39149,7 @@ class OmniPixelApp(QMainWindow):
         if sel is not None:
             fg_mask *= np.clip(sel, 0, 1)
         layer.rgba[:, :, 3] *= fg_mask
+        touch_layer(layer, full=True)
         self.update_preview()
         self.status_label.setText("Magic Cutout applied to the active layer.")
 
@@ -24306,10 +39180,10 @@ class OmniPixelApp(QMainWindow):
         values = dlg.result_values()
         if values["format"] == "stl":
             filters = "STL Mesh (*.stl)"
-            start = "omnipixel_object.stl"
+            start = os.path.join(data_subfolder("exports"), "omnipixel_object.stl")
         else:
             filters = "Wavefront OBJ (*.obj)"
-            start = "omnipixel_object.obj"
+            start = os.path.join(data_subfolder("exports"), "omnipixel_object.obj")
         path, _ = QFileDialog.getSaveFileName(self, "Save 3D Object", start, filters)
         if not path:
             return
@@ -24547,6 +39421,7 @@ class OmniPixelApp(QMainWindow):
         if new.rgba.shape[:2] != (ch, cw):
             new.rgba = cv2.resize(new.rgba, (cw, ch), interpolation=cv2.INTER_AREA)
             new.mask = None
+            touch_layer(new, full=True)
         self.engine.layers.append(new)
         self.engine.active_layer_idx = len(self.engine.layers) - 1
         self.refresh_layer_list()
@@ -24625,6 +39500,7 @@ class OmniPixelApp(QMainWindow):
         layer.rgba = np.ascontiguousarray(np.flip(layer.rgba, axis))
         if layer.mask is not None:
             layer.mask = np.ascontiguousarray(np.flip(layer.mask, axis))
+        touch_layer(layer, full=True)
         self._record({"op": "flip_layer", "h": bool(horizontal)})
         self.update_preview()
 
@@ -24747,6 +39623,12 @@ class OmniPixelApp(QMainWindow):
         self.canvas.show_checker = checked
         self.canvas.update()
 
+    def _toggle_pixel_grid(self, checked):
+        self.canvas.show_pixel_grid = bool(checked)
+        if getattr(self, "docs", None) and 0 <= self.current_doc < len(self.docs):
+            self.docs[self.current_doc].pixel_grid = bool(checked)
+        self.canvas.update()
+
     # ---------- files ----------
     def new_blank_canvas(self):
         dlg = CanvasSizeDialog("New Canvas", 1280, 800, self,
@@ -24778,6 +39660,7 @@ class OmniPixelApp(QMainWindow):
             doc.pen_paths = copy.deepcopy(canvas.pen_paths)
             doc.pen_active = canvas.pen_active
             doc.path_points = [tuple(p) for p in canvas.path_points]
+            doc.pixel_grid = bool(getattr(canvas, "show_pixel_grid", False))
         doc.frame_mode = self.frame_mode
         doc.frame_items = self.frame_items
         doc.video_index = self.video_index
@@ -24793,25 +39676,45 @@ class OmniPixelApp(QMainWindow):
         elif doc.kind == "audio" and hasattr(self, "audio_editor"):
             doc.audio = self.audio_editor.snapshot()
             doc.dirty = self.audio_editor.dirty
+        elif doc.kind == "video" and hasattr(self, "video_workspace"):
+            doc.video_project = self.video_workspace.project
+            doc.video_playhead = self.video_workspace.playhead
+            doc.dirty = bool(self._dirty)
         return doc
 
     def _apply_doc(self, doc):
         """Put one project back on screen."""
         self.stop_play()
+        if hasattr(self, "video_workspace"):
+            self.video_workspace.stop_play()
         kind = getattr(doc, "kind", "image")
         self._doc_kind = kind
         self._set_freecad_menus(kind == "3d")
         self._set_audio_menus(kind == "audio")
+        self._set_video_menus(kind == "video")
+        self._apply_kind_menus(kind)
         stack = getattr(self, "center_stack", None)
         if stack is not None:
-            if kind == "3d" and hasattr(self, "view3d"):
-                self.view3d.set_scene(getattr(doc, "scene", None))
-                stack.setCurrentWidget(self.view3d)
-            elif kind == "audio" and hasattr(self, "audio_editor"):
-                self.audio_editor.restore(getattr(doc, "audio", None))
-                stack.setCurrentWidget(self.audio_editor)
+            if kind == "video" and hasattr(self, "video_workspace"):
+                if stack.indexOf(self.video_workspace) < 0:
+                    stack.addWidget(self.video_workspace)
+                self.video_workspace.set_project(
+                    getattr(doc, "video_project", None),
+                    getattr(doc, "video_playhead", 0))
+                stack.setCurrentWidget(self.video_workspace)
             else:
-                stack.setCurrentWidget(self.canvas)
+                if (hasattr(self, "video_workspace")
+                        and stack.indexOf(self.video_workspace) >= 0):
+                    stack.removeWidget(self.video_workspace)
+                if kind == "3d" and hasattr(self, "view3d"):
+                    self.view3d.set_scene(getattr(doc, "scene", None))
+                    stack.setCurrentWidget(self.view3d)
+                elif kind == "audio" and hasattr(self, "audio_editor"):
+                    self.audio_editor.restore(getattr(doc, "audio", None))
+                    self.audio_editor.refresh_output_devices()
+                    stack.setCurrentWidget(self.audio_editor)
+                else:
+                    stack.setCurrentWidget(self.canvas)
         for widget, show in ((getattr(self, "tool_dock_widget", None), kind == "image"),
                              (getattr(self, "tool_dock", None), kind == "image"),
                              (getattr(self, "top_bar_widget", None), kind == "image"),
@@ -24820,6 +39723,14 @@ class OmniPixelApp(QMainWindow):
             if widget is not None:
                 widget.setVisible(show)
         self.engine = doc.engine
+        try:
+            self._preview_engine_box["engine"] = None
+        except Exception:
+            pass
+        if hasattr(self, "canvas"):
+            self.canvas.show_pixel_grid = bool(getattr(doc, "pixel_grid", False))
+            if hasattr(self, "pixel_grid_action"):
+                self.pixel_grid_action.setChecked(self.canvas.show_pixel_grid)
         self.timeline = getattr(doc, "timeline", None) or AnimationTimeline()
         dialog = getattr(self, "timeline_dialog", None)
         if dialog is not None and dialog.isVisible():
@@ -24913,6 +39824,1371 @@ class OmniPixelApp(QMainWindow):
         """Open the 3D object editor in a new tab."""
         return self._open_object_editor()
 
+    def _open_video_editor(self, project=None, path=None):
+        """Open the video studio in a new tab, with no file dialog first."""
+        if getattr(self, "tab_bar", None) is None or not self.docs:
+            return None
+        self.docs[self.current_doc] = self._capture_doc()
+        doc = self._blank_doc(640, 480)
+        doc.kind = "video"
+        project = project if project is not None else VideoProject()
+        if project.title in ("", "Untitled Video"):
+            count = sum(1 for d in self.docs
+                        if getattr(d, "kind", "image") == "video") + 1
+            project.title = f"Video {count}"
+        doc.video_project = project
+        doc.doc_name = project.title
+        self.docs.append(doc)
+        index = len(self.docs) - 1
+        self.tab_bar.blockSignals(True)
+        self.tab_bar.addTab(doc.title())
+        self.tab_bar.blockSignals(False)
+        self.tab_bar.setCurrentIndex(index)
+        self.tab_bar.setTabText(index, doc.title())
+        self._set_video_menus(True)
+        if path:
+            self.video_workspace.open_videos([path])
+        self.status_label.setText(
+            "Video tab. Add a video, add a picture, or record the screen. "
+            "The timeline is under the preview.")
+        return self.video_workspace
+
+    # ---------- shared media, brand and studio tools ----------
+    def _save_media(self):
+        save_media_list(getattr(self, "media_files", []))
+
+    def _remember_media(self, path):
+        """Put a file at the top of the shared media bin."""
+        if not path:
+            return
+        path = os.path.abspath(str(path))
+        files = [p for p in getattr(self, "media_files", []) if p != path]
+        files.insert(0, path)
+        self.media_files = files[:80]
+        self._save_media()
+
+    def _forget_media(self, path):
+        try:
+            path = os.path.abspath(str(path))
+        except Exception:
+            return
+        self.media_files = [p for p in getattr(self, "media_files", []) if p != path]
+        self._save_media()
+
+    def _open_image_tab(self, path):
+        """Open a picture in a new image tab."""
+        try:
+            self.add_tab()
+            self.engine.load_base_image(path)
+            self.engine.params = dict(DEFAULT_PARAMS)
+            self._doc_name = os.path.basename(path)
+            self.history = []
+            self.redo_stack = []
+            self.canvas._clear_path()
+            self._push_history()
+            self._sync_controls()
+            self.refresh_layer_list()
+            self.after_selection_change()
+            self.update_preview()
+            self.canvas.fit_to_window()
+            self._remember_media(path)
+            self._sync_tab_name()
+            self.status_label.setText(f"Opened {os.path.basename(path)} in a new tab.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Picture", f"Could not open the file:\n{exc}")
+
+    def _open_media_path(self, path):
+        """Open any media file in the editor that fits it."""
+        if not path or not os.path.isfile(path):
+            return False
+        kind = media_kind(path)
+        self._remember_media(path)
+        if kind == "video":
+            return bool(self._open_video_editor(path=path))
+        if kind == "video-project":
+            try:
+                project = VideoProject.load(path)
+            except Exception as exc:
+                QMessageBox.critical(self, "Open Video Project", f"Could not open:\n{exc}")
+                return False
+            return bool(self._open_video_editor(project=project))
+        if kind == "audio":
+            return self._open_audio_editor(path) is not None
+        if kind == "project":
+            self._load_project_file(path)
+            return True
+        if kind == "image":
+            self._open_image_tab(path)
+            return True
+        QMessageBox.information(self, "Open File", "There is no editor for this file type.")
+        return False
+
+    def _add_media_to_video(self, path):
+        if getattr(self, "_doc_kind", "image") != "video":
+            self._open_video_editor()
+        added = self.video_workspace.add_media(path)
+        if added and media_kind(str(path)) == "video":
+            self._open_new_video_sound_tabs([path])
+        return added
+
+    def _add_media_as_layer(self, path):
+        if getattr(self, "_doc_kind", "image") != "image":
+            self._open_image_tab(path)
+            return True
+        try:
+            self._push_history()
+            self.engine.add_image_layer(path)
+            self.refresh_layer_list()
+            self.update_preview()
+            self._remember_media(path)
+            return True
+        except Exception as exc:
+            QMessageBox.critical(self, "Add Layer", f"Could not add the picture:\n{exc}")
+            return False
+
+    def open_media_bin(self):
+        MediaBinDialog(self, self).exec()
+
+    def _brand_for_studio(self):
+        """The brand that the templates, thumbnails and videos use now."""
+        return brand_in_use(getattr(self, "brand", None))
+
+    def _brand_menu_title(self, on=None):
+        """The Brand Kit menu label, which shows whether the kit is on."""
+        if on is None:
+            on = bool(getattr(self, "brand", {}).get("enabled", True))
+        return "&Brand Kit: On" if on else "&Brand Kit: Off"
+
+    def _sync_brand_toggle(self):
+        """Make the Brand Kit menu label and tick match the saved choice."""
+        on = bool(self.brand.get("enabled", True))
+        action = getattr(self, "brand_toggle_action", None)
+        if action is not None:
+            action.blockSignals(True)
+            action.setChecked(on)
+            action.blockSignals(False)
+        menu = getattr(self, "m_brand", None)
+        if menu is not None:
+            menu.setTitle(self._brand_menu_title(on))
+
+    def _refresh_brand_views(self):
+        """Draw the open video frame again, with or without the brand."""
+        if getattr(self, "_doc_kind", "") != "video":
+            return
+        workspace = getattr(self, "video_workspace", None)
+        if (workspace is not None
+                and getattr(workspace, "project", None) is not None):
+            try:
+                workspace.update_preview()
+            except Exception:
+                pass
+
+    def _apply_brand(self, brand):
+        """Save a brand kit and keep it. The old kit stays if the write fails."""
+        old = self.brand
+        self.brand = brand
+        if save_brand_kit(self.brand):
+            self._sync_brand_toggle()
+            self._refresh_brand_views()
+            on = bool(self.brand.get("enabled", True))
+            self.status_label.setText(
+                "Brand kit saved. It is on." if on
+                else "Brand kit saved. It is off.")
+            return True
+        self.brand = old
+        self._sync_brand_toggle()
+        self.status_label.setText("The brand kit could not be written.")
+        return False
+
+    def _set_brand_enabled(self, on):
+        """Turn the brand kit on or off from the Brand Kit menu."""
+        brand = dict(self.brand)
+        brand["enabled"] = bool(on)
+        if self._apply_brand(brand):
+            self.status_label.setText(
+                "The brand kit is on." if on else "The brand kit is off.")
+
+    def open_brand_kit(self):
+        dialog = BrandKitDialog(self.brand, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._apply_brand(dialog.values())
+
+    def make_brand_sheet(self):
+        """Put a brand sheet picture in a new tab."""
+        brand = self._brand_for_studio()
+        sheet = build_brand_sheet(brand, 1600, 1000)
+        rgba = np.asarray(sheet.convert("RGBA"), np.float32) / 255.0
+        name = (str(self.brand.get("studio") or "Brand").strip() or "Brand") + " Sheet"
+        self._new_picture_tab(rgba, name)
+        self.status_label.setText(
+            "Brand sheet made in a picture tab. It shows the colours, the hex "
+            "codes, the font and the contrast notes.")
+
+    def make_brand_logo(self):
+        """Put a logo mark from the studio initials in a new tab."""
+        mark = build_brand_logo_mark(self._brand_for_studio(), 1024)
+        rgba = np.asarray(mark, np.float32) / 255.0
+        self._new_picture_tab(rgba, "Logo Mark")
+        self.status_label.setText(
+            "Logo mark made in a picture tab. It uses the studio initials and "
+            "the brand colours.")
+
+    def copy_brand_colours(self):
+        """Copy the brand hex codes as text."""
+        brand = self.brand if isinstance(self.brand, dict) else DEFAULT_BRAND
+        text = "  ".join(
+            f"{label}: {rgb_to_hex(brand_colour(brand, key)).upper()}"
+            for label, key in (("Primary", "primary"), ("Accent", "accent"),
+                               ("Background", "background")))
+        QApplication.clipboard().setText(text)
+        self.status_label.setText("Brand colours copied: " + text + ".")
+
+    def export_brand_kit(self):
+        """Write the brand kit to a JSON file."""
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Brand Kit",
+            os.path.join(data_subfolder("config"), "brand-kit.json"),
+            "Brand kit (*.json)")
+        if not path:
+            return
+        if save_brand_kit(self.brand, path):
+            self.status_label.setText(
+                "Brand kit exported to " + os.path.basename(path) + ".")
+        else:
+            QMessageBox.critical(self, "Export Brand Kit",
+                                 "The brand kit file could not be written.")
+
+    def import_brand_kit(self):
+        """Read a brand kit from a JSON file and make it the live kit."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Brand Kit", data_subfolder("config"),
+            "Brand kit (*.json)")
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                found = json.load(handle)
+            if not isinstance(found, dict):
+                raise ValueError("The file does not hold a brand kit.")
+        except Exception as exc:
+            QMessageBox.critical(self, "Import Brand Kit",
+                                 f"The brand kit could not be read:\n{exc}")
+            return
+        brand = load_brand_kit(path)
+        if self._apply_brand(brand):
+            self.status_label.setText(
+                "Brand kit imported. It is on." if brand.get("enabled", True)
+                else "Brand kit imported. It is off.")
+
+    def reset_brand_kit(self):
+        """Put the brand kit back to the starting values."""
+        answer = QMessageBox.question(
+            self, "Reset Brand Kit",
+            "Put the brand kit back to the starting values?")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        if self._apply_brand(copy.deepcopy(DEFAULT_BRAND)):
+            self.status_label.setText("Brand kit reset to the starting values.")
+
+    def use_brand_preset(self, name):
+        """Change the kit to a starter kit: colours, fonts and voice."""
+        wanted = str(name or "").lower()
+        if wanted not in [label.lower() for label, _preset in BRAND_PRESETS]:
+            self.status_label.setText("That starter kit was not found.")
+            return False
+        brand = brand_with_preset(self.brand, name)
+        if self._apply_brand(brand):
+            self.status_label.setText(
+                f"Brand kit changed to the {name} starter kit.")
+            return True
+        return False
+
+    def make_brand_card(self):
+        """Put a contact card picture in a new tab."""
+        card = build_brand_card(self._brand_for_studio(), 1200, 630)
+        rgba = np.asarray(card.convert("RGBA"), np.float32) / 255.0
+        self._new_picture_tab(rgba, "Brand Card")
+        self.status_label.setText(
+            "Brand card made in a picture tab. It shows the logo, name, "
+            "tagline, handle and website.")
+
+    def make_brand_pattern(self):
+        """Put a tiled brand pattern picture in a new tab."""
+        pattern = build_brand_pattern(self._brand_for_studio(), 1600, 1000)
+        rgba = np.asarray(pattern.convert("RGBA"), np.float32) / 255.0
+        self._new_picture_tab(rgba, "Brand Pattern")
+        self.status_label.setText(
+            "Brand pattern made in a picture tab. Use it as a backdrop.")
+
+    def make_brand_gradient(self):
+        """Put a brand gradient picture in a new tab."""
+        gradient = build_brand_gradient(self._brand_for_studio(), 1600, 1000,
+                                        "Diagonal")
+        rgba = np.asarray(gradient.convert("RGBA"), np.float32) / 255.0
+        self._new_picture_tab(rgba, "Brand Gradient")
+        self.status_label.setText(
+            "Brand gradient made in a picture tab. It blends the primary "
+            "and accent colours.")
+
+    def copy_brand_voice(self):
+        """Copy the default brand words as text."""
+        brand = self.brand if isinstance(self.brand, dict) else DEFAULT_BRAND
+        voice = brand_voice(brand)
+        text = voice["caption"] or voice["title"]
+        QApplication.clipboard().setText(text)
+        self.status_label.setText("Brand voice copied: " + text + ".")
+
+    def apply_brand_watermark(self, *_args):
+        """Add the brand watermark as its own layer on the open picture."""
+        if not self.engine.layers or not self.engine.canvas_size:
+            self.status_label.setText("Open a picture first.")
+            return False
+        width, height = self.engine.canvas_size
+        brand = self._brand_for_studio()
+        overlay = watermark_overlay_rgba(
+            width, height, brand, brand.get("watermark_preset"))
+        if float(np.asarray(overlay)[:, :, 3].max()) <= 0.0:
+            self.status_label.setText(
+                "The watermark is empty. Add a handle or a logo to the kit.")
+            return False
+        self._push_history()
+        self.engine.layers.append(Layer("Brand Watermark", overlay))
+        self.engine.active_layer_idx = len(self.engine.layers) - 1
+        self.refresh_layer_list()
+        self.update_preview()
+        self.status_label.setText(
+            "Brand watermark added as a layer. Move it or lower its opacity "
+            "like any layer.")
+        return True
+
+    def batch_watermark(self, folder=None, output_folder=None, *_args):
+        """Put the watermark on every picture in a folder."""
+        picked = not isinstance(folder, str) or not folder
+        if picked:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Where are the pictures", data_subfolder("exports"))
+        if not isinstance(folder, str) or not folder:
+            return []
+        brand = self._brand_for_studio()
+        out_folder = (output_folder if isinstance(output_folder, str)
+                      and output_folder else None)
+        written = batch_watermark_folder(
+            folder, out_folder, brand, brand.get("watermark_preset"))
+        shown = out_folder or os.path.join(folder, "watermarked")
+        self.status_label.setText(
+            f"Watermarked {len(written)} picture(s) in "
+            f"{os.path.basename(shown)}.")
+        if picked:
+            QMessageBox.information(
+                self, "Batch Watermark",
+                f"Watermarked {len(written)} picture(s).\n\nFolder: {shown}")
+        return written
+
+    def palette_from_picture(self, path=None, *_args):
+        """Take the brand colours from a picture file or the open picture."""
+        picture = None
+        if isinstance(path, (str, os.PathLike)) and str(path):
+            try:
+                picture = Image.open(path)
+            except Exception as exc:
+                self.status_label.setText(
+                    f"The picture could not be opened: {exc}")
+                return False
+        elif self.engine.layers and self.engine.canvas_size:
+            picture = self._picture_for_create()
+        else:
+            chosen, _ = QFileDialog.getOpenFileName(
+                self, "Pick a Picture", "",
+                "Pictures (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All Files (*)")
+            if not chosen:
+                return False
+            try:
+                picture = Image.open(chosen)
+            except Exception as exc:
+                self.status_label.setText(
+                    f"The picture could not be opened: {exc}")
+                return False
+        if picture is None:
+            self.status_label.setText("Open a picture or pick a picture file first.")
+            return False
+        try:
+            colours = palette_from_image(picture)
+            chosen_colours = palette_to_brand(colours)
+        except Exception as exc:
+            self.status_label.setText(
+                f"The colours could not be read: {exc}")
+            return False
+        brand = dict(self.brand if isinstance(self.brand, dict)
+                     else DEFAULT_BRAND)
+        brand.update(chosen_colours)
+        if self._apply_brand(brand):
+            text = "  ".join(
+                f"{label}: {rgb_to_hex(brand_colour(brand, key)).upper()}"
+                for label, key in (("Primary", "primary"),
+                                   ("Accent", "accent"),
+                                   ("Background", "background")))
+            self.status_label.setText(
+                "Brand colours taken from the picture: " + text + ".")
+            return True
+        return False
+
+    def open_colour_blind(self, *_args):
+        """Show the brand sheet under each colour vision type."""
+        dialog = ColourBlindDialog(self._brand_for_studio(), self)
+        dialog.exec()
+
+    def open_brand_check(self, *_args):
+        """Show a short brand check for the kit and the open picture."""
+        image = self._picture_for_create() if self.engine.layers else None
+        brand = self.brand if isinstance(self.brand, dict) else DEFAULT_BRAND
+        dialog = BrandCheckDialog(brand, image, self)
+        dialog.exec()
+
+    def make_brand_intro_outro(self, folder=None, *_args):
+        """Write a brand intro and outro, and add them to a video tab."""
+        if not isinstance(folder, str) or not folder:
+            folder = data_subfolder("exports")
+        os.makedirs(folder, exist_ok=True)
+        brand = self._brand_for_studio()
+        workspace = getattr(self, "video_workspace", None)
+        project = (getattr(workspace, "project", None)
+                   if getattr(self, "_doc_kind", "") == "video" else None)
+        width = int(getattr(project, "width", 1920) or 1920) if project is not None else 1920
+        height = int(getattr(project, "height", 1080) or 1080) if project is not None else 1080
+        intro = build_brand_title_card(brand, width, height, "intro")
+        outro = build_brand_title_card(brand, width, height, "outro")
+        intro_path = os.path.join(folder, "brand-intro.png")
+        outro_path = os.path.join(folder, "brand-outro.png")
+        intro.save(intro_path)
+        outro.save(outro_path)
+        added = False
+        if project is not None:
+            seconds = 2.0
+            frames = max(1, int(round(seconds * float(project.fps or 30.0))))
+            try:
+                if not any(same_media_path(c.path, intro_path)
+                           for c in project.clips):
+                    for clip in list(project.clips) + list(project.overlays):
+                        clip.start = int(clip.start) + frames
+                    for cap in project.captions:
+                        cap["start"] = float(cap.get("start", 0)) + seconds
+                        cap["end"] = float(cap.get("end", 0)) + seconds
+                    for item in project.audio_clips:
+                        if item.get("start") is not None:
+                            item["start"] = float(item.get("start") or 0) + seconds
+                    project.add_image_clip(intro_path, seconds, "main", start=0)
+                    added = True
+                if not any(same_media_path(c.path, outro_path)
+                           for c in project.clips):
+                    project.add_image_clip(outro_path, seconds, "main",
+                                           start=project.end_frame())
+                    added = True
+                project.touch()
+                if added:
+                    self._dirty = True
+                if workspace is not None:
+                    try:
+                        workspace.refresh()
+                    except Exception:
+                        pass
+            except Exception as exc:
+                self.status_label.setText(
+                    "The intro and outro files were written, but the "
+                    f"timeline did not change: {exc}")
+                return [intro_path, outro_path]
+        if added:
+            self.status_label.setText(
+                "Brand intro and outro made and added to the video timeline.")
+        else:
+            self.status_label.setText(
+                "Brand intro and outro pictures written to " + folder + ".")
+        return [intro_path, outro_path]
+
+    def export_brand_icons(self, folder=None, *_args):
+        """Write the logo mark as PNG app icons and a Windows ICO."""
+        picked = not isinstance(folder, str) or not folder
+        if picked:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Where to put the app icons", data_subfolder("exports"))
+        if not isinstance(folder, str) or not folder:
+            return []
+        try:
+            paths = build_brand_icon_pack(self._brand_for_studio(), folder)
+        except Exception as exc:
+            QMessageBox.critical(self, "Export App Icons",
+                                 f"The icons were not written:\n{exc}")
+            return []
+        self.status_label.setText(
+            f"App icons written: {len(paths)} file(s) in "
+            f"{os.path.basename(folder)}.")
+        return paths
+
+    # ---------- creation studios ----------
+    def _picture_for_create(self):
+        """The open picture as a PIL image, or None."""
+        try:
+            rgba = self.engine.render_rgba(preview_scale=1.0)
+            if rgba is None:
+                return None
+            array = np.asarray(rgba, np.uint8)
+            if array.ndim != 3 or array.shape[2] != 4:
+                return None
+            return Image.fromarray(array, "RGBA")
+        except Exception:
+            return None
+
+    def _new_picture_tab(self, rgba, name="Picture"):
+        """Put a finished picture in a new tab, with its own history."""
+        array = np.asarray(rgba, np.float32)
+        if array.ndim == 2:
+            array = np.dstack([array, array, array,
+                               np.ones_like(array)])
+        if array.shape[2] == 3:
+            array = np.dstack([array, np.ones(array.shape[:2], np.float32)])
+        height, width = array.shape[:2]
+        self.add_tab()
+        self._make_new_document(width, height)
+        self.engine.layers = [Layer("Background",
+                                    np.ascontiguousarray(array, np.float32))]
+        self.engine.active_layer_idx = 0
+        self._doc_name = name or "Picture"
+        self._dirty = True
+        self._sync_controls()
+        self.refresh_layer_list()
+        self.after_selection_change()
+        self.update_preview()
+        self.canvas.fit_to_window()
+        self.docs[self.current_doc] = self._capture_doc()
+        self._sync_tab_name()
+        self._update_title()
+        return self.engine.layers[0]
+
+    def _add_plan_text_layers(self, plan):
+        """Add the words of a layout as editable text layers in a group."""
+        items = create_image.plan_texts(plan)
+        if not items:
+            return 0
+        group = self.engine.add_group("Copy")
+        for item in items:
+            x, y = item["xy"]
+            self.engine.add_text_layer(item["text"], item["fill"],
+                                       int(item["size"]), (int(x), int(y)),
+                                       item["font"])
+            self.engine.layers[-1].group = group
+        self.refresh_layer_list()
+        self.update_preview()
+        return len(items)
+
+    def open_layout_studio(self):
+        """A page of words and a picture, with editable text and an SVG."""
+        dialog = create_image.LayoutStudioDialog(self._brand_for_studio(), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        try:
+            plan = create_image.make_layout_plan(spec)
+            picture = self._picture_for_create() if spec["has_image"] else None
+            rgba = create_image.draw_layout(plan, picture,
+                                           background_only=spec["editable"])
+        except Exception as exc:
+            QMessageBox.critical(self, "Layout Studio",
+                                 f"The page was not made:\n{exc}")
+            return
+        self._new_picture_tab(rgba, spec["title"] or "Layout")
+        if spec["editable"]:
+            self._add_plan_text_layers(plan)
+            self._dirty = True
+            self.docs[self.current_doc] = self._capture_doc()
+        if spec["save_svg"]:
+            base = re.sub(r"[^A-Za-z0-9._-]+", "_",
+                          spec["title"] or "layout") or "layout"
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Save the Page as SVG", base + ".svg",
+                "Scalable Vector Graphic (*.svg)")
+            if path:
+                if not path.lower().endswith(".svg"):
+                    path += ".svg"
+                try:
+                    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                        fh.write(create_image.layout_svg(plan, picture))
+                    self.status_label.setText(
+                        f"Layout made, {len(create_image.plan_texts(plan))} "
+                        f"editable lines. SVG saved to {path}")
+                except Exception as exc:
+                    QMessageBox.critical(self, "Layout Studio",
+                                         f"The SVG was not written:\n{exc}")
+        self.status_label.setText(
+            "Layout made. Double-click a text layer to change its words.")
+
+    def open_mockup_studio(self):
+        """Put the open picture in a device or print frame."""
+        dialog = create_image.MockupStudioDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        picture = self._picture_for_create()
+        if picture is None:
+            QMessageBox.information(self, "Mockup Studio",
+                                    "Open a picture first.")
+            return
+        try:
+            rgba = create_image.build_mockup(
+                spec["kind"], picture, spec["width"], spec["height"],
+                spec["bg"], spec["shadow"], spec["label"],
+                self._brand_for_studio().get("accent") or (37, 99, 235))
+        except Exception as exc:
+            QMessageBox.critical(self, "Mockup Studio",
+                                 f"The mockup was not made:\n{exc}")
+            return
+        self._new_picture_tab(rgba, spec["kind"] + " Mockup")
+        if spec.get("html") and spec["kind"] == "App screen":
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Save the Web Page", "screen.html",
+                "Web Page (*.html)")
+            if path:
+                if not path.lower().endswith((".html", ".htm")):
+                    path += ".html"
+                try:
+                    with open(path, "w", encoding="utf-8",
+                              newline="\n") as fh:
+                        fh.write(create_image.build_mockup_html(
+                            spec, picture, self._brand_for_studio()))
+                    self._remember_media(path)
+                    self.status_label.setText(
+                        f"{spec['kind']} mockup made, and a web page at {path}")
+                    return
+                except Exception as exc:
+                    QMessageBox.critical(self, "Mockup Studio",
+                                         f"The web page was not written:\n{exc}")
+        self.status_label.setText(
+            f"{spec['kind']} mockup made. Save it with File > Export As.")
+
+    def open_comic_studio(self):
+        """A page of empty comic panels."""
+        dialog = create_image.ComicStudioDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        try:
+            rgba, panels = create_image.build_comic(
+                spec["width"], spec["height"], spec["rows"], spec["cols"],
+                spec["gutter"], spec["border"],
+                caption=spec["caption"], bubble=spec["bubble"])
+        except Exception as exc:
+            QMessageBox.critical(self, "Comic Studio",
+                                 f"The page was not made:\n{exc}")
+            return
+        self._new_picture_tab(rgba, "Comic Page")
+        self.status_label.setText(
+            f"Comic page with {len(panels)} panels. Put pictures on it as "
+            "layers, then add words with the Text tool.")
+
+    def _brand_palette(self):
+        accent = tuple(self._brand_for_studio().get("accent")
+                       or (250, 204, 21))
+        base = [(18, 18, 20), (245, 245, 245), accent,
+                create_image._mix(accent, (18, 18, 20), 0.35),
+                create_image._mix(accent, (245, 245, 245), 0.55),
+                create_image._mix(accent, (18, 18, 20), 0.70)]
+        return base
+
+    def open_pixel_studio(self):
+        """A pixel canvas, or the open picture as pixel art."""
+        names = list(create_image.PALETTES) + ["Brand colours"]
+        dialog = create_image.PixelArtStudioDialog(names, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        width, height = spec["width"], spec["height"]
+        palette = None
+        if spec["palette"] == "Brand colours":
+            palette = self._brand_palette()
+        elif spec["palette"]:
+            palette = create_image.PALETTES.get(spec["palette"])
+        if spec["source"] == "picture":
+            picture = self._picture_for_create()
+            if picture is None:
+                QMessageBox.information(self, "Pixel Art Studio",
+                                        "Open a picture first.")
+                return
+            colours = len(palette) if palette else 24
+            rgba = create_image.pixelate(picture, width, height,
+                                         colours=colours,
+                                         dither=spec["dither"])
+            if palette:
+                quant = create_image.quantize_to_palette(rgba, palette)
+                rgba = np.asarray(quant, np.float32) / 255.0
+            name = "Pixel Art"
+        else:
+            rgba = create_image.blank_rgba(width, height, (255, 255, 255, 255))
+            name = "Pixel Canvas"
+        self._new_picture_tab(rgba, name)
+        self.canvas.show_pixel_grid = True
+        if getattr(self, "docs", None):
+            self.docs[self.current_doc].pixel_grid = True
+        if hasattr(self, "pixel_grid_action"):
+            self.pixel_grid_action.setChecked(True)
+        zoom = max(2.0, min(18.0, 720.0 / max(1, max(width, height))))
+        self.canvas.set_zoom(zoom, fit=False)
+        self.canvas.update()
+        self.status_label.setText(
+            f"{name}: {width} x {height} pixels at {zoom:.0f}x zoom. "
+            "Paint with a hard brush, then export as PNG.")
+
+    def open_sprite_sheet(self):
+        """Lay the visible layers out as animation frames."""
+        dialog = create_image.SpriteSheetDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        frames = [layer.rgba for layer in self.engine.layers
+                  if layer.visible and layer.adjust is None]
+        if not frames:
+            QMessageBox.information(self, "Sprite Sheet",
+                                    "There are no visible layers to use.")
+            return
+        try:
+            rgba, columns, rows = create_image.make_sprite_sheet(
+                frames, spec["cell_w"], spec["cell_h"], spec["columns"],
+                spec["bg"], spec["labels"])
+        except Exception as exc:
+            QMessageBox.critical(self, "Sprite Sheet",
+                                 f"The sheet was not made:\n{exc}")
+            return
+        self._new_picture_tab(rgba, "Sprite Sheet")
+        self.status_label.setText(
+            f"Sprite sheet: {len(frames)} frames in {columns} x {rows} "
+            "cells. Export it as PNG.")
+
+    def open_tile_set(self):
+        """Cut the open picture into tiles, with a JSON manifest."""
+        dialog = create_image.TileSetDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        picture = self._picture_for_create()
+        if picture is None:
+            QMessageBox.information(self, "Tile Set",
+                                    "Open a picture first.")
+            return
+        try:
+            tiles, columns, rows = create_image.tile_set(
+                create_image.to_rgba_float(picture), spec["tile_w"],
+                spec["tile_h"])
+        except Exception as exc:
+            QMessageBox.critical(self, "Tile Set",
+                                 f"The tiles were not made:\n{exc}")
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "Where to put the tile set", data_subfolder("exports"))
+        if not folder:
+            return
+        written = []
+        try:
+            sheet = os.path.join(folder, "tileset.png")
+            picture.save(sheet)
+            written.append(sheet)
+            manifest = os.path.join(folder, "tileset.json")
+            with open(manifest, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(create_image.tile_manifest(
+                    "tileset.png", spec["tile_w"], spec["tile_h"],
+                    columns, rows, tiles,
+                    "tiles" if spec["each"] else None))
+            written.append(manifest)
+            if spec["each"]:
+                tile_dir = os.path.join(folder, "tiles")
+                os.makedirs(tile_dir, exist_ok=True)
+                for item in tiles:
+                    if item["empty"] and not spec["keep_empty"]:
+                        continue
+                    array = np.clip(item["rgba"] * 255.0, 0, 255).astype(np.uint8)
+                    Image.fromarray(array, "RGBA").save(
+                        os.path.join(tile_dir,
+                                     "tile_%03d.png" % item["index"]))
+                written.append(tile_dir)
+        except Exception as exc:
+            QMessageBox.critical(self, "Tile Set",
+                                 f"The files were not written:\n{exc}")
+            return
+        self._remember_media(written[0])
+        self.status_label.setText(
+            f"Tile set written: {columns} x {rows} tiles of "
+            f"{spec['tile_w']} x {spec['tile_h']} px in {folder}")
+        QMessageBox.information(
+            self, "Tile Set",
+            "Wrote tileset.png and tileset.json, and %d tile files.\n\n"
+            "A game engine can read the JSON list." %
+            (len(tiles) if spec["each"] else 0))
+
+    def open_pattern_maker(self):
+        """A counted chart for cross-stitch or beads, with a legend."""
+        dialog = create_image.PatternMakerDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        picture = self._picture_for_create()
+        if picture is None:
+            QMessageBox.information(self, "Pattern Maker",
+                                    "Open a picture first.")
+            return
+        try:
+            grid, palette = create_image.photo_to_chart(
+                create_image.to_rgba_float(picture), spec["stitches"],
+                spec["colours"], spec["dmc"])
+            chart, size = create_image.render_chart(
+                grid, palette, spec["cell"], "Stitch chart",
+                spec["symbols"])
+            text = create_image.chart_text(grid, palette)
+        except Exception as exc:
+            QMessageBox.critical(self, "Pattern Maker",
+                                 f"The chart was not made:\n{exc}")
+            return
+        if spec["text"]:
+            folder = QFileDialog.getExistingDirectory(
+                self, "Where to put the chart and the legend",
+                data_subfolder("exports"))
+            if folder:
+                try:
+                    Image.fromarray(
+                        np.clip(chart * 255.0, 0, 255).astype(np.uint8),
+                        "RGBA").save(os.path.join(folder, "stitch_chart.png"))
+                    with open(os.path.join(folder, "stitch_chart.txt"), "w",
+                              encoding="utf-8", newline="\n") as fh:
+                        fh.write(text)
+                    self._remember_media(os.path.join(folder,
+                                                      "stitch_chart.png"))
+                except Exception as exc:
+                    QMessageBox.critical(self, "Pattern Maker",
+                                         f"The files were not written:\n{exc}")
+        self._new_picture_tab(chart, "Stitch Chart")
+        self.status_label.setText(
+            f"Chart made: {size[0]} x {size[1]} stitches, "
+            f"{len(palette)} colours. The legend is on the chart.")
+
+    def open_pattern_lab(self):
+        """A pattern from a rule, with a seed."""
+        dialog = create_image.ProceduralDialog(self._brand_for_studio(), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        try:
+            rgba = create_image.procedural(
+                spec["kind"], spec["width"], spec["height"],
+                spec["colours"], spec["scale"], spec["seed"],
+                spec["invert"])
+        except Exception as exc:
+            QMessageBox.critical(self, "Pattern Lab",
+                                 f"The pattern was not made:\n{exc}")
+            return
+        if spec["place"] == "layer" and getattr(self, "_doc_kind", "") == "image":
+            try:
+                cw, ch = self.engine.canvas_size or (rgba.shape[1], rgba.shape[0])
+                art = create_image.to_pil(rgba).resize((int(cw), int(ch)),
+                                                       Image.LANCZOS)
+                self._push_history()
+                self.engine.add_blank_layer(spec["kind"])
+                self.engine.layers[-1].rgba = create_image.to_rgba_float(art)
+                touch_layer(self.engine.layers[-1], full=True)
+                self.refresh_layer_list()
+                self.update_preview()
+                self.status_label.setText(
+                    f"{spec['kind']} added as a new layer, seed {spec['seed']}.")
+                return
+            except Exception as exc:
+                QMessageBox.critical(self, "Pattern Lab",
+                                     f"The layer was not made:\n{exc}")
+                return
+        self._new_picture_tab(rgba, spec["kind"])
+        self.status_label.setText(
+            f"{spec['kind']}, seed {spec['seed']}. The same seed makes the "
+            "same pattern again.")
+
+    def open_font_maker(self):
+        """Draw letters on a grid and save a TrueType font."""
+        dialog = create_font.FontMakerDialog(self)
+        dialog.exec()
+        if getattr(dialog, "path", ""):
+            self._remember_media(dialog.path)
+            self.status_label.setText(f"Font saved to {dialog.path}")
+
+    def export_paths_svg(self):
+        """Write the Pen tool paths as real SVG curves."""
+        paths = [path for path in getattr(self.canvas, "pen_paths", [])
+                 if path.get("nodes")]
+        if not paths:
+            QMessageBox.information(
+                self, "Export Paths as SVG",
+                "There are no Pen tool paths on this picture. Draw a path "
+                "with the Pen tool first, then export it.")
+            return
+        width, height = self.engine.canvas_size or (1280, 800)
+        stroke = "#%02x%02x%02x" % tuple(self.canvas.brush_color)
+        parts = ['<?xml version="1.0" encoding="UTF-8"?>',
+                 '<svg xmlns="http://www.w3.org/2000/svg" width="%d" '
+                 'height="%d" viewBox="0 0 %d %d">' %
+                 (width, height, width, height)]
+        for path in paths:
+            nodes = path["nodes"]
+            closed = bool(path.get("closed"))
+            data = ["M %.2f,%.2f" % tuple(nodes[0]["p"])]
+            count = len(nodes) if closed else len(nodes) - 1
+            for index in range(max(0, count)):
+                a = nodes[index]
+                b = nodes[(index + 1) % len(nodes)]
+                c1 = a.get("out") or a["p"]
+                c2 = b.get("in") or b["p"]
+                data.append("C %.2f,%.2f %.2f,%.2f %.2f,%.2f" %
+                            (c1[0], c1[1], c2[0], c2[1], b["p"][0], b["p"][1]))
+            if closed:
+                data.append("Z")
+            parts.append('<path d="%s" fill="none" stroke="%s" '
+                         'stroke-width="2" stroke-linecap="round"/>' %
+                         (" ".join(data), stroke))
+        parts.append("</svg>")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Paths as SVG", "paths.svg",
+            "Scalable Vector Graphic (*.svg)")
+        if not path:
+            return
+        if not path.lower().endswith(".svg"):
+            path += ".svg"
+        try:
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("\n".join(parts) + "\n")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Paths as SVG",
+                                 f"The file was not written:\n{exc}")
+            return
+        self._remember_media(path)
+        self.status_label.setText(
+            f"{len(paths)} pen path(s) written as SVG to {path}")
+
+    # ---------- 3D creation ----------
+    def _ensure_3d(self):
+        """A 3D tab with a model, or None."""
+        if getattr(self, "_doc_kind", "") != "3d":
+            self._open_object_editor(None, None)
+        if not hasattr(self, "view3d"):
+            return None
+        return self.view3d.scene
+
+    def open_texture_painter(self):
+        """Paint a model and bake colour, normal and height maps."""
+        scene = self._ensure_3d()
+        if scene is None:
+            return
+        names = [obj.name for obj in scene.objects]
+        if not names:
+            QMessageBox.information(self, "Texture Painter",
+                                    "Add a shape to the 3D tab first.")
+            return
+        tris = scene_triangles(scene)
+        if not len(tris):
+            QMessageBox.information(self, "Texture Painter",
+                                    "The model has no triangles to paint.")
+            return
+        try:
+            dialog = create_3d.TexturePainterDialog(
+                tris, names, self, getattr(scene, "paint", None))
+        except ValueError as exc:
+            QMessageBox.information(self, "Texture Painter", str(exc))
+            return
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            state = dialog.paint_state()
+            old = getattr(scene, "paint", None)
+            changed = (old is None and bool(state["painted"].any())) or (
+                old is not None
+                and (not np.array_equal(old.get("painted"), state["painted"])
+                     or not np.array_equal(old.get("layer"), state["layer"])))
+            if changed:
+                scene.paint = state
+                scene.touch()
+                self._mark_3d_dirty()
+        if not accepted:
+            return
+        spec = dialog.values()
+        colour = create_image.hex_colour(spec["colour"])
+        obj = next((item for item in scene.objects
+                    if item.name == spec["object"]), None)
+        if obj is not None:
+            scene.begin()
+            obj.color = colour
+            scene.touch()
+            try:
+                self.view3d.refresh()
+            except Exception:
+                pass
+            self._mark_3d_dirty()
+        folder = QFileDialog.getExistingDirectory(
+            self, "Where to put the texture maps",
+            data_subfolder("exports"))
+        if not folder:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            maps = create_3d.texture_maps(
+                tris, spec["size"], spec["colour"], spec["pattern"],
+                spec["scale"], paint=spec.get("paint"))
+            written = []
+            for name in ("albedo", "normal", "height"):
+                written.append(create_3d.save_map(
+                    os.path.join(folder, f"texture_{name}.png"), maps[name]))
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Texture Painter",
+                                 f"The maps were not baked:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self._remember_media(written[0])
+        answer = QMessageBox.question(
+            self, "Texture Painter",
+            "Wrote the colour, normal and height maps to:\n%s\n\n"
+            "Open the colour map in a picture tab?" % folder,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if answer == QMessageBox.StandardButton.Yes:
+            self._new_picture_tab(maps["albedo"], "Texture Colour")
+        self.status_label.setText(
+            f"Texture maps baked at {spec['size']} px: "
+            + ", ".join(os.path.basename(p) for p in written))
+
+    def open_print_prep(self):
+        """Slice the 3D model and save G-code."""
+        scene = self._ensure_3d()
+        if scene is None:
+            return
+        tris = scene_triangles(scene)
+        if not len(tris):
+            QMessageBox.information(self, "3D Print Prep",
+                                    "Add a shape to the 3D tab first.")
+            return
+        dialog = create_3d.PrintPrepDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save the G-code", "model.gcode",
+            "G-code (*.gcode);;Text File (*.txt)")
+        if not path:
+            return
+        if not path.lower().endswith((".gcode", ".txt")):
+            path += ".gcode"
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            result = create_3d.slice_mesh(tris, **spec)
+            create_3d.write_gcode(path, result)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "3D Print Prep",
+                                 f"The model was not sliced:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        self._remember_media(path)
+        QMessageBox.information(
+            self, "3D Print Prep",
+            "G-code saved:\n%s\n\n%d layers, %.1f g of filament, about "
+            "%.0f minutes, %d support pillars.\n\nLook at the G-code in a "
+            "printer preview before you print." %
+            (path, result["layers"], result["filament_g"],
+             result["minutes"], result["supports"]))
+        self.status_label.setText(
+            f"Sliced {result['layers']} layers into {os.path.basename(path)}.")
+
+    def open_world_builder(self):
+        """A small scene with light, then a picture or a 3D tab."""
+        dialog = create_3d.WorldBuilderDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        objects = create_3d.world_objects(spec["style"], spec["count"],
+                                          spec["seed"])
+        scene = Scene3D()
+        for item in objects:
+            obj = Obj3D(item["kind"], item["name"])
+            obj.pos = [float(v) for v in item["pos"]]
+            obj.size = [max(0.5, float(v)) for v in item["size"]]
+            obj.color = item["color"]
+            scene.objects.append(obj)
+        scene.touch()
+        if spec["place"] == "scene":
+            self._open_object_editor(scene, spec["style"])
+            try:
+                self.view3d.fit_view()
+            except Exception:
+                pass
+            self.status_label.setText(
+                f"{spec['style']} scene with {len(objects)} objects on the "
+                "3D tab. Press Print Prep to print it, or export an STL.")
+            return
+        parts = []
+        for obj in scene.objects:
+            for verts, faces, colour in object_draw_parts(obj):
+                array = np.asarray(verts, float)[np.asarray(faces)]
+                if len(array):
+                    parts.append((array, colour))
+        try:
+            rgba = create_3d.render_world(
+                parts, spec["width"], spec["height"],
+                sky=create_image.hex_colour(spec["sky"]),
+                ground=create_image.hex_colour(spec["ground"]),
+                sun_angle=spec["sun"], sun_azimuth=spec["azimuth"],
+                yaw=spec["yaw"], pitch=spec["pitch"], distance=260.0,
+                target=(0.0, 0.0, 12.0), fog=0.30,
+                ground_on=spec["ground_on"])
+        except Exception as exc:
+            QMessageBox.critical(self, "World Builder",
+                                 f"The picture was not made:\n{exc}")
+            return
+        self._new_picture_tab(rgba, spec["style"] + " World")
+        self.status_label.setText(
+            f"{spec['style']} world picture made. Save it with File > "
+            "Export As.")
+
+    def open_music_studio(self):
+        """Open the studio, then the mix opens in a sound tab."""
+        audio_editor = getattr(self, "audio_editor", None)
+        if audio_editor is not None:
+            # One sound at a time: the old sound tab must not play under the
+            # Music Studio preview.
+            audio_editor.stop()
+        dialog = create_audio.MusicStudioDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        sound = getattr(dialog, "sound", None)
+        if sound is None:
+            return
+        editor = self._open_audio_editor(label="Music Studio sample")
+        if editor is None:
+            return
+        editor.load_data(sound, dialog.rate, None, "Music Studio sample")
+        self._doc_name = "Music Studio sample"
+        self.docs[self.current_doc].doc_name = self._doc_name
+        self._sync_tab_name()
+        self.status_label.setText(
+            "Music Studio sample in a sound tab. Cut it, add effects, or save "
+            "it as a WAV or MP3.")
+
+    def open_audio_session(self):
+        """Open the tracks-and-clips session, then the mix in a sound tab."""
+        dialog = audio_dialogs.SessionDialog(self, loader=read_any_audio)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        if getattr(dialog, "sound", None) is None:
+            return
+        editor = self._open_audio_editor(label="Audio session")
+        if editor is None:
+            return
+        editor.load_data(dialog.sound, dialog.rate, None, "Audio session")
+        self._doc_name = "Audio session"
+        self.docs[self.current_doc].doc_name = self._doc_name
+        self._sync_tab_name()
+        self.status_label.setText(
+            "The mix of the session is in a sound tab. The project file keeps "
+            "the tracks and the clips.")
+
+    def open_template_studio(self):
+        dialog = TemplateStudioDialog(self._brand_for_studio(), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        width, height = spec["width"], spec["height"]
+        self.add_tab()
+        self._make_new_document(width, height)
+        try:
+            build_template_picture(self.engine, width, height, spec)
+        except Exception as exc:
+            QMessageBox.critical(self, "Template Studio",
+                                 f"The template was not made:\n{exc}")
+            return
+        self._doc_name = spec.get("title") or spec["style"]
+        self._dirty = True
+        self._sync_controls()
+        self.refresh_layer_list()
+        self.after_selection_change()
+        self.update_preview()
+        self.canvas.fit_to_window()
+        self.docs[self.current_doc] = self._capture_doc()
+        self._sync_tab_name()
+        self._update_title()
+        self.status_label.setText(
+            f"{spec['style']} template, {width} x {height}. The text layers stay editable.")
+
+    def export_social_pack(self):
+        """Write the picture in 16:9, 9:16, 1:1 and thumbnail sizes."""
+        if not self.engine.layers or not self.engine.canvas_size:
+            self.status_label.setText("Open a picture or a template first.")
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, "Where to put the social pack", data_subfolder("exports"))
+        if not folder:
+            return
+        base_name, ok = QInputDialog.getText(
+            self, "Social Pack", "Base file name:",
+            QLineEdit.EchoMode.Normal,
+            os.path.splitext(self._doc_name or "post")[0] or "post")
+        if not ok:
+            return
+        base_name = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name.strip() or "post")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            rgba = self.engine.render_rgba(preview_scale=1.0)
+            if rgba is None:
+                raise RuntimeError("The picture is empty.")
+            rgba = np.asarray(rgba, np.uint8)
+            flat = rgba[:, :, :3].astype(np.float32) / 255.0
+            alpha = rgba[:, :, 3:4].astype(np.float32) / 255.0
+            base = np.clip((flat * alpha + (1.0 - alpha)) * 255.0,
+                           0, 255).astype(np.uint8)
+            written = []
+            brand = self._brand_for_studio()
+            for label, width, height in SOCIAL_SIZES:
+                picture = fit_frame_cover(base, width, height)
+                if label == "thumbnail":
+                    title = os.path.splitext(self._doc_name or "")[0]
+                    if title:
+                        picture = draw_text_block(picture, title, "lower",
+                                                  brand.get("accent"),
+                                                  brand.get("font"), 1.0)
+                    picture = draw_text_block(picture, brand.get("handle", ""),
+                                              "caption", brand.get("accent"),
+                                              brand.get("font"), 0.4)
+                out = os.path.join(folder, f"{base_name}_{label}.jpg")
+                Image.fromarray(picture).save(out, quality=93, optimize=True)
+                written.append(out)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Export Social Pack",
+                                 f"The pack was not written:\n{exc}")
+            return
+        QApplication.restoreOverrideCursor()
+        QMessageBox.information(
+            self, "Export Social Pack",
+            "Wrote:\n" + "\n".join(os.path.basename(p) for p in written) +
+            "\n\nIn " + folder)
+        self.status_label.setText("Social pack written: 16:9, 9:16, 1:1 and thumbnail.")
+
+    def versions_folder(self):
+        return data_subfolder("versions")
+
+    def _snapshot_version(self, path):
+        """Keep a copy of a saved project, so an older state can come back."""
+        try:
+            folder = self.versions_folder()
+            os.makedirs(folder, exist_ok=True)
+            stem = os.path.splitext(os.path.basename(path))[0]
+            ext = os.path.splitext(path)[1].lower() or ".omp"
+            stamp = (time.strftime("%Y%m%d-%H%M%S") +
+                     f"-{time.time_ns() % 1000000:06d}")
+            target = os.path.join(folder, f"{stem}__{stamp}{ext}")
+            shutil.copy2(path, target)
+            copies = sorted(
+                [item for item in (glob.glob(os.path.join(folder, "*.omp")) +
+                                   glob.glob(os.path.join(folder, "*.omvp")))
+                 if os.path.basename(item).startswith(stem + "__")],
+                key=os.path.getmtime, reverse=True)
+            for old in copies[40:]:
+                try:
+                    os.remove(old)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def list_project_versions(self):
+        folder = self.versions_folder()
+        found = []
+        try:
+            for path in (glob.glob(os.path.join(folder, "*.omp")) +
+                         glob.glob(os.path.join(folder, "*.omvp"))):
+                try:
+                    found.append((path, os.path.getmtime(path), os.path.getsize(path)))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        found.sort(key=lambda row: row[1], reverse=True)
+        return found[:60]
+
+    def restore_project_version(self, path):
+        if getattr(self, "_dirty", False) and not self._ask_unsaved(
+                [self._doc_name or "Untitled"], "Restore Version", "this project"):
+            return
+        name = os.path.basename(path).split("__")[0]
+        if os.path.splitext(path)[1].lower() == ".omvp":
+            try:
+                project = VideoProject.load(path)
+                project.title = name or project.title
+                self._open_video_editor(project=project)
+            except Exception as exc:
+                QMessageBox.critical(self, "Restore Version",
+                                     f"Could not open this copy:\n{exc}")
+                return
+        else:
+            self._load_project_file(path, doc_name=name, set_current=False)
+        self.status_label.setText(f"Restored the version from {os.path.basename(path)}.")
+
+    def open_version_history(self):
+        VersionHistoryDialog(self, self).exec()
+
+    def run_plugin(self, path):
+        """Load one Python plugin and call its run(studio) function."""
+        try:
+            import importlib.util
+            name = "omnipixel_plugin_" + re.sub(r"\W+", "_",
+                                                os.path.splitext(os.path.basename(path))[0])
+            spec = importlib.util.spec_from_file_location(name, path)
+            if spec is None or spec.loader is None:
+                return False, "This file cannot be loaded as a plugin."
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            runner = getattr(module, "run", None) or getattr(module, "main", None)
+            if not callable(runner):
+                return False, "The plugin has no run(studio) function."
+            result = runner(self)
+            return True, str(result or "The plugin ran.")
+        except Exception:
+            return False, traceback.format_exc(limit=3)
+
+    def open_plugins(self):
+        PluginManagerDialog(self, self).exec()
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        paths = [url.toLocalFile() for url in event.mimeData().urls()
+                 if url.isLocalFile() and os.path.isfile(url.toLocalFile())]
+        if not paths:
+            super().dropEvent(event)
+            return
+        for path in paths[:8]:
+            self._open_media_path(path)
+        event.acceptProposedAction()
+        self.status_label.setText(f"Opened {min(8, len(paths))} dropped file(s).")
+
+    def _set_video_menus(self, on):
+        """Show the video menu on a video tab, and put the image menus away."""
+        menu = getattr(self, "m_video", None)
+        if menu is not None:
+            menu.menuAction().setVisible(bool(on))
+        picker = getattr(self, "_mode_action", None)
+        if picker is not None:
+            picker.setVisible(bool(on))
+        picker_line = getattr(self, "_mode_sep", None)
+        if picker_line is not None:
+            picker_line.setVisible(bool(on))
+        audio = getattr(self, "m_audio", None)
+        if audio is not None and on:
+            audio.menuAction().setVisible(False)
+        if not on:
+            return
+        self._apply_kind_menus("video")
+
     def open_audio_editor(self):
         """Open an empty audio editor in a new tab."""
         return self._open_audio_editor()
@@ -24925,14 +41201,272 @@ class OmniPixelApp(QMainWindow):
             return None
         return self._open_audio_editor(path)
 
-    def _open_audio_editor(self, path=None):
+    def _linked_audio_doc_index(self, video_path):
+        """The index of the sound tab that is linked to a video, or -1."""
+        try:
+            wanted = os.path.abspath(str(video_path)).lower()
+        except Exception:
+            return -1
+        for index, doc in enumerate(self.docs):
+            if getattr(doc, "kind", "image") != "audio":
+                continue
+            state = getattr(doc, "audio", None) or {}
+            linked = str(state.get("linked_video", "") or "")
+            if (not linked and index == getattr(self, "current_doc", -1)
+                    and hasattr(self, "audio_editor")):
+                # The open tab keeps its state in the editor, not in the doc.
+                linked = str(getattr(self.audio_editor, "linked_video", "") or "")
+            if not linked:
+                continue
+            try:
+                if os.path.abspath(linked).lower() == wanted:
+                    return index
+            except Exception:
+                continue
+        return -1
+
+    def _linked_sound_file(self, video_path):
+        """The edited WAV of a video, when it is there and not older than the video."""
+        path = linked_sound_path(video_path)
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) < 1000:
+                return ""
+            if (os.path.isfile(str(video_path))
+                    and os.path.getmtime(path) < os.path.getmtime(str(video_path))):
+                return ""
+        except OSError:
+            return ""
+        return path
+
+    def _attach_video_sound(self, video_path):
+        """Put the sound of a video on its audio row, with no tab needed.
+
+        A linked sound tab wins. Next comes the linked WAV from before, since
+        it can hold edits. With neither, the sound comes out of the video file.
+        Returns the WAV path, or "" when the video has no sound.
+        """
+        video_path = str(video_path or "")
+        if not video_path:
+            return ""
+        try:
+            pushed = self._link_audio_row_for(video_path)
+        except Exception:
+            pushed = ""
+        if pushed:
+            return pushed
+        sound = self._linked_sound_file(video_path)
+        if not sound and os.path.isfile(video_path):
+            sound = extract_video_sound(video_path)
+        if not sound:
+            return ""
+        try:
+            if sound.lower().endswith(".wav"):
+                data, rate = _read_wav(sound)
+            else:
+                data, rate = read_any_audio(sound)
+        except Exception:
+            return ""
+        if data is None or not len(data):
+            return ""
+        return self._push_linked_sound(video_path, data, rate,
+                                       os.path.basename(video_path))
+
+    def _open_new_video_sound_tabs(self, videos):
+        """Open the linked sound tab of each new video."""
+        for path in videos or []:
+            self.open_video_sound_tab(path)
+
+    def open_video_sound_tab(self, video_path):
+        """Open the sound of a video in a tab, or show the one already linked."""
+        video_path = str(video_path or "")
+        if not video_path:
+            return None
+        existing = self._linked_audio_doc_index(video_path)
+        if existing >= 0:
+            self.tab_bar.setCurrentIndex(existing)
+            self.status_label.setText(
+                f"{os.path.basename(video_path)}: the linked sound tab is open.")
+            self._link_audio_row_for(video_path)
+            return self.audio_editor
+        sound = self._linked_sound_file(video_path)
+        if not sound and os.path.isfile(video_path):
+            sound = extract_video_sound(video_path)
+        if not sound:
+            self.status_label.setText(
+                "This video has no sound to open, or the ffmpeg program is missing.")
+            return None
+        name = "%s (sound)" % os.path.basename(video_path)
+        editor = self._open_audio_editor(sound, label=name, linked_video=video_path)
+        self._link_audio_row_for(video_path)
+        return editor
+
+    def _push_linked_sound(self, video_path, data, rate, name=""):
+        """Write the edited sound of a video and show it on its audio row."""
+        video_path = str(video_path or "")
+        if not video_path or data is None or not len(data):
+            return ""
+        path = linked_sound_path(video_path)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            write_wav(path, data, rate)
+        except Exception:
+            return ""
+        base = os.path.basename(video_path) or "Sound"
+        label = (str(name or base).strip() or base)
+        seconds = len(data) / float(max(1, int(rate)))
+        # An open video tab keeps its project in the workspace, not in the doc.
+        if (getattr(self, "_doc_kind", "") == "video"
+                and hasattr(self, "video_workspace")
+                and self.video_workspace.project is not None):
+            try:
+                self.docs[self.current_doc].video_project = self.video_workspace.project
+            except Exception:
+                pass
+        for doc in list(getattr(self, "docs", []) or []):
+            project = getattr(doc, "video_project", None)
+            if getattr(doc, "kind", "") != "video" or project is None:
+                continue
+            clip = next((item for item in list(project.clips) + list(project.overlays)
+                         if same_media_path(item.path, video_path)), None)
+            if clip is None:
+                continue
+            item = next((row for row in project.audio_clips
+                         if same_media_path(row.get("linked_video"), video_path)),
+                        None)
+            # The row stays under its clip, so a moved clip keeps its sound.
+            start = clip.start / float(max(1e-6, project.fps))
+            if item is None:
+                item = project.add_audio_clip(path, row=1, start=start,
+                                              end=start + seconds, volume=100)
+                if item is None:
+                    continue
+                item["linked_video"] = video_path
+            item["start"] = start
+            item["path"] = path
+            item["label"] = label + " (linked)"
+            item["end"] = start + seconds
+            project.touch()
+            if doc is self.docs[self.current_doc]:
+                self._dirty = True
+                if hasattr(self, "video_workspace"):
+                    self.video_workspace.refresh()
+        return path
+
+    def _linked_audio_state(self, video_path):
+        """The stored sound of the tab that is linked to a video, or None."""
+        index = self._linked_audio_doc_index(video_path)
+        if index < 0:
+            return None
+        if index == getattr(self, "current_doc", -1) and hasattr(self, "audio_editor"):
+            try:
+                state = self.audio_editor.snapshot()
+            except Exception:
+                state = None
+            if isinstance(state, dict) and (state.get("sound") is not None
+                                            or state.get("data") is not None):
+                return state
+        state = getattr(self.docs[index], "audio", None)
+        return state if isinstance(state, dict) else None
+
+    def _link_audio_row_for(self, video_path):
+        """Put the sound of a linked tab on the audio row of its video."""
+        state = self._linked_audio_state(video_path)
+        if not state:
+            return ""
+        sound = state.get("sound")
+        if sound is None:
+            sound = state.get("data")
+        if sound is None:
+            return ""
+        try:
+            rate = int(state.get("rate") or 44100)
+        except (TypeError, ValueError):
+            rate = 44100
+        return self._push_linked_sound(video_path, sound, rate,
+                                       state.get("name") or "")
+
+    def _apply_linked_gain(self, video_path, gain_db):
+        """Change the level of a linked sound in its own sound editor."""
+        if self._linked_audio_doc_index(video_path) < 0:
+            return False
+        index = self._linked_audio_doc_index(video_path)
+        if index == getattr(self, "current_doc", -1) and hasattr(self, "audio_editor"):
+            return bool(self.audio_editor.apply_gain_db(gain_db))
+        state = getattr(self.docs[index], "audio", None)
+        if not isinstance(state, dict) or state.get("data") is None:
+            return False
+        factor = 10.0 ** (float(gain_db) / 20.0)
+        tracks = state.get("tracks") or []
+        if len(tracks) > 1:
+            for track in tracks:
+                if track.get("data") is not None:
+                    track["data"] = np.clip(
+                        np.asarray(track["data"], np.float32) * factor,
+                        -1.0, 1.0).astype(np.float32)
+            sound = mix_audio_tracks(tracks)
+            if sound is None:
+                return False
+            state["sound"] = sound
+            self._push_linked_sound(video_path, sound,
+                                    int(state.get("rate") or 44100),
+                                    state.get("name") or "")
+            return True
+        state["data"] = np.clip(np.asarray(state["data"], np.float32) * factor,
+                                -1.0, 1.0).astype(np.float32)
+        self._push_linked_sound(video_path, state["data"],
+                                int(state.get("rate") or 44100),
+                                state.get("name") or "")
+        return True
+
+    def _set_linked_level(self, item, percent):
+        """Turn a linked sound down or up, so both windows show the change."""
+        video_path = str((item or {}).get("linked_video") or "")
+        percent = max(0, min(100, int(percent)))
+        gain = float(20.0 * np.log10(max(0.01, percent / 100.0)))
+        if not self._apply_linked_gain(video_path, gain):
+            return False
+        item["volume"] = 100
+        self.status_label.setText(
+            f"The linked sound is now at {percent} %. The row stays at 100 % so the "
+            f"sound is not turned down twice.")
+        return True
+
+    def ask_linked_audio_tab(self, video_path):
+        """Ask, or follow the saved answer, about a sound tab for a video."""
+        if not video_path:
+            return None
+        choice = linked_audio_choice()
+        if choice == "always":
+            return self.open_video_sound_tab(video_path)
+        if choice == "never":
+            return None
+        box = QMessageBox(self)
+        box.setWindowTitle("Sound of the video")
+        box.setText("Open the sound of " + os.path.basename(str(video_path))
+                    + " in a tab next to the video?")
+        box.setInformativeText("The sound tab holds the audio of this file, and it "
+                               "stays linked to the video file.")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes |
+                               QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        remember = QCheckBox("Remember this answer")
+        box.setCheckBox(remember)
+        answer = box.exec()
+        want = answer == QMessageBox.StandardButton.Yes
+        if remember.isChecked():
+            set_linked_audio_choice("always" if want else "never")
+        if not want:
+            return None
+        return self.open_video_sound_tab(video_path)
+
+    def _open_audio_editor(self, path=None, label=None, linked_video=None):
         """Open the audio editor with a sound, or an empty one."""
         if getattr(self, "tab_bar", None) is None or not self.docs:
             return None
         data = rate = None
         if path:
             try:
-                data, rate = read_audio_file(path)
+                data, rate = read_any_audio(path)
             except Exception as exc:
                 QMessageBox.critical(self, "Open Sound",
                                      f"Could not read this sound file:\n{exc}")
@@ -24943,7 +41477,8 @@ class OmniPixelApp(QMainWindow):
         doc.audio = None
         count = sum(1 for d in self.docs
                     if getattr(d, "kind", "image") == "audio") + 1
-        doc.doc_name = os.path.basename(path) if path else f"Audio {count}"
+        doc.doc_name = (label or (os.path.basename(path) if path
+                                  else f"Audio {count}"))
         self.docs.append(doc)
         index = len(self.docs) - 1
         self.tab_bar.blockSignals(True)
@@ -24951,10 +41486,14 @@ class OmniPixelApp(QMainWindow):
         self.tab_bar.blockSignals(False)
         self.tab_bar.setCurrentIndex(index)
         self.tab_bar.setTabText(index, doc.title())
+        if path:
+            self._remember_media(path)
         if data is not None:
-            self.audio_editor.load_data(data, rate, path, doc.doc_name)
+            self.audio_editor.load_data(data, rate, path, doc.doc_name,
+                                        linked_video=linked_video or "")
         else:
             self.audio_editor.clear_all()
+        self.audio_editor.refresh_output_devices()
         self.status_label.setText(
             "Audio editor. Open a sound on the left, drag on the wave to select, "
             "then use the effects on the right.")
@@ -25026,6 +41565,7 @@ class OmniPixelApp(QMainWindow):
         if editor is not None:
             editor.fit_view()
         self._add_recent(path)
+        self._remember_media(path)
         self.status_label.setText(
             f"Opened {os.path.basename(path)} with {len(tris)} triangles in the 3D editor."
             + note)
@@ -25104,11 +41644,28 @@ class OmniPixelApp(QMainWindow):
         if index == self.current_doc:
             self.docs[index] = self._capture_doc()
         doc = self.docs[index]
+        rec = getattr(getattr(self, "video_workspace", None), "_recording", None)
+        if rec is not None and (getattr(doc, "video_project", None) is rec.get("project")
+                                or (getattr(doc, "kind", "image") == "video"
+                                    and getattr(self.video_workspace, "project", None)
+                                    is rec.get("project"))):
+            QMessageBox.information(
+                self, "Recording",
+                "A recording is still running. Stop it with the red Stop bar, "
+                "then close this tab.")
+            return
         if doc.dirty and not self._ask_unsaved([doc.doc_name or "Untitled"],
                                                "Close Project", "this project"):
             return
         if getattr(doc, "kind", "image") == "audio" and index == self.current_doc:
             self.audio_editor.stop()
+        if getattr(doc, "kind", "image") == "video" and index == self.current_doc:
+            self.video_workspace.stop_play()
+        if getattr(doc, "video_project", None) is not None:
+            try:
+                doc.video_project.close()
+            except Exception:
+                pass
         if doc.video is not None:
             doc.video.close()
         if doc.anim is not None:
@@ -25216,6 +41773,7 @@ class OmniPixelApp(QMainWindow):
                 self.update_preview()
                 self.canvas.fit_to_window()
                 self._add_recent(path)
+                self._remember_media(path)
             except Exception as e:
                 QMessageBox.critical(self, "Load Error", f"Could not open file:\n{e}")
 
@@ -25230,6 +41788,7 @@ class OmniPixelApp(QMainWindow):
                 self.engine.add_image_layer(path)
                 self.refresh_layer_list()
                 self.update_preview()
+                self._remember_media(path)
             except Exception as e:
                 QMessageBox.critical(self, "Layer Error", f"Could not add layer:\n{e}")
 
@@ -25237,9 +41796,14 @@ class OmniPixelApp(QMainWindow):
         if getattr(self, "_doc_kind", "image") == "audio":
             self.audio_editor.save_as()
             return
+        if getattr(self, "_doc_kind", "image") == "video":
+            self.video_workspace.save_project()
+            return
         if not self.engine.layers:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Project", "omnipixel_project.omp",
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Project",
+            os.path.join(data_subfolder("projects"), "omnipixel_project.omp"),
                                               "OmniPixel Project (*.omp)")
         if not path:
             return
@@ -25258,6 +41822,9 @@ class OmniPixelApp(QMainWindow):
             self._sync_tab_name()
             self._update_title()
             self._add_recent(path)
+            self.current_project_path = path
+            self._remember_media(path)
+            self._snapshot_version(path)
             QMessageBox.information(self, "Project Saved", f"Project saved to:\n{path}")
         except Exception as e:
             QMessageBox.critical(self, "Save Error", f"Could not save project:\n{e}")
@@ -25269,7 +41836,7 @@ class OmniPixelApp(QMainWindow):
             return
         self._load_project_file(path)
 
-    def _load_project_file(self, path, quiet=False, doc_name=None):
+    def _load_project_file(self, path, quiet=False, doc_name=None, set_current=True):
         try:
             self.engine.load_project(path)
             self.timeline = (AnimationTimeline.from_dict(self.engine.last_timeline)
@@ -25291,6 +41858,9 @@ class OmniPixelApp(QMainWindow):
             self.after_selection_change()
             self.update_preview()
             self.canvas.fit_to_window()
+            if set_current:
+                self.current_project_path = path
+                self._remember_media(path)
             if not quiet:
                 self._add_recent(path)
                 self.status_label.setText(f"Opened {os.path.basename(path)}")
@@ -25322,19 +41892,8 @@ class OmniPixelApp(QMainWindow):
         self._preview_timer.start(max(0, int(delay)))
 
     def _layer_fingerprint(self):
-        """Cheap summary of every layer. Tells if the picture itself changed."""
-        parts = []
-        for layer in self.engine.layers:
-            parts.append((id(layer.rgba), layer.visible, round(layer.opacity, 3),
-                          layer.blend_mode, bool(layer.clipped), layer.group,
-                          _small_signature(layer.rgba), _small_signature(layer.mask),
-                          getattr(layer, "_paint_version", 0),
-                          bool(layer_has_effects(layer)),
-                          json.dumps(layer.adjust, sort_keys=True) if layer.adjust else ""))
-        for g in self.engine.groups:
-            parts.append(("group", g.get("name"), bool(g.get("visible", True)),
-                          round(float(g.get("opacity", 1.0)), 3), g.get("blend")))
-        return tuple(parts)
+        """Exact summary of every layer. Tells if the picture itself changed."""
+        return self.engine.layer_key()
 
     def _run_preview_job(self):
         if not self.engine.layers or not hasattr(self, "canvas"):
@@ -25350,6 +41909,7 @@ class OmniPixelApp(QMainWindow):
             snap["alpha"] = cached[3] if len(cached) > 3 else None
         self._preview_fingerprint = finger
         self._preview_job_scale = scale
+        snap["source_id"] = id(self.engine)
         self._pending_preview = snap
         self._start_preview_job()
 
@@ -25361,13 +41921,17 @@ class OmniPixelApp(QMainWindow):
         snap = self._pending_preview
         self._pending_preview = None
         want_before = bool(getattr(self.canvas, "split_mode", False))
+        box = getattr(self, "_preview_engine_box", {"engine": None})
 
         def job():
-            prev = build_preview_engine(snap)
+            # Keep the same small engine between jobs: its tile cache stays warm.
+            prev = sync_preview_engine(box.get("engine"), snap)
+            box["engine"] = prev
             if snap.get("composite") is not None:
                 key = (round(1.0, 6), prev.layer_key())
-                prev._cached_composite = (key, snap["composite"])
-                prev._cached_alpha = (key, snap.get("alpha"))
+                if prev._cached_composite is None or prev._cached_composite[0] != key:
+                    prev._cached_composite = (key, snap["composite"])
+                    prev._cached_alpha = (key, snap.get("alpha"))
             after = prev.render(1.0)
             before = prev.render_unadjusted(1.0) if want_before else None
             comp = getattr(prev, "_cached_composite", None)
@@ -25379,17 +41943,29 @@ class OmniPixelApp(QMainWindow):
                     straight_rgba(after, alpha), None if comp is None else comp[1], alpha)
 
         self._preview_thread = PreviewWorker(job, self)
+        # Keep the job's own key: a newer request can change the live values
+        # while this job runs, and the result must stay with its own key.
+        self._preview_thread.job_fingerprint = self._preview_fingerprint
+        self._preview_thread.job_scale = self._preview_job_scale
         self._preview_thread.done.connect(self._on_preview_done)
         self._preview_thread.start()
 
     def _on_preview_done(self, before, after, comp, alpha, ok):
+        thread = self._preview_thread
+        fingerprint = getattr(thread, "job_fingerprint", self._preview_fingerprint)
+        scale = getattr(thread, "job_scale", self._preview_job_scale)
         if ok and after is not None and hasattr(self, "canvas"):
             if comp is not None:
-                self._preview_composite = (self._preview_fingerprint,
-                                           self._preview_job_scale, comp, alpha)
+                self._preview_composite = (fingerprint, scale, comp, alpha)
             if before is not None:
                 self.canvas.before_pixmap = self._numpy_to_pixmap(before)
             self.canvas.set_after_pixmap(self._numpy_to_pixmap(after))
+        elif not ok:
+            omp_support.log_error("The preview could not be drawn (see the log above).")
+            label = getattr(self, "status_label", None)
+            if label is not None:
+                label.setText("The preview could not be drawn. "
+                              "The error is in the app log.")
         self._start_preview_job()
 
     def render_preview_now(self):
@@ -25427,10 +42003,32 @@ class OmniPixelApp(QMainWindow):
             # The user chose to lose the work, so do not bring it back later.
             self._clear_autosave()
         self._close_video()
+        workspace = getattr(self, "video_workspace", None)
+        if workspace is not None:
+            try:
+                workspace.stop_play()
+            except Exception:
+                pass
+            try:
+                workspace.shutdown_preview()
+            except Exception:
+                pass
+        auto = getattr(self, "_autosave_thread", None)
+        if auto is not None:
+            try:
+                if auto.isRunning():
+                    auto.wait(5000)
+                if auto.isRunning():
+                    # A QThread must not be destroyed while it still writes.
+                    _keep_thread_alive(auto)
+            except Exception:
+                pass
         t = getattr(self, "_preview_thread", None)
         if t is not None and t.isRunning():
             t.cancelled = True
             t.wait(3000)
+            if t.isRunning():
+                _keep_thread_alive(t)
         super().closeEvent(event)
 
     def export_image(self):
@@ -25446,13 +42044,13 @@ class OmniPixelApp(QMainWindow):
                 "PNG Lossless (*.png);;WebP (*.webp);;TIFF (*.tiff);;"
                 "JPEG (*.jpg);;PDF Document (*.pdf);;BMP (*.bmp);;ICO Icon (*.ico)"
             )
-            start = "omnipixel_export.png"
+            start = os.path.join(data_subfolder("exports"), "omnipixel_export.png")
         else:
             filters = (
                 "JPEG (*.jpg);;PNG Lossless (*.png);;WebP (*.webp);;TIFF (*.tiff);;"
                 "PDF Document (*.pdf);;BMP (*.bmp);;ICO Icon (*.ico)"
             )
-            start = "omnipixel_export"
+            start = os.path.join(data_subfolder("exports"), "omnipixel_export")
         path, chosen = QFileDialog.getSaveFileName(self, "Universal Export", start, filters)
         if not path:
             return
@@ -25513,12 +42111,38 @@ class OmniPixelApp(QMainWindow):
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         self.performance = dlg.chosen()
-        GPU_COLOUR_ON["on"] = dlg.gpu_wanted()
         self._save_tool_layout()
         self.update_preview(0)
         self.status_label.setText(
             f"Speed: {PERFORMANCE_LABELS.get(self.performance, 'Balanced')}. "
             "The app keeps this choice.")
+
+    def open_hardware(self):
+        """Pick what makes the video files and what does the picture work."""
+        dlg = HardwareDialog(self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        dlg.apply()
+        self._save_tool_layout()
+        self.status_label.setText(hardware_summary() + " The app keeps this choice.")
+
+    def _run_first_hardware_test(self):
+        """A new install asks the graphics card once, then keeps the answer."""
+        if HARDWARE_RESULTS.get("tested") or not find_ffmpeg():
+            return
+        self.status_label.setText("Asking the graphics card once for this computer...")
+        QApplication.processEvents()
+        results = test_card_encoders()
+        self._save_tool_layout()
+        working = [label for name, label in VIDEO_GPU_CANDIDATES if results.get(name)]
+        if working:
+            self.status_label.setText(
+                f"Found {working[0]}. Video files use it. "
+                "Change this in View > Encoding and Rendering.")
+        else:
+            self.status_label.setText(
+                "No graphics card answered for video files, so the CPU does it. "
+                "View > Encoding and Rendering has the details.")
 
     def layer_style(self):
         layer = self.engine.active_layer()
@@ -25539,7 +42163,9 @@ class OmniPixelApp(QMainWindow):
         if not self.engine.layers:
             return
         path, _ = QFileDialog.getSaveFileName(self, "Export Layers as PSD",
-                                              "omnipixel_layers.psd", "Photoshop PSD (*.psd)")
+                                              os.path.join(data_subfolder("exports"),
+                                                           "omnipixel_layers.psd"),
+                                              "Photoshop PSD (*.psd)")
         if not path:
             return
         if not path.lower().endswith(".psd"):
@@ -25554,7 +42180,9 @@ class OmniPixelApp(QMainWindow):
     def export_normal_map(self):
         if not self.engine.layers:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Save 3D Normal Map", "normal_map.png",
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save 3D Normal Map",
+            os.path.join(data_subfolder("exports"), "normal_map.png"),
                                               "PNG (*.png)")
         if path:
             rendered = self.engine.render(preview_scale=1.0).astype(np.float32) / 255.0
@@ -25572,7 +42200,9 @@ class OmniPixelApp(QMainWindow):
         if not self.engine.layers:
             return
         path, _ = QFileDialog.getSaveFileName(self, "Save Height / Depth Map",
-                                              "height_map.png", "PNG (*.png)")
+                                              os.path.join(data_subfolder("exports"),
+                                                           "height_map.png"),
+                                              "PNG (*.png)")
         if path:
             rendered = self.engine.render(preview_scale=1.0).astype(np.float32) / 255.0
             gray = cv2.cvtColor(rendered, cv2.COLOR_RGB2GRAY)
@@ -25592,6 +42222,10 @@ class OmniPixelApp(QMainWindow):
 
     def _show_help(self):
         HelpGuideDialog(self).exec()
+
+    def open_tool_search(self):
+        """Search and run any menu, toolbar or panel command."""
+        ToolSearchDialog(self).exec()
 
     def check_for_updates(self, manual=True):
         """Ask GitHub for the newest release. The window never waits for it."""
@@ -25738,13 +42372,20 @@ def run_selfcheck(out_path):
 
 
 def main():
+    old_crash_log = send_old_native_crash_log()
+    migrate_home_files()
+    clean_old_copies()
     if "--selfcheck" in sys.argv:
         index = sys.argv.index("--selfcheck")
-        target = sys.argv[index + 1] if len(sys.argv) > index + 1 else "selfcheck.json"
+        target = (sys.argv[index + 1] if len(sys.argv) > index + 1
+                  else os.path.join(data_subfolder("reports"), "selfcheck.json"))
         sys.exit(0 if run_selfcheck(target) else 2)
+    start_native_crash_log()
     app = QApplication(sys.argv)
     window = OmniPixelApp()
-    window.show()
+    window.open_full_screen()
+    if old_crash_log:
+        QTimer.singleShot(600, lambda path=old_crash_log: show_crash_message(path))
     if window.auto_update and not os.environ.get("OMNIPIXEL_NO_UPDATE"):
         QTimer.singleShot(6000, lambda: window.check_for_updates(False))
     if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
