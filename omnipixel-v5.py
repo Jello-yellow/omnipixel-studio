@@ -24695,11 +24695,14 @@ def run_selfcheck(out_path):
         result["stage"] = "done"
     except Exception as exc:
         result["error"] = "%s: %s" % (type(exc).__name__, exc)
-    wanted = ["&File", "&Edit", "&View", "&Tools", "&Macro", "&Sketch",
+    wanted = ["&File", "&Edit", "&View", "&Mode", "&Macro", "&Sketch",
               "&Part Design", "&Windows", "&Help"]
+    brand = [name for name in result["menus"]
+             if name in ("&Brand Kit: On", "&Brand Kit: Off")]
     image_menus = result.get("image_menus") or []
     result["ok"] = (result.get("error") is None
-                    and result["menus"] == wanted
+                    and result["menus"] == wanted + brand
+                    and len(brand) == 1
                     and "&Image" in image_menus
                     and "&Sketch" not in image_menus
                     and "&Part Design" not in image_menus

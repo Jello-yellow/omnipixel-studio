@@ -17,6 +17,30 @@ param([string]$FreeCAD = "", [switch]$Torch)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
+# --- keep the split modules in the spec files --------------------------------
+# PyInstaller writes new .spec files on every build. Put these names back when
+# a build leaves any of them out.
+$splitHiddenImports = @("omp_engine", "omp_tab_3d", "omp_tab_audio",
+                        "omp_tab_video", "omp_app", "omp_core.runtime")
+
+function Repair-SpecHiddenImports([string]$SpecPath) {
+    if (-not (Test-Path $SpecPath)) { return }
+    $text = Get-Content -Raw $SpecPath
+    $missing = @()
+    $quoteChars = '[''"]'
+    foreach ($name in $splitHiddenImports) {
+        if ($text -notmatch ($quoteChars + [regex]::Escape($name) + $quoteChars)) {
+            $missing += "'" + $name + "'"
+        }
+    }
+    if ($missing.Count -eq 0) { return }
+    $line = "hiddenimports += [" + ($missing -join ", ") + "]"
+    $pattern = [regex]'(?s)(hiddenimports\s*=\s*\[[^\]]*\])'
+    $text = $pattern.Replace($text, "`$1`r`n$line", 1)
+    Set-Content -Path $SpecPath -Value $text -NoNewline
+    Write-Host "Added hidden imports back to $SpecPath."
+}
+
 if (-not (Test-Path "omnipixel.ico")) {
     python make_icon.py
 }
@@ -148,6 +172,7 @@ python -m PyInstaller --noconfirm --onedir --windowed `
     --add-data "assets/omp_blend.onnx;assets" `
     @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the folder build." }
+Repair-SpecHiddenImports (Join-Path $PSScriptRoot "OmniPixelStudio.spec")
 
 Write-Host "Copying the source next to the app..."
 $sourceFolder = Join-Path $PSScriptRoot "dist\OmniPixelStudio\source"
@@ -217,6 +242,7 @@ python -m PyInstaller --noconfirm --onefile --windowed `
     --add-data "assets/omp_blend.onnx;assets" `
     @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the one-file build." }
+Repair-SpecHiddenImports (Join-Path $PSScriptRoot "OmniPixelStudioOneFile.spec")
 
 Write-Host "The one-file exe has no freecad folder beside it, so Exact Solid there needs an installed FreeCAD."
 

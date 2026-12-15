@@ -779,23 +779,22 @@ handle.
 
 ## Download for Windows
 
-Get a file from the last published build, v1.3.0. A 1.5.0 build from this
-source follows the same steps.
+Get a file from the latest build, v1.5.0.
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.3.0
+https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.5.0
 
 The builds carry the FreeCAD engine, so the files are large. The folder build
-is about 2.9 GB on disk.
+is about 3.0 GB on disk.
 
 | File | Size | Use it for |
 | --- | --- | --- |
-| `OmniPixelStudio-Setup-1.3.0.exe` | 629 MB | The installer. It holds the FreeCAD engine. |
-| `OmniPixelStudio-v1.3.0-win64.zip` | 1000 MB | The folder build, as a zip. |
-| `OmniPixelStudio.exe` | 349 MB | One file, no install. |
+| `OmniPixelStudio-Setup-1.5.0.exe` | 733 MB | The installer. It holds the FreeCAD engine. |
+| `OmniPixelStudio-v1.5.0-win64.zip` | 1123 MB | The folder build, as a zip. |
+| `OmniPixelStudio.exe` | 441 MB | One file, no install. |
 
 ### Easiest: the installer
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.3.0/OmniPixelStudio-Setup-1.3.0.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-Setup-1.5.0.exe
 
 1. Download the Setup file.
 2. Run it. It installs for your user account, so it needs no admin rights.
@@ -807,7 +806,7 @@ Keep about 3 GB free.
 
 ### One file, no install
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.3.0/OmniPixelStudio.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio.exe
 
 1. Download the single exe.
 2. Double-click it.
@@ -817,7 +816,7 @@ Solid** in this file needs FreeCAD installed on the PC.
 
 ### Folder build
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.3.0/OmniPixelStudio-v1.3.0-win64.zip
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-v1.5.0-win64.zip
 
 1. Unpack the zip.
 2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
@@ -886,6 +885,19 @@ pip install faster-whisper
 ```
 
 The card package is optional too. See [Graphics card](#graphics-card).
+
+The class code is split into its own modules:
+
+- `omp_engine.py`: the picture engine (`PhotoshopEngine`).
+- `omp_tab_3d.py`, `omp_tab_audio.py`, `omp_tab_video.py`: the 3D, audio and
+  video tab classes (`ObjectEditor3D`, `AudioEditor`, `VideoWorkspace`).
+- `omp_app.py`: the main window (`OmniPixelApp`).
+- `omp_core/runtime.py`: the bridge that shares the app names.
+
+`omnipixel-v5.py` loads these modules and keeps the old `omp.<name>` names.
+Each module can also be imported on its own. It loads `omnipixel-v5.py` once.
+If `omnipixel-v5.py` is not beside it, the import stops with a clear
+`RuntimeError` that names the missing file.
 
 ## Graphics card
 
@@ -977,15 +989,19 @@ builds and says so.
 
 The build also copies the app source to `dist\OmniPixelStudio\source\`, next to
 the exe. The installer puts it in `{app}\source`, so users can read and rebuild
-the program.
+the program. The copy holds the split modules too.
 
-With FreeCAD on Windows 11, the 1.2.1 build made:
+PyInstaller writes new `.spec` files on each build. The script puts the hidden
+imports of the split modules back into `OmniPixelStudio.spec` and
+`OmniPixelStudioOneFile.spec` when a build leaves any of them out.
+
+With FreeCAD on Windows 11, the 1.5.0 build made:
 
 | File | Size |
 | --- | --- |
-| `dist\OmniPixelStudio-Setup-1.2.1.exe` | 627 MB |
-| `dist\OmniPixelStudio\` (folder build with source and engine) | 2.9 GB |
-| `dist\OmniPixelStudioOneFile.exe` | 348 MB |
+| `dist\OmniPixelStudio-Setup-1.5.0.exe` | 733 MB |
+| `dist\OmniPixelStudio\` (folder build with source and engine) | 3.0 GB |
+| `dist\OmniPixelStudioOneFile.exe` | 441 MB |
 
 The one-file exe has no folder for the engine. **Exact Solid** in that file
 needs FreeCAD installed on the PC. The Setup and the folder build have the
@@ -1003,8 +1019,23 @@ dist\OmniPixelStudio\OmniPixelStudio.exe --selfcheck report.json
 
 Without a path, the report goes to `%USERPROFILE%\OmniPixel\reports\selfcheck.json`.
 
-A good report has nine menus from `&File` to `&Help` in FreeCAD's order,
-`"plane": "xz"`, the engine path beside the exe, and a volume in mm3.
+A good report has nine menus from `&File` to `&Help` in FreeCAD's order, then
+the Brand Kit menu (`&Brand Kit: On` or `&Brand Kit: Off`), `"plane": "xz"`,
+the engine path beside the exe, and a volume in mm3.
+
+To check the video export workers, run the export self check:
+
+```bash
+dist\OmniPixelStudio\OmniPixelStudio.exe --export-selfcheck report.json
+```
+
+It exports a large image-based video: 1280 x 720, 540 frames at 30 fps. The
+report holds the worker process numbers, the time, the output size and
+`"frozen": true` in a built exe. Without a path, the report goes to
+`%USERPROFILE%\OmniPixel\reports\export-selfcheck.json`.
+
+A good report has `"ok": true`, `"process_export_used": true`, and two or more
+different worker process numbers that differ from the app process number.
 
 ### Carry the FreeCAD engine
 
