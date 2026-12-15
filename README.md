@@ -1061,11 +1061,17 @@ More speed comes from these parts:
 - **Video.** Preview uses a low-size proxy copy of each big video clip, made
   once with ffmpeg. Save As pipes the frames straight into the final encoder in
   one pass. Long image-based exports render frames in worker processes when
-  the work is large enough to win.
+  the work is large enough to win. This works in source runs and in the built
+  exe: the built exe starts itself again with a small worker flag.
 - **Sound.** SoundFont notes are cached, tracks render in parallel, the
   compressor and limiter loops are vectorized, and resampled clips are kept.
 - **3D.** The slicer, texture baker and world renderer use NumPy vector math,
   and repeated FreeCAD jobs share one FreeCAD process.
+- **Split modules.** The picture engine (`omp_engine.py`), the 3D, audio and
+  video tab classes (`omp_tab_3d.py`, `omp_tab_audio.py`, `omp_tab_video.py`)
+  and the main window (`omp_app.py`) live in their own files.
+  `omnipixel-v5.py` keeps the shared names and imports the classes back under
+  the old `omp.<name>` names, so patches and old callers still work.
 - **Crash-safe files.** Project and config saves write a temp file and rename
   it. Autosave writes on a worker thread. Worker errors go to
   `%USERPROFILE%\OmniPixel\logs\app.log`.

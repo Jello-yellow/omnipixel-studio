@@ -138,8 +138,12 @@ python -m PyInstaller --noconfirm --onedir --windowed `
     --hidden-import omp_preview_cache --hidden-import omp_support `
     --hidden-import omp_video_proxy --hidden-import omp_freecad_pool `
     --hidden-import omp_video_worker `
+    --hidden-import omp_engine --hidden-import omp_tab_3d `
+    --hidden-import omp_tab_audio --hidden-import omp_tab_video `
+    --hidden-import omp_app `
     --hidden-import omp_core.formats --hidden-import omp_core.widgets `
     --hidden-import omp_core.model --hidden-import omp_core.lazy `
+    --hidden-import omp_core.runtime `
     --add-data "assets/omp_tone_colour.onnx;assets" `
     --add-data "assets/omp_blend.onnx;assets" `
     @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
@@ -154,6 +158,8 @@ foreach ($name in @("omnipixel-v5.py", "omp_create_image.py",
                     "omp_audio_dialogs.py", "omp_card.py", "omp_blend.py",
                     "omp_preview_cache.py", "omp_support.py",
                     "omp_video_proxy.py", "omp_video_worker.py",
+                    "omp_engine.py", "omp_tab_3d.py", "omp_tab_audio.py",
+                    "omp_tab_video.py", "omp_app.py",
                     "omp_freecad_pool.py", "README.md",
                     "build_exe.ps1", "OmniPixelStudio.iss", "requirements.txt",
                     "requirements-gpu.txt")) {
@@ -201,8 +207,12 @@ python -m PyInstaller --noconfirm --onefile --windowed `
     --hidden-import omp_preview_cache --hidden-import omp_support `
     --hidden-import omp_video_proxy --hidden-import omp_freecad_pool `
     --hidden-import omp_video_worker `
+    --hidden-import omp_engine --hidden-import omp_tab_3d `
+    --hidden-import omp_tab_audio --hidden-import omp_tab_video `
+    --hidden-import omp_app `
     --hidden-import omp_core.formats --hidden-import omp_core.widgets `
     --hidden-import omp_core.model --hidden-import omp_core.lazy `
+    --hidden-import omp_core.runtime `
     --add-data "assets/omp_tone_colour.onnx;assets" `
     --add-data "assets/omp_blend.onnx;assets" `
     @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
