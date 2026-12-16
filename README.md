@@ -24,18 +24,18 @@ them, and the layers and colour controls are on the right.*
 ## Contents
 
 1. [What is new in 1.5.0](#what-is-new-in-150)
-2. [Create: the studios](#create-the-studios)
-3. [The image editor](#the-image-editor)
-4. [The video studio](#the-video-studio)
-5. [The 3D tab](#the-3d-tab)
-6. [3D creation tools](#3d-creation-tools)
-7. [The audio editor](#the-audio-editor)
-8. [Music studio](#music-studio)
-9. [Sessions and publishing](#sessions-and-publishing)
-10. [Animation and keyframes](#animation-and-keyframes)
-11. [Templates, brand and social pack](#templates-brand-and-social-pack)
-12. [Media bin, versions and plugins](#media-bin-versions-and-plugins)
-13. [Download for Windows](#download-for-windows)
+2. [Download for Windows](#download-for-windows)
+3. [Create: the studios](#create-the-studios)
+4. [The image editor](#the-image-editor)
+5. [The video studio](#the-video-studio)
+6. [The 3D tab](#the-3d-tab)
+7. [3D creation tools](#3d-creation-tools)
+8. [The audio editor](#the-audio-editor)
+9. [Music studio](#music-studio)
+10. [Sessions and publishing](#sessions-and-publishing)
+11. [Animation and keyframes](#animation-and-keyframes)
+12. [Templates, brand and social pack](#templates-brand-and-social-pack)
+13. [Media bin, versions and plugins](#media-bin-versions-and-plugins)
 14. [Updates](#updates)
 15. [Community](#community)
 16. [Run from source](#run-from-source)
@@ -66,6 +66,53 @@ them, and the layers and colour controls are on the right.*
   at 1400 x 940 at most.
 
 The full notes are in [docs/release-1.5.0.md](docs/release-1.5.0.md).
+
+## Download for Windows
+
+Get a file from the latest build, v1.5.0.
+
+https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.5.0
+
+The builds carry the FreeCAD engine, so the files are large. The folder build
+is about 3.0 GB on disk.
+
+| File | Size | Use it for |
+| --- | --- | --- |
+| `OmniPixelStudio-Setup-1.5.0.exe` | 733 MB | The installer. It holds the FreeCAD engine. |
+| `OmniPixelStudio-v1.5.0-win64.zip` | 1123 MB | The folder build, as a zip. |
+| `OmniPixelStudio.exe` | 441 MB | One file, no install. |
+
+### Easiest: the installer
+
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-Setup-1.5.0.exe
+
+1. Download the Setup file.
+2. Run it. It installs for your user account, so it needs no admin rights.
+3. Start the app from the desktop shortcut or the Start menu.
+
+The installer adds an uninstaller to the Start menu. It holds the FreeCAD
+engine, so **Exact Solid** and **Open in FreeCAD** work with no other install.
+Keep about 3 GB free.
+
+### One file, no install
+
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio.exe
+
+1. Download the single exe.
+2. Double-click it.
+
+It unpacks itself at each start, so the window takes longer to show. **Exact
+Solid** in this file needs FreeCAD installed on the PC.
+
+### Folder build
+
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-v1.5.0-win64.zip
+
+1. Unpack the zip.
+2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
+
+Keep the `_internal` folder beside the exe. The app needs it. The `freecad`
+folder gives the 3D tab its **Exact Solid** and **Open in FreeCAD** buttons.
 
 ## Create: the studios
 
@@ -776,53 +823,6 @@ handle.
   The file needs a `run(studio)` or `main(studio)` function. **Make an
   Example** writes one to start from. This is not a VST3 or Photoshop plugin
   host.
-
-## Download for Windows
-
-Get a file from the latest build, v1.5.0.
-
-https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.5.0
-
-The builds carry the FreeCAD engine, so the files are large. The folder build
-is about 3.0 GB on disk.
-
-| File | Size | Use it for |
-| --- | --- | --- |
-| `OmniPixelStudio-Setup-1.5.0.exe` | 733 MB | The installer. It holds the FreeCAD engine. |
-| `OmniPixelStudio-v1.5.0-win64.zip` | 1123 MB | The folder build, as a zip. |
-| `OmniPixelStudio.exe` | 441 MB | One file, no install. |
-
-### Easiest: the installer
-
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-Setup-1.5.0.exe
-
-1. Download the Setup file.
-2. Run it. It installs for your user account, so it needs no admin rights.
-3. Start the app from the desktop shortcut or the Start menu.
-
-The installer adds an uninstaller to the Start menu. It holds the FreeCAD
-engine, so **Exact Solid** and **Open in FreeCAD** work with no other install.
-Keep about 3 GB free.
-
-### One file, no install
-
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio.exe
-
-1. Download the single exe.
-2. Double-click it.
-
-It unpacks itself at each start, so the window takes longer to show. **Exact
-Solid** in this file needs FreeCAD installed on the PC.
-
-### Folder build
-
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-v1.5.0-win64.zip
-
-1. Unpack the zip.
-2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
-
-Keep the `_internal` folder beside the exe. The app needs it. The `freecad`
-folder gives the 3D tab its **Exact Solid** and **Open in FreeCAD** buttons.
 
 ## Updates
 
