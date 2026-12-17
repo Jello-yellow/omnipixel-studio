@@ -89,6 +89,61 @@ caption editor was already in 1.4.0.
 - **Save WAV** and **Save MIDI** write the tune for other programs. The MIDI
   file has the tempo, the programs and the drum channel.
 
+## Tab shortcuts
+
+Each tab now has its own keyboard shortcuts. The keys for the same job stay
+the same on every tab where the tab has that job: Ctrl+N makes a new canvas,
+track, video project or 3D object; Ctrl+O opens; Ctrl+Shift+O imports;
+Ctrl+S saves; Ctrl+Shift+S saves as; Ctrl+Shift+E exports; Ctrl+Shift+N makes
+a new layer or audio row; Ctrl+R records; Space plays or pauses; Shift+Space
+stops; Ctrl+0 fits; Ctrl+Z undoes; Ctrl+Shift+Z or Ctrl+Y redoes; F11 opens
+or leaves fullscreen.
+
+- **Sound tab.** Ctrl+N new empty track, Ctrl+O open a sound, Ctrl+R record
+  from the microphone, Ctrl+Shift+O add tracks, Ctrl+Shift+S save the sound
+  as, Ctrl+Shift+E export the selection, Ctrl+Shift+M export stems, Ctrl+A
+  select all, Ctrl+D clear the selection, Ctrl+T trim, Ctrl+L silence,
+  Ctrl+Shift+R reverse, Ctrl+Alt+N normalize, Ctrl+Shift+I invert the phase,
+  Ctrl+Alt+M Music Studio, Ctrl+Alt+P publish, Space play or pause,
+  Shift+Space stop.
+- **Video tab.** Ctrl+N new video project, Ctrl+O open a video project,
+  Ctrl+Shift+S save the video as, Ctrl+Shift+E export the video, Ctrl+K
+  split at the playhead, Delete delete the clip, Space play or pause,
+  Shift+Space stop, Ctrl+R record, Ctrl+Alt+V add a video, Ctrl+I add a picture, Ctrl+M add music,
+  Ctrl+T add text or a caption, Ctrl+Shift+T transcribe, Ctrl+Shift+O import
+  captions, Ctrl+Shift+C export captions, Ctrl+Shift+N add an audio row,
+  Ctrl+Shift+P add a PIP row, Ctrl+Alt+S save as any format, Ctrl+Alt+P
+  publish.
+- **3D tab.** Ctrl+N new 3D object, Ctrl+O open a 3D object, Ctrl+Shift+O
+  import STL or OBJ, Ctrl+Shift+E export STL, Ctrl+Shift+S export OBJ,
+  Ctrl+0 fit all, 0 to 3 set the isometric, front, top and right views,
+  S create a sketch, L line, Delete delete a sketch constraint, B create a
+  body, A and Shift+A add a box or cylinder, P and Shift+P pad or pocket,
+  Shift+B boolean, E exact solid, F open in FreeCAD, G check geometry,
+  T Texture Painter, Ctrl+P print prep, W World Builder.
+
+The keys show in the menus and in **Help > Shortcuts & Tool Guide**.
+- **Workstation menu on every tab.** The **Workstation** menu shows on the
+  image, sound, video and 3D tabs. Image and video tabs hold **Arrange
+  Tools...**, **Put the Tool Panel** and **Reset Tool Layout**; a sound tab
+  holds **Listen Through**, **Show Tool Panel** and **Show Effects Panel**;
+  a 3D tab holds **Workbench**, **CAD Units** and **Decimals**.
+- **Keyboard Shortcuts window.** **Workstation > Keyboard Shortcuts...**
+  (Ctrl+Alt+K) opens the editor. Pick a tab or **All tabs**, then pick a
+  command and press the new keys in the box. **Apply Key** sets the key and
+  **Clear Key** removes
+  it. If another command on the same tab uses the key, **Swap Keys** gives the
+  other command your old key, or **Replace** clears the other command. The
+  search box finds a command by name, menu, tab or key, and **Only changed
+  keys** shows just the edits. **Reset This Key**, **Reset Tab** and **Reset
+  All** put the defaults back. **Apply** saves the changed keys in
+  `shortcuts.json` in the OmniPixel config folder; they load at the next start.
+  **Export...** and **Import...** share the keys as a JSON file.
+- **Help windows show the keys in use.** **Help > Search Tools...** shows the
+  current key in the Key column and has a **Keyboard Shortcuts...** button.
+  **Help > Shortcuts & Tool Guide** lists the current keys for the image,
+  sound, video and 3D tabs and has a **Change Shortcuts...** button.
+
 ## Window size
 
 - **The program opens in fullscreen.** The window fills the whole screen at
@@ -105,7 +160,10 @@ caption editor was already in 1.4.0.
   handle, tagline, website, three colours (primary, accent and background),
   font and logo. The switch stays in `brand.json`. **Template Studio...** and
   **Export Social Pack...** moved from the File menu into this menu, so every
-  brand kit tool sits in one place. While the kit is off, the templates, the
+  brand kit tool sits in one place. Export Social Pack stays in the Brand Kit
+  menu on every tab. The export commands show only when the shown tab has
+  something to export. Export Social Pack shows only on an image tab with a
+  picture, because it writes the open picture. While the kit is off, the templates, the
   thumbnail, the social pack and the video watermark use the plain look and
   leave out the brand handle and logo.
 - **The Brand Kit window has a live preview.** It shows the brand sheet while
@@ -136,6 +194,54 @@ caption editor was already in 1.4.0.
   **Export App Icons...** writes PNG sizes and a `.ico` file. Template Studio
   shows a live preview, fills the voice words and has a gradient background
   tick. The video watermark box has the preset list too.
+
+## Creator studio
+
+- **Channel profiles.** **Brand Kit > Channel Profiles...** saves a profile for
+  each channel: name, studio name, handle, tagline, website, three colours,
+  font, logo, default video size and default export folder. **Switch Channel**
+  makes one active. Templates, captions, thumbnails, the social pack and every
+  video export window use the active channel's look and export folder.
+  Profiles are kept in `config/profiles.json`; editing the brand kit updates
+  the active profile.
+- **Creator Starter templates.** **File > Create > Creator Starters** makes a
+  Short, a Reel, a long-form video, a podcast clip, a thumbnail or a carousel.
+  Video starters open with their frame, named audio rows, target length and
+  text already on the timeline. The thumbnail opens as a 1280 x 720 picture,
+  and the carousel opens three square slides in picture tabs.
+- **Resume workspace.** Closing the app keeps a snapshot of the open tabs.
+  The next start opens them again. **File > Resume Last Workspace** opens them
+  at any time; **File > Reopen Tabs at Start** turns the start-up restore on
+  or off. The snapshots stay in `workspace/` beside `config/workspace.json`.
+- **Vertical safe zones.** The video tab has a **Safe zones** tick. On a
+  9:16 preview it marks the top, bottom and right areas where app buttons
+  cover the picture. It never changes the exported file.
+- **Caption styles.** **Video > Caption Styles** adds **Bold Pop**, **Boxed**
+  and **Word Highlight**. Word Highlight times short word groups across the
+  original caption. Box colour comes from the active channel accent.
+- **Export presets and limits.** The **Publish...** window lists each
+  platform's best size, aspect, length limit and bit rate, and shows a warning
+  when the video is too long or has the wrong shape. **Video > Publish
+  Checklist...** checks the title, clips, captions, sound and length.
+- **Voice clean-up.** **Clean Up Voice** in the audio editor uses the editor's
+  high-pass filter, noise gate, compressor and loudness meter, so its result
+  matches **Measure Loudness**. It cuts rumble under 80 Hz, gates quiet
+  background sound, compresses the loud parts and sets the level to about
+  -14 LUFS in one pass, with one undo step.
+- **Talking-head helpers.** **Video > Talking-Head Helpers** adds **Jump
+  Cuts**, **Trim Silence**, **Auto Reframe to 9:16** and **Blur Background**.
+  Jump Cuts splits main clips at fast picture changes. Trim Silence cuts long
+  quiet gaps from the voice track and moves clips, captions, audio rows and
+  PIP clips with the cut. Auto Reframe finds the speaker in each main clip,
+  trying OpenCV face detection before a colour and detail estimate, and makes
+  a 1080 x 1920 frame. The crop keeps the chosen focus point in the middle and
+  clamps at the picture edges. Blur Background fills the
+  sides with a soft copy of the clip when the frame shape differs; a clip
+  with the project's frame shape stays sharp. The clip inspector has **Focus
+  point** and **Background blur** controls for each clip.
+- **Sound effects library.** **Sound Effects...** offers eight built-in
+  sounds: whoosh, click, pop, riser, ding, boom, swipe and success chime.
+  Insert one at the playhead, or open it in a new sound tab.
 
 ## Still here from 1.4.0
 
@@ -173,7 +279,7 @@ caption editor was already in 1.4.0.
 
 ## Tests
 
-The suite passed **549 of 552 checks** on the last run, with 3 skipped (they
+The suite passed **620 of 622 checks** on the last run, with 2 skipped (they
 need PyTorch or the FreeCAD engine). The tests run on a 1920 x 1080 offscreen
 screen, and two checks confirm that size and that the program window opens
 in fullscreen on it.

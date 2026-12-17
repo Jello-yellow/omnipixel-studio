@@ -149,6 +149,9 @@ def main():
           screen_box.width() == 1920 and screen_box.height() == 1080,
           (screen_box.width(), screen_box.height()))
     win = omp.OmniPixelApp()
+    # Tests call _autosave directly; the two-minute timer would touch the
+    # real recovery folder and can still run when the suite ends.
+    win.autosave_timer.stop()
     win.open_full_screen()
     for _ in range(4):
         app.processEvents()
@@ -2114,12 +2117,12 @@ def main():
     names_3d = menu_names()
     drawn_3d = drawn_names()
     hidden_names = {"&Image", "&Layer", "&Select", "F&ilter", "&Tools",
-                    "&Convert", "&Workstation", "&Audio", "&Video"}
+                    "&Convert", "&Audio", "&Video"}
     shown = [name for name in names_3d if name not in hidden_names]
     brand_title = win.m_brand.title()
-    order_ok = shown == ["&File", "&Edit", "&View", "&Mode", "&Macro",
-                         "&Sketch", "&Part Design", "&Windows", "&Help",
-                         brand_title]
+    order_ok = shown == ["&File", "&Edit", "&View", "&Mode", "&Workstation",
+                         "&Macro", "&Sketch", "&Part Design", "&Windows",
+                         "&Help", brand_title]
     file_menu = [a for a in win.menuBar().actions() if a.text() == "&File"][0].menu()
     view_menu = [a for a in win.menuBar().actions() if a.text() == "&View"][0].menu()
     file_has_3d = any(a.text() == "New 3D Object" for a in file_menu.actions())
@@ -2136,8 +2139,9 @@ def main():
     names_after = menu_names()
     check("FreeCAD frame: the menu bar takes the FreeCAD order on a 3D tab",
           order_ok and drawn_3d == ["&File", "&Edit", "&View", "&Mode",
-                                    "&Macro", "&Sketch", "&Part Design",
-                                    "&Windows", "&Help", brand_title]
+                                    "&Workstation", "&Macro", "&Sketch",
+                                    "&Part Design", "&Windows", "&Help",
+                                    brand_title]
           and "&Sketch" in drawn_3d and "&Part Design" in drawn_3d
           and "&Image" in names_before and "&Image" in names_after, drawn_3d)
 
@@ -3100,6 +3104,113 @@ def main():
               "Edit Brand Kit...", "Template Studio...",
               "Export Social Pack...")),
           (file_labels_now[-8:], brand_menu_labels, brand_search))
+
+    # Brand Kit exports show only when the shown tab has content.
+    export_names = ("Export Social Pack...", "Export App Icons...",
+                    "Export Brand Kit...")
+    old_ask_exports = win._ask_unsaved
+    docs_before_exports = len(win.docs)
+    try:
+        win._ask_unsaved = lambda *a, **k: True
+        win.add_tab()
+        win._make_new_document(64, 48)
+        win._dirty = False
+        win._doc_kind = "image"
+        win._update_brand_export_actions()
+        blank_exports = {a.text(): a.isVisible()
+                         for a in win.m_brand.actions()
+                         if a.text() in export_names}
+        win.engine.layers.append(
+            omp.Layer("Dot", np.zeros((48, 64, 4), np.float32)))
+        win._update_brand_export_actions()
+        content_exports = {a.text(): a.isVisible()
+                           for a in win.m_brand.actions()
+                           if a.text() in export_names}
+    finally:
+        win._dirty = False
+        while len(win.docs) > docs_before_exports:
+            win.close_tab(len(win.docs) - 1)
+        win._ask_unsaved = old_ask_exports
+    check("Brand kit: exports show only when the tab has something to export",
+          len(blank_exports) == 3 and not any(blank_exports.values())
+          and len(content_exports) == 3 and all(content_exports.values()),
+          (blank_exports, content_exports))
+    social_results = {}
+    old_ask_social = win._ask_unsaved
+    docs_before_social = len(win.docs)
+    saved_social_project = win.video_workspace.project
+    saved_social_scene = getattr(win.view3d, "scene", None)
+    saved_social_audio = getattr(win.audio_editor, "data", None)
+    saved_social_kind = getattr(win, "_doc_kind", "image")
+    social_project = None
+    try:
+        win._ask_unsaved = lambda *a, **k: True
+        win.add_tab()
+        win._make_new_document(64, 48)
+        win._dirty = False
+        social = win._brand_social_pack_action
+        win._doc_kind = "image"
+        win._update_brand_export_actions()
+        social_results["image_blank"] = social.isVisible()
+        win.engine.layers.append(
+            omp.Layer("Dot", np.zeros((48, 64, 4), np.float32)))
+        win._update_brand_export_actions()
+        social_results["image_ready"] = social.isVisible()
+        win._doc_kind = "video"
+        win.video_workspace.project = omp.VideoProject()
+        win._update_brand_export_actions()
+        social_results["video_blank"] = social.isVisible()
+        social_project = omp.VideoProject()
+        social_project.add_caption("Hi", 0.0, 1.0)
+        win.video_workspace.project = social_project
+        win._update_brand_export_actions()
+        social_results["video_ready"] = social.isVisible()
+        asked_social_folder = []
+        old_social_dir = omp.QFileDialog.getExistingDirectory
+        win.status_label.setText("")
+        omp.QFileDialog.getExistingDirectory = lambda *a, **k: (
+            asked_social_folder.append(True) or "")
+        try:
+            win.export_social_pack()
+        finally:
+            omp.QFileDialog.getExistingDirectory = old_social_dir
+        social_results["video_refused"] = (
+            not asked_social_folder
+            and "image" in win.status_label.text().lower())
+        win._doc_kind = "audio"
+        win.audio_editor.data = None
+        win._update_brand_export_actions()
+        social_results["audio_blank"] = social.isVisible()
+        win.audio_editor.data = np.zeros((64, 2), np.float32)
+        win._update_brand_export_actions()
+        social_results["audio_ready"] = social.isVisible()
+        win._doc_kind = "3d"
+        social_scene = omp.Scene3D()
+        win.view3d.scene = social_scene
+        win._update_brand_export_actions()
+        social_results["3d_blank"] = social.isVisible()
+        social_scene.objects.append(omp.Obj3D("box", "Box"))
+        win._update_brand_export_actions()
+        social_results["3d_ready"] = social.isVisible()
+    finally:
+        if social_project is not None:
+            social_project.close()
+        win.audio_editor.data = saved_social_audio
+        win.video_workspace.project = saved_social_project
+        win.view3d.scene = saved_social_scene
+        win._doc_kind = saved_social_kind
+        win._dirty = False
+        while len(win.docs) > docs_before_social:
+            win.close_tab(len(win.docs) - 1)
+        win._ask_unsaved = old_ask_social
+        win._update_brand_export_actions()
+    check("Brand kit: Export Social Pack shows only for a picture with content",
+          all(social_results.get(key) is False for key in (
+              "image_blank", "video_blank", "video_ready", "audio_blank",
+              "audio_ready", "3d_blank", "3d_ready"))
+          and social_results.get("image_ready") is True
+          and social_results.get("video_refused") is True,
+          social_results)
 
     brand_dir = tempfile.mkdtemp(prefix="omp_brand_")
     brand_path = os.path.join(brand_dir, "brand.json")
@@ -4297,9 +4408,9 @@ def main():
     win._set_freecad_menus(saved_kind_for_picker == "3d")
     win._apply_kind_menus(saved_kind_for_picker)
     check("Audio tab: the menu bar drops the picture-only menus",
-          "&Audio" in audio_menus
+          "&Audio" in audio_menus and "&Workstation" in audio_menus
           and not {"&Image", "&Layer", "&Select", "F&ilter", "&Tools",
-                   "&Workstation", "&Video"} & set(audio_menus)
+                   "&Video"} & set(audio_menus)
           and "&View" in audio_menus and "&Mode" in audio_menus,
           audio_menus)
     check("Video tab: the menu bar keeps its own menus only",
@@ -4309,13 +4420,141 @@ def main():
           video_menus)
     check("3D tab: the drawing Tools menu goes, View and Mode stay",
           "&View" in three_menus and "&Mode" in three_menus
-          and "&Sketch" in three_menus
+          and "&Sketch" in three_menus and "&Workstation" in three_menus
           and "&Tools" not in three_menus and "&Image" not in three_menus,
           three_menus)
     check("Picture tab: the tools and workstation menus come back",
           "&Tools" in picture_menus and "&Workstation" in picture_menus
           and "&View" in picture_menus and "&Audio" not in picture_menus,
           picture_menus)
+
+    # --- the Workstation menu holds controls for every editor ----------------
+    ws_drawn = {}
+    ws_picker = {}
+    for ws_kind in ("image", "audio", "video", "3d"):
+        win._apply_kind_menus(ws_kind)
+        ws_menu_now = next((a.menu() for a in win.menuBar().actions()
+                            if a.text() == "&Workstation"), None)
+        ws_drawn[ws_kind] = [
+            a.text() for a in (ws_menu_now.actions()
+                               if ws_menu_now is not None else [])
+            if not a.isSeparator() and a.isVisible() and a.text()]
+        picker_action = getattr(win, "_mode_action", None)
+        ws_picker[ws_kind] = bool(picker_action is not None
+                                  and picker_action.isVisible())
+    ws_action = next((a for a in win.menuBar().actions()
+                      if a.text() == "&Workstation"), None)
+    ws_menu = ws_action.menu() if ws_action is not None else None
+    ws_by_text = {a.text(): a for a in (ws_menu.actions()
+                                        if ws_menu is not None else [])
+                  if a.text()}
+    ws_layout = {"Arrange Tools...", "Put the Tool Panel",
+                 "Reset Tool Layout"}
+    ws_sound = {"Listen Through", "Show Tool Panel", "Show Effects Panel"}
+    ws_three = {"Workbench", "CAD Units", "Decimals"}
+    ws_common = {"Keyboard Shortcuts..."}
+    ws_menus_ok = (
+        ws_action is not None and ws_action.isVisible()
+        and ws_layout <= set(ws_drawn["image"])
+        and not (ws_sound | ws_three) & set(ws_drawn["image"])
+        and ws_layout <= set(ws_drawn["video"])
+        and not (ws_sound | ws_three) & set(ws_drawn["video"])
+        and ws_sound <= set(ws_drawn["audio"])
+        and not (ws_layout | ws_three) & set(ws_drawn["audio"])
+        and ws_three <= set(ws_drawn["3d"])
+        and not (ws_layout | ws_sound) & set(ws_drawn["3d"])
+        and all(ws_common <= set(ws_drawn[k]) for k in ws_drawn)
+        and ws_picker == {"image": False, "audio": False, "video": True,
+                          "3d": False})
+    tool_act = ws_by_text.get("Show Tool Panel")
+    effects_act = ws_by_text.get("Show Effects Panel")
+    ws_panel_ok = False
+    if tool_act is not None and effects_act is not None:
+        tool_act.setChecked(False)
+        effects_act.setChecked(False)
+        panels_hidden = (win.audio_editor.tool_panel.isHidden()
+                         and win.audio_editor.effect_panel.isHidden())
+        tool_act.setChecked(True)
+        effects_act.setChecked(True)
+        panels_shown = (not win.audio_editor.tool_panel.isHidden()
+                        and not win.audio_editor.effect_panel.isHidden())
+        ws_panel_ok = panels_hidden and panels_shown
+    out_menu = (ws_by_text["Listen Through"].menu()
+                if "Listen Through" in ws_by_text else None)
+    win._fill_audio_output_menu()
+    out_combo = getattr(win.audio_editor, "combo_output", None)
+    ws_output_ok = False
+    if out_menu is not None and out_combo is not None:
+        out_actions = [a for a in out_menu.actions() if not a.isSeparator()]
+        out_count = out_combo.count()
+        out_current = out_combo.currentIndex()
+        ws_output_ok = (
+            len(out_actions) == out_count
+            and all(out_actions[i].text() == out_combo.itemText(i)
+                    for i in range(out_count))
+            and all(a.isCheckable() for a in out_actions)
+            and (out_count == 0
+                 or (0 <= out_current < len(out_actions)
+                     and out_actions[out_current].isChecked())))
+    wb_menu = (ws_by_text["Workbench"].menu()
+               if "Workbench" in ws_by_text else None)
+    ws_workbench_ok = False
+    if wb_menu is not None:
+        saved_wb = win.view3d.workbench_combo.currentText()
+        wb_action = next((a for a in wb_menu.actions()
+                          if a.text() == "Sketcher"), None)
+        if wb_action is not None:
+            wb_action.trigger()
+            win._sync_workbench_actions()
+            wb_checked = next((a for a in wb_menu.actions()
+                               if a.isChecked()), None)
+            ws_workbench_ok = (
+                win.view3d.workbench_combo.currentText() == "Sketcher"
+                and win.view3d.current_workbench == "Sketcher"
+                and wb_checked is wb_action)
+            win.view3d.workbench_combo.setCurrentText(saved_wb)
+    units_menu = (ws_by_text["CAD Units"].menu()
+                  if "CAD Units" in ws_by_text else None)
+    ws_units_ok = False
+    if units_menu is not None:
+        saved_units = win.view3d.cad_units_combo.currentText()
+        cm_action = next((a for a in units_menu.actions()
+                          if a.text() == "cm"), None)
+        if cm_action is not None:
+            cm_action.trigger()
+            win._sync_cad_unit_actions()
+            unit_checked = next((a for a in units_menu.actions()
+                                 if a.isChecked()), None)
+            ws_units_ok = (
+                win.view3d.cad_unit == "cm"
+                and win.view3d.cad_units_combo.currentText() == "cm"
+                and unit_checked is cm_action)
+            win.view3d.cad_units_combo.setCurrentText(saved_units)
+    decimals_menu = (ws_by_text["Decimals"].menu()
+                     if "Decimals" in ws_by_text else None)
+    ws_decimals_ok = False
+    if decimals_menu is not None:
+        saved_dec = win.view3d.dimension_combo.currentText()
+        dec_action = next((a for a in decimals_menu.actions()
+                           if a.text() == "4"), None)
+        if dec_action is not None:
+            dec_action.trigger()
+            win._sync_cad_decimal_actions()
+            dec_checked = next((a for a in decimals_menu.actions()
+                                if a.isChecked()), None)
+            ws_decimals_ok = (
+                win.view3d.cad_decimals == 4
+                and win.view3d.dimension_combo.currentText() == "4"
+                and dec_checked is dec_action)
+            win.view3d.dimension_combo.setCurrentText(saved_dec)
+    check("Workstation menu: every editor has controls that fit its tab",
+          ws_menus_ok and ws_panel_ok and ws_output_ok and ws_workbench_ok
+          and ws_units_ok and ws_decimals_ok,
+          (ws_drawn, ws_picker, ws_panel_ok, ws_output_ok, ws_workbench_ok,
+           ws_units_ok, ws_decimals_ok))
+    win._set_video_menus(saved_kind_for_picker == "video")
+    win._set_freecad_menus(saved_kind_for_picker == "3d")
+    win._apply_kind_menus(saved_kind_for_picker)
 
     # --- File and Edit change with the editor tab ----------------------------
     def file_edit_drawn():
@@ -4411,6 +4650,436 @@ def main():
           and "Play / Pause" not in picture_view
           and "Encoding and Rendering..." in picture_view,
           picture_view)
+
+    # --- each tab has its own keyboard shortcuts ---------------------------
+    def tab_shortcuts(kind):
+        """The shortcuts shown on a tab, and any key used twice there."""
+        win._apply_kind_menus(kind)
+        found = {}
+        clashes = []
+
+        def walk(menu):
+            for act in menu.actions():
+                if act.isSeparator() or not act.isVisible():
+                    continue
+                sub = act.menu()
+                if sub is not None:
+                    walk(sub)
+                    continue
+                key = act.shortcut().toString()
+                if not key:
+                    continue
+                name = str(act.text())
+                if key in found:
+                    clashes.append((key, found[key], name))
+                else:
+                    found[key] = name
+
+        for top in win.menuBar().actions():
+            if top.isSeparator() or not top.isVisible():
+                continue
+            if top.menu() is not None:
+                walk(top.menu())
+        return found, clashes
+
+    tab_keys = {}
+    key_clashes = {}
+    for kind in ("image", "audio", "video", "3d"):
+        tab_keys[kind], key_clashes[kind] = tab_shortcuts(kind)
+    wanted_keys = {
+        "image": {"New Canvas": "Ctrl+N", "Open Image / RAW...": "Ctrl+O",
+                  "Export As...": "Ctrl+Shift+E",
+                  "Export Layers as PSD...": "Ctrl+Shift+S",
+                  "Import Image as Layer...": "Ctrl+Shift+O",
+                  "New Layer": "Ctrl+Shift+N", "Brush": "B",
+                  "Deselect": "Ctrl+D", "Fit on Screen": "Ctrl+0",
+                  "Full Screen": "F11"},
+        "audio": {"Open Sound...": "Ctrl+O",
+                  "Record from Microphone...": "Ctrl+R",
+                  "Save Sound As...": "Ctrl+Shift+S",
+                  "Export Selection...": "Ctrl+Shift+E",
+                  "Export Stems...": "Ctrl+Shift+M",
+                  "Select All": "Ctrl+A", "Clear Selection": "Ctrl+D",
+                  "Trim to Selection": "Ctrl+T", "Silence": "Ctrl+L",
+                  "Reverse": "Ctrl+Shift+R",
+                  "New Empty Track": "Ctrl+N",
+                  "Add Tracks...": "Ctrl+Shift+O",
+                  "Music Studio...": "Ctrl+Alt+M",
+                  "Publish for Podcast or Audiobook...": "Ctrl+Alt+P",
+                  "Play / Pause": "Space", "Stop": "Shift+Space",
+                  "Normalize": "Ctrl+Alt+N",
+                  "Invert Phase": "Ctrl+Shift+I", "Fit on Screen": "Ctrl+0",
+                  "Undo": "Ctrl+Z"},
+        "video": {"New Video Project": "Ctrl+N",
+                  "Open Video Project...": "Ctrl+O",
+                  "Export Video...": "Ctrl+Shift+E",
+                  "Save Video As...": "Ctrl+Shift+S",
+                  "Split at Playhead": "Ctrl+K", "Delete Clip": "Delete",
+                  "Play / Pause": "Space", "Stop": "Shift+Space",
+                  "Add Video...": "Ctrl+Alt+V",
+                  "Add Image...": "Ctrl+I", "Add Music...": "Ctrl+M",
+                  "Add Text or Caption...": "Ctrl+T",
+                  "Auto Transcribe (Whisper)...": "Ctrl+Shift+T",
+                  "Import Captions (SRT)...": "Ctrl+Shift+O",
+                  "Export Captions (SRT)...": "Ctrl+Shift+C",
+                  "Add Audio Row": "Ctrl+Shift+N",
+                  "Add PIP Row": "Ctrl+Shift+P",
+                  "Record...": "Ctrl+R",
+                  "Save As (Any Format)...": "Ctrl+Alt+S",
+                  "Publish...": "Ctrl+Alt+P"},
+        "3d": {"New 3D Object": "Ctrl+N", "Open 3D Object...": "Ctrl+O",
+               "Import STL / OBJ...": "Ctrl+Shift+O",
+               "Export STL...": "Ctrl+Shift+E",
+               "Export OBJ...": "Ctrl+Shift+S", "Fit All": "Ctrl+0",
+               "Isometric": "0", "Front": "1", "Top": "2",
+               "Right": "3", "Create Sketch": "S", "Line": "L",
+               "Delete Constraint": "Delete",
+               "Create Body": "B", "Additive Box": "A",
+               "Additive Cylinder": "Shift+A", "Pad": "P",
+               "Pocket": "Shift+P", "Boolean": "Shift+B",
+               "Exact Solid (FreeCAD)": "E", "Open in FreeCAD": "F",
+               "Check Geometry": "G", "Texture Painter...": "T",
+               "Print Prep (Slicer)...": "Ctrl+P",
+               "World Builder...": "W"},
+    }
+    key_mismatches = []
+    for kind, wanted in wanted_keys.items():
+        have = {name: key for key, name in tab_keys[kind].items()}
+        for name, key in wanted.items():
+            shown = omp.QKeySequence(key).toString()
+            if have.get(name) != shown:
+                key_mismatches.append((kind, name, key, have.get(name)))
+    shared_ok = (
+        tab_keys["image"].get("Ctrl+N") == "New Canvas"
+        and tab_keys["audio"].get("Ctrl+N") == "New Empty Track"
+        and tab_keys["video"].get("Ctrl+N") == "New Video Project"
+        and tab_keys["3d"].get("Ctrl+N") == "New 3D Object"
+        and all(tab_keys[k].get("Ctrl+O") for k in tab_keys)
+        and all(tab_keys[k].get("Ctrl+Shift+O") for k in tab_keys)
+        and all(tab_keys[k].get("Ctrl+Shift+E") for k in tab_keys)
+        and all(tab_keys[k].get("Ctrl+Shift+S") for k in tab_keys)
+        and all(tab_keys[k].get("F11") == "Full Screen" for k in tab_keys)
+        and tab_keys["image"].get("B") == "Brush"
+        and "B" not in tab_keys["audio"] and "B" not in tab_keys["video"]
+        and tab_keys["3d"].get("B") == "Create Body"
+        and tab_keys["audio"].get("Space") == "Play / Pause"
+        and tab_keys["video"].get("Space") == "Play / Pause")
+    check("Every tab has its own shortcuts and no key clashes",
+          not any(key_clashes.values()) and not key_mismatches and shared_ok,
+          (key_clashes, key_mismatches[:8], shared_ok))
+
+    saved_tool = win.canvas.active_tool
+    old_silence = win.audio_editor.silence
+    old_new_track = win.audio_editor.new_track
+    old_stop = win.audio_editor.stop
+    old_video_new = win._open_video_editor
+    old_video_call = win._video_call
+    old_menu_3d = win.menu_3d
+    old_new_3d = win._open_object_editor
+    hits = []
+    win.audio_editor.silence = lambda: hits.append("silence")
+    win.audio_editor.new_track = lambda *a, **k: hits.append("new track")
+    win.audio_editor.stop = lambda: hits.append("stop")
+    win._open_video_editor = lambda *a, **k: hits.append("new video")
+    win._video_call = lambda method, *a: hits.append("video:" + str(method))
+    win.menu_3d = lambda work, command: hits.append(
+        "3d:%s:%s" % (work, "view" if callable(command) else command))
+    win._open_object_editor = lambda *a, **k: hits.append("new 3d")
+    win.activateWindow()
+    app.setActiveWindow(win)
+    win.setFocus()
+    app.processEvents()
+
+    def press_keys(kind, presses):
+        win._apply_kind_menus(kind)
+        app.processEvents()
+        hits.clear()
+        for key, mod in presses:
+            QTest.keyClick(win, key, mod)
+            app.processEvents()
+        return list(hits)
+
+    ctrl = Qt.KeyboardModifier.ControlModifier
+    shift = Qt.KeyboardModifier.ShiftModifier
+    none = Qt.KeyboardModifier.NoModifier
+    audio_hits = press_keys("audio", [
+        (Qt.Key.Key_L, ctrl), (Qt.Key.Key_N, ctrl),
+        (Qt.Key.Key_B, none), (Qt.Key.Key_Space, shift)])
+    video_hits = press_keys("video", [
+        (Qt.Key.Key_N, ctrl), (Qt.Key.Key_K, ctrl),
+        (Qt.Key.Key_Delete, none), (Qt.Key.Key_Space, none),
+        (Qt.Key.Key_Space, shift), (Qt.Key.Key_T, ctrl),
+        (Qt.Key.Key_O, ctrl | shift)])
+    three_hits = press_keys("3d", [
+        (Qt.Key.Key_N, ctrl), (Qt.Key.Key_P, none),
+        (Qt.Key.Key_F, none), (Qt.Key.Key_2, none),
+        (Qt.Key.Key_Delete, none)])
+    win.audio_editor.silence = old_silence
+    win.audio_editor.new_track = old_new_track
+    win.audio_editor.stop = old_stop
+    win._open_video_editor = old_video_new
+    win._video_call = old_video_call
+    win.menu_3d = old_menu_3d
+    win._open_object_editor = old_new_3d
+    win._set_video_menus(saved_kind_for_picker == "video")
+    win._set_freecad_menus(saved_kind_for_picker == "3d")
+    win._apply_kind_menus(saved_kind_for_picker)
+    check("Tab shortcuts run the command of the shown tab only",
+          audio_hits == ["silence", "new track", "stop"]
+          and video_hits == ["new video", "video:split_selected",
+                             "video:delete_selected", "video:toggle_play",
+                             "video:stop_play", "video:_caption_add",
+                             "video:import_captions"]
+          and three_hits == ["new 3d", "3d:Part Design:pad_sketch",
+                             "3d:Part Design:open_in_freecad",
+                             "3d:Part Design:view",
+                             "3d:Sketcher:delete_constraint"]
+          and win.canvas.active_tool == saved_tool,
+          (audio_hits, video_hits, three_hits))
+
+    # --- remap, save and reset the keyboard shortcuts ----------------------
+    work_shortcut_menu = next(
+        (a.menu() for a in win.menuBar().actions()
+         if a.text() == "&Workstation"), None)
+    work_shortcut_items = (work_shortcut_menu.actions()
+                           if work_shortcut_menu is not None else [])
+    work_shortcuts_action = next(
+        (a for a in work_shortcut_items
+         if a.text() == "Keyboard Shortcuts..."), None)
+    help_shortcut_menu = next(
+        (a.menu() for a in win.menuBar().actions() if a.text() == "&Help"),
+        None)
+    help_has_shortcuts = any(
+        a.text() == "Keyboard Shortcuts..."
+        for a in (help_shortcut_menu.actions()
+                  if help_shortcut_menu is not None else []))
+    entries = win.shortcut_entries()
+    entries_by_id = {entry["id"]: entry for entry in entries}
+    shortcut_menu_ok = (
+        work_shortcuts_action is not None
+        and not help_has_shortcuts
+        and bool(work_shortcut_items)
+        and work_shortcut_items[-1] is work_shortcuts_action
+        and work_shortcuts_action.shortcut().toString() == "Ctrl+Alt+K"
+        and entries_by_id.get("Workstation > Keyboard Shortcuts...", {}).get(
+            "default") == "Ctrl+Alt+K"
+        and entries_by_id.get("Workstation > Keyboard Shortcuts...", {}).get(
+            "kinds") == ("image", "audio", "video", "3d")
+        and len(entries) > 100
+        and not win._shortcut_clash_map(
+            {entry["id"]: entry["key"] for entry in entries})
+        and entries_by_id.get("Edit > Silence", {}).get("default") == "Ctrl+L"
+        and entries_by_id.get("Edit > Silence", {}).get("kinds") == ("audio",)
+        and entries_by_id.get("Video > Add Text or Caption...", {}).get(
+            "default") == "Ctrl+T"
+        and entries_by_id.get("Sketch > Create Sketch", {}).get("default")
+        == "S"
+        and entries_by_id.get("File > Open Image / RAW...", {}).get("kinds")
+        == ("image",))
+    saved_shortcuts_path = win.shortcuts_path
+    test_shortcuts_path = os.path.join(TMP, "shortcuts.json")
+    export_shortcuts_path = os.path.join(TMP, "shortcuts_export.json")
+    for shortcut_file in (test_shortcuts_path, export_shortcuts_path):
+        if os.path.isfile(shortcut_file):
+            os.remove(shortcut_file)
+    win.shortcuts_path = test_shortcuts_path
+    editor = omp.ShortcutEditorDialog(win)
+    tab_labels = [editor.tab_combo.itemText(i)
+                  for i in range(editor.tab_combo.count())]
+    editor.set_tab_filter("audio")
+    app.processEvents()
+    audio_ids = editor.listed_ids()
+    editor.set_search("Silence")
+    app.processEvents()
+    silence_rows = [(editor.results.topLevelItem(i).text(0),
+                     editor.results.topLevelItem(i).text(3),
+                     editor.results.topLevelItem(i).text(4))
+                    for i in range(editor.results.topLevelItemCount())]
+    editor.set_search("")
+    editor.set_tab_filter("all")
+    editor.set_only_changed(True)
+    app.processEvents()
+    changed_before = editor.listed_ids()
+    editor.set_only_changed(False)
+    app.processEvents()
+    swap_ok = (editor.set_key("Edit > Silence", "Ctrl+Alt+Shift+L",
+                              policy="replace")
+               and editor.set_key("Edit > Reverse", "Ctrl+Alt+Shift+L",
+                                  policy="swap")
+               and editor._keys["Edit > Reverse"] == "Ctrl+Alt+Shift+L"
+               and editor._keys["Edit > Silence"] == "Ctrl+Shift+R")
+    cancel_ok = (editor.set_key("Audio > Normalize", "Ctrl+Alt+Shift+L",
+                                policy="cancel") is False
+                 and editor._keys["Audio > Normalize"] == "Ctrl+Alt+N")
+    reset_one_ok = (editor.reset_key("Edit > Silence")
+                    and editor._keys["Edit > Silence"] == "Ctrl+L"
+                    and editor._keys["Edit > Reverse"] == "Ctrl+Alt+Shift+L")
+    reset_tab_ok = (editor.reset_tab("audio") == 1
+                    and editor._keys["Edit > Reverse"] == "Ctrl+Shift+R")
+    check("Keyboard Shortcuts: the editor lists each tab, searches and swaps clashes",
+          shortcut_menu_ok
+          and tab_labels == ["All tabs", "Image", "Sound", "Video", "3D"]
+          and "Edit > Silence" in audio_ids
+          and "File > Open Image / RAW..." not in audio_ids
+          and len(audio_ids) < len(entries)
+          and silence_rows == [("Silence", "Ctrl+L", "Ctrl+L")]
+          and changed_before == []
+          and swap_ok and cancel_ok and reset_one_ok and reset_tab_ok,
+          (shortcut_menu_ok, tab_labels, len(audio_ids), silence_rows,
+           swap_ok, cancel_ok, reset_one_ok, reset_tab_ok))
+
+    editor.set_key("Edit > Silence", "Ctrl+Alt+Shift+L", policy="replace")
+    exported_ok = editor.export_keys(export_shortcuts_path)
+    with open(export_shortcuts_path, "r", encoding="utf-8") as handle:
+        exported_data = json.load(handle)
+    applied_ok = editor.apply_changes()
+    with open(test_shortcuts_path, "r", encoding="utf-8") as handle:
+        saved_data = json.load(handle)
+    silence_action = win._shortcut_actions.get("Edit > Silence")
+    silence_key_after_apply = (silence_action.shortcut().toString()
+                               if silence_action is not None else "")
+    search_commands = win.searchable_commands()
+    search_dialog2 = omp.ToolSearchDialog(win)
+    search_dialog2.search.setText("Ctrl+Alt+Shift+L")
+    app.processEvents()
+    found_rows = [(search_dialog2.results.topLevelItem(i).text(0),
+                   search_dialog2.results.topLevelItem(i).text(2))
+                  for i in range(search_dialog2.results.topLevelItemCount())]
+    search_button = getattr(search_dialog2, "shortcuts_btn", None)
+    search_button_text = (search_button.text()
+                          if search_button is not None else "")
+    search_dialog2.close()
+    guide = omp.HelpGuideDialog(win)
+    guide_text = guide.view.toPlainText()
+    guide.search.setText("Ctrl+Alt+Shift+L")
+    app.processEvents()
+    guide_filtered = guide.view.toPlainText()
+    guide_button = getattr(guide, "shortcuts_btn", None)
+    guide_button_text = (guide_button.text()
+                         if guide_button is not None else "")
+    guide.close()
+    editor2 = omp.ShortcutEditorDialog(win)
+    imported_ok = editor2.import_keys(export_shortcuts_path) == (1, 0)
+    reset_all_ok = (
+        editor2.reset_all() == 1 and editor2.apply_changes()
+        and win._shortcut_actions["Edit > Silence"].shortcut().toString()
+        == "Ctrl+L")
+    with open(test_shortcuts_path, "r", encoding="utf-8") as handle:
+        reset_data = json.load(handle)
+    with open(test_shortcuts_path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "overrides": {
+            "Edit > Silence": "Ctrl+Alt+Shift+L",
+            "Video > Add Text or Caption...": "Ctrl+Alt+T"}}, handle)
+    win._load_shortcuts()
+    loaded_ok = (
+        win._shortcut_actions["Edit > Silence"].shortcut().toString()
+        == "Ctrl+Alt+Shift+L"
+        and win._shortcut_actions["Video > Add Text or Caption..."].shortcut()
+        .toString() == "Ctrl+T")
+    with open(test_shortcuts_path, "w", encoding="utf-8") as handle:
+        handle.write("{not json")
+    win._load_shortcuts()
+    broken_ok = (win._shortcut_actions["Edit > Silence"].shortcut().toString()
+                 == "Ctrl+L")
+    check("Keyboard Shortcuts: Apply saves, tools and guide follow, Reset All restores",
+          exported_ok
+          and exported_data.get("overrides", {}).get("Edit > Silence")
+          == "Ctrl+Alt+Shift+L"
+          and applied_ok
+          and saved_data.get("overrides", {}).get("Edit > Silence")
+          == "Ctrl+Alt+Shift+L"
+          and silence_action is not None
+          and silence_key_after_apply == "Ctrl+Alt+Shift+L"
+          and any(c["name"] == "Silence" and c["path"] == "Edit"
+                  and c["shortcut"] == "Ctrl+Alt+Shift+L"
+                  for c in search_commands)
+          and ("Silence", "Ctrl+Alt+Shift+L") in found_rows
+          and search_button_text == "Keyboard Shortcuts..."
+          and "Ctrl+Alt+Shift+L" in guide_filtered
+          and "Silence" in guide_filtered
+          and "Image tab keys" in guide_text
+          and "Change the keys" in guide_text
+          and "changed; default Ctrl+L" in guide_text
+          and "Keyboard Shortcuts..." in guide_text
+          and guide_button_text == "Change Shortcuts..."
+          and imported_ok
+          and reset_all_ok
+          and reset_data.get("overrides") == {}
+          and loaded_ok and broken_ok,
+          (exported_ok, applied_ok, saved_data, found_rows,
+           guide_button_text, imported_ok, reset_all_ok, reset_data,
+           loaded_ok, broken_ok))
+    with open(test_shortcuts_path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "overrides": {
+            "Edit > Silence": "Ctrl+Shift+R",
+            "Edit > Reverse": "Ctrl+L"}}, handle)
+    win._load_shortcuts()
+    swap_load_ok = (
+        win._shortcut_actions["Edit > Silence"].shortcut().toString()
+        == "Ctrl+Shift+R"
+        and win._shortcut_actions["Edit > Reverse"].shortcut().toString()
+        == "Ctrl+L")
+    with open(test_shortcuts_path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "overrides": {
+            "Edit > Silence": "Ctrl+Shift+R",
+            "Edit > Reverse": ""}}, handle)
+    win._load_shortcuts()
+    replace_load_ok = (
+        win._shortcut_actions["Edit > Silence"].shortcut().toString()
+        == "Ctrl+Shift+R"
+        and win._shortcut_actions["Edit > Reverse"].shortcut().toString()
+        == "")
+    with open(test_shortcuts_path, "w", encoding="utf-8") as handle:
+        json.dump({"version": 1, "overrides": {}}, handle)
+    win._load_shortcuts()
+    editor3 = omp.ShortcutEditorDialog(win)
+    editor3.set_key("Edit > Silence", "Ctrl+Shift+R", policy="swap")
+    swap_file = os.path.join(TMP, "shortcuts_swap.json")
+    if os.path.isfile(swap_file):
+        os.remove(swap_file)
+    editor3.export_keys(swap_file)
+    editor4 = omp.ShortcutEditorDialog(win)
+    imported_swap = editor4.import_keys(swap_file)
+    swap_import_ok = (
+        imported_swap == (2, 0)
+        and editor4._keys["Edit > Silence"] == "Ctrl+Shift+R"
+        and editor4._keys["Edit > Reverse"] == "Ctrl+L")
+    editor4.set_key("Audio > Normalize", "Ctrl+Alt+Shift+J",
+                    policy="replace")
+    win.shortcuts_path = TMP
+    save_fail_ok = (
+        editor4.apply_changes() is False
+        and editor4.result() == 0
+        and "Could not save" in editor4.status_label.text()
+        and win._shortcut_actions["Audio > Normalize"].shortcut().toString()
+        == "Ctrl+Alt+N")
+    win.shortcuts_path = saved_shortcuts_path
+    tab_editor = omp.ShortcutEditorDialog(win)
+    tab_editor.set_search("Silence")
+    app.processEvents()
+    tab_editor._select_command("Edit > Silence")
+    tab_editor.key_edit.setFocus()
+    QTest.keyClick(tab_editor.key_edit, Qt.Key.Key_Tab)
+    app.processEvents()
+    tab_capture_ok = (
+        tab_editor.key_edit.keySequence().toString() == "Tab"
+        and tab_editor.apply_key_btn.isEnabled())
+    tab_editor.close()
+    check("Keyboard Shortcuts: swaps reload, import round-trips, save errors stay open",
+          swap_load_ok and replace_load_ok and swap_import_ok
+          and save_fail_ok and tab_capture_ok,
+          (swap_load_ok, replace_load_ok, imported_swap, swap_import_ok,
+           save_fail_ok, tab_capture_ok,
+           tab_editor.key_edit.keySequence().toString()))
+    win.apply_shortcut_keys(
+        {entry["id"]: entry["default"] for entry in win.shortcut_entries()},
+        save=False)
+    for shortcut_file in (test_shortcuts_path, export_shortcuts_path,
+                          swap_file):
+        try:
+            os.remove(shortcut_file)
+        except OSError:
+            pass
     picker_project = omp.VideoProject()
     saved_picker_project = win.video_workspace.project
     win.video_workspace.set_project(picker_project)
@@ -7209,6 +7878,727 @@ def main():
         omp.QAudioOutput = _old_omp_audio_out
         omp.QMediaPlayer = _old_omp_player
         omp.QAudioSink = _old_omp_audio_sink
+
+    # --- creator studio: profiles, starters, workspace, safe zones -------
+    creator = omp.creator
+    creator_dir = tempfile.mkdtemp(prefix="omp_creator_")
+    old_ask_unsaved = win._ask_unsaved
+    old_brand_file = omp.BRAND_FILE
+    old_profiles = win.profiles
+    old_profiles_path = win.profiles_path
+    old_brand = copy_brand = win.brand
+    old_user_prefs = None
+
+    # --- channel profiles: save, switch, auto-apply -----------------------
+    prof_file = os.path.join(creator_dir, "profiles.json")
+    omp.BRAND_FILE = os.path.join(creator_dir, "brand.json")
+    win.profiles_path = prof_file
+    win.profiles = creator.default_profiles(dict(win.brand, enabled=True))
+    win._apply_brand(dict(win.brand, enabled=True))
+    folder_two = os.path.join(creator_dir, "channel-two")
+    second = creator.normalise_profile({
+        "name": "Second Channel", "studio": "Second Studio",
+        "handle": "@second", "tagline": "Two is better",
+        "primary": [16, 185, 129], "accent": [255, 64, 64],
+        "background": [8, 12, 20], "font": "impact.ttf",
+        "width": 1080, "height": 1350, "export_folder": folder_two,
+        "logo": os.path.join(creator_dir, "logo.png")})
+    win.profiles, second_index = creator.upsert_profile(win.profiles, second)
+    win.profiles, _saved_ok = win.profiles, win._save_profiles()
+    switch_ok = win.switch_channel_profile("second-channel")
+    loaded_profiles = creator.load_profiles(prof_file)
+    applied = win._brand_for_studio()
+    check("Channel profiles: a profile is saved and switched on",
+          switch_ok and loaded_profiles["active"] == second_index
+          and len(loaded_profiles["profiles"]) == 2
+          and loaded_profiles["profiles"][second_index]["name"]
+          == "Second Channel"
+          and loaded_profiles["profiles"][second_index]["accent"]
+          == [255, 64, 64],
+          (switch_ok, loaded_profiles.get("active"), len(loaded_profiles.get("profiles", []))))
+    check("Channel profiles: switching applies the look and export folder",
+          applied.get("studio") == "Second Studio"
+          and applied.get("handle") == "@second"
+          and applied.get("accent") == [255, 64, 64]
+          and applied.get("font") == "impact.ttf"
+          and win.brand.get("enabled") is True
+          and win._profile_export_folder() == folder_two,
+          (applied.get("studio"), applied.get("accent"),
+           win._profile_export_folder()))
+    profile_dialog = creator.ChannelProfilesDialog(loaded_profiles, win)
+    profile_dialog.edit_name.setText("Renamed Channel")
+    profile_dialog.edit_folder.setText(os.path.join(creator_dir, "out"))
+    profile_dialog.hex_edits["accent"].setText("#00ff00")
+    profile_dialog.combo_font.setCurrentText("georgiab.ttf")
+    dialog_values = profile_dialog.values()
+    check("Channel profiles: the manager dialog edits every field",
+          dialog_values["profiles"][second_index]["name"] == "Renamed Channel"
+          and dialog_values["profiles"][second_index]["export_folder"]
+          == os.path.join(creator_dir, "out")
+          and dialog_values["profiles"][second_index]["accent"]
+          == [0, 255, 0]
+          and dialog_values["profiles"][second_index]["font"]
+          == "georgiab.ttf",
+          dialog_values["profiles"][second_index])
+    profile_dialog.close()
+    folder_project = omp.VideoProject(1080, 1920)
+    folder_project.title = "Channel Export"
+    save_dialog = omp.VideoSaveAsDialog(folder_project, win.video_workspace)
+    save_default = save_dialog.edit_path.text()
+    save_dialog.close()
+    export_dialog = omp.VideoExportDialog(folder_project, win.video_workspace)
+    export_default = export_dialog.edit_path.text()
+    export_dialog.close()
+    pub_calls = []
+    real_get_dir = omp.QFileDialog.getExistingDirectory
+    omp.QFileDialog.getExistingDirectory = staticmethod(
+        lambda *a, **k: (pub_calls.append(a), "")[1])
+    try:
+        pub_dialog = omp.PublishDialog(folder_project, win.video_workspace)
+        pub_default = pub_dialog.values()
+        pub_dialog.close()
+    finally:
+        omp.QFileDialog.getExistingDirectory = real_get_dir
+    folder_project.close()
+    check("Channel profiles: every video export dialog starts in the channel folder",
+          os.path.dirname(save_default) == folder_two
+          and os.path.dirname(export_default) == folder_two
+          and pub_default is None and bool(pub_calls)
+          and pub_calls[0][2] == folder_two,
+          (save_default, export_default, pub_calls))
+    brand_items_now = [a.text() for a in win.m_brand.actions()
+                       if not a.isSeparator()]
+    switch_items = [a.text() for a in win._profile_switch_menu.actions()
+                    if not a.isSeparator()]
+    check("Channel profiles: the Brand Kit menu has the profile tools",
+          "Channel Profiles..." in brand_items_now
+          and "Switch Channel" in brand_items_now
+          and "Second Channel" in switch_items,
+          (brand_items_now, switch_items))
+    # The active profile accent reaches a caption style.
+    try:
+        win._ask_unsaved = lambda *a, **k: True
+        starter_docs = len(win.docs)
+        prof_project = win.open_starter_template("short")
+        for _ in range(3):
+            app.processEvents()
+        styled_count = win.video_workspace.set_caption_style("words")
+        accent_hex = creator.caption_style_look(
+            "words", "#ff4040")["box_color"]
+        box_colours = {str(cap.get("box_color", "")).lower()
+                       for cap in prof_project.captions}
+        check("Channel profiles: captions take the profile accent colour",
+              styled_count > 0 and accent_hex.lower() in box_colours,
+              (styled_count, accent_hex, box_colours))
+        # The profile's default size is used by a new video starter.
+        check("Channel profiles: the thumbnail starter is a 1280 x 720 picture",
+              creator.starter_recipe("thumbnail", applied, second)["width"] == 1280
+              and creator.starter_recipe("thumbnail", applied, second)["height"] == 720)
+        while len(win.docs) > starter_docs:
+            win.close_tab(len(win.docs) - 1)
+    finally:
+        win._ask_unsaved = old_ask_unsaved
+
+    # --- starter templates: all six build with rows and text ------------
+    starter_ok = True
+    starter_notes = []
+    expected_sizes = {
+        "short": (1080, 1920, "video"),
+        "reel": (1080, 1920, "video"),
+        "longform": (1920, 1080, "video"),
+        "podcast": (1080, 1080, "video"),
+        "thumbnail": (1280, 720, "picture"),
+        "carousel": (1080, 1080, "carousel")}
+    for key, _label in creator.STARTER_TEMPLATES:
+        recipe = creator.starter_recipe(key, applied, second)
+        want = expected_sizes[key]
+        if recipe.get("kind") != want[2]:
+            starter_ok = False
+            starter_notes.append((key, "kind", recipe.get("kind")))
+        if (recipe.get("width"), recipe.get("height")) != want[:2]:
+            starter_ok = False
+            starter_notes.append((key, recipe.get("width"), recipe.get("height")))
+        if key in ("short", "reel", "longform", "podcast"):
+            if not recipe.get("captions") or not recipe.get("row_names"):
+                starter_ok = False
+                starter_notes.append((key, "no captions or rows"))
+        if key == "picture" or key == "thumbnail":
+            picture = creator.build_starter_picture(recipe)
+            if picture.shape[:2] != (want[1], want[0]) or picture.shape[2] != 4:
+                starter_ok = False
+                starter_notes.append((key, picture.shape))
+    check("Starter templates: six starters have frames, rows and text",
+          starter_ok and len(creator.STARTER_TEMPLATES) == 6,
+          starter_notes)
+    carousel_slides = creator.build_carousel_slides(applied, second)
+    check("Starter templates: the carousel makes three square slides",
+          len(carousel_slides) == 3
+          and all(slide["rgba"].shape[:2] == (1080, 1080)
+                  for slide in carousel_slides)
+          and [s["name"] for s in carousel_slides][0].startswith("Carousel 1"),
+          [s["name"] for s in carousel_slides])
+    try:
+        win._ask_unsaved = lambda *a, **k: True
+        starter_docs = len(win.docs)
+        recorded_pictures = []
+        real_new_picture_tab = win._new_picture_tab
+
+        def _fake_picture_tab(rgba, name="Picture"):
+            recorded_pictures.append((name, np.asarray(rgba).shape))
+
+        win._new_picture_tab = _fake_picture_tab
+        try:
+            win.open_starter_template("thumbnail")
+            win.open_starter_template("carousel")
+        finally:
+            win._new_picture_tab = real_new_picture_tab
+        check("Starter templates: thumbnail and carousel open in picture tabs",
+              len(recorded_pictures) == 4
+              and recorded_pictures[0][1][:2] == (720, 1280)
+              and all(shape[:2] == (1080, 1080)
+                      for _n, shape in recorded_pictures[1:]),
+              recorded_pictures)
+        win_video_starter = win.open_starter_template("short")
+        for _ in range(3):
+            app.processEvents()
+        menu_all = []
+        for menu_name in ("&File",):
+            files_item = [a for a in win.menuBar().actions()
+                          if a.text() == menu_name][0].menu()
+            create_item = [a for a in files_item.actions()
+                           if a.text() == "Create"][0].menu()
+            starters_menu = [a for a in create_item.actions()
+                             if a.text() == "Creator Starters"][0].menu()
+            menu_all = [a.text() for a in starters_menu.actions()
+                        if not a.isSeparator()]
+        check("Starter templates: File > Create lists all six starters",
+              len(menu_all) == 6
+              and "Short (9:16, 30 s)" in menu_all
+              and "Carousel (3 square slides)" in menu_all,
+              menu_all)
+        check("Starter templates: a video starter opens with its text and rows",
+              win_video_starter.width == 1080 and win_video_starter.height == 1920
+              and len(win_video_starter.captions) >= 3
+              and win_video_starter.row_names.get("1") == "VOICE"
+              and getattr(win.video_workspace.project, "title", "")
+              == win_video_starter.title,
+              (win_video_starter.width, win_video_starter.height,
+               len(win_video_starter.captions), win_video_starter.row_names,
+               getattr(win.video_workspace.project, "title", "")))
+        while len(win.docs) > starter_docs:
+            win.close_tab(len(win.docs) - 1)
+    finally:
+        win._ask_unsaved = old_ask_unsaved
+
+    # --- vertical safe zones ---------------------------------------------
+    zones = creator.safe_zone_rects(1080, 1920)
+    zmap = {z["name"]: z for z in zones}
+    check("Safe zones: a 9:16 frame has top, bottom and right areas",
+          creator.is_vertical_size(1080, 1920)
+          and not creator.is_vertical_size(1920, 1080)
+          and len(zones) == 3
+          and zmap["top"]["h"] == int(round(1920 * 0.14))
+          and zmap["bottom"]["h"] == int(round(1920 * 0.20))
+          and zmap["right"]["x"] + zmap["right"]["w"] == 1080
+          and zmap["right"]["y"] == zmap["top"]["h"]
+          and zmap["right"]["y"] + zmap["right"]["h"]
+          == zmap["bottom"]["y"]
+          and all(0 <= z["x"] and 0 <= z["y"]
+                  and z["x"] + z["w"] <= 1080
+                  and z["y"] + z["h"] <= 1920 for z in zones),
+          zones)
+    zone_pix = omp.QPixmap(108, 192)
+    zone_pix.fill(omp.QColor(0, 0, 0))
+    zone_drawn = creator.draw_safe_zones(zone_pix, 108, 192)
+    top_pixel = zone_drawn.toImage().pixelColor(54, 2)
+    centre_pixel = zone_drawn.toImage().pixelColor(54, 80)
+    top_rgb = top_pixel.getRgb()[:3]
+    centre_rgb = centre_pixel.getRgb()[:3]
+    check("Safe zones: the overlay marks the covered areas on a preview",
+          top_rgb != (0, 0, 0) and centre_rgb == (0, 0, 0)
+          and top_rgb[2] > centre_rgb[2]
+          and win.video_workspace.check_safe_zones.isChecked(),
+          (top_rgb, centre_rgb,
+           win.video_workspace.check_safe_zones.isChecked()))
+    win.video_workspace._toggle_safe_zones(False)
+    zones_off = win.video_workspace.show_safe_zones
+    win.video_workspace._toggle_safe_zones(True)
+    win.video_workspace.check_safe_zones.blockSignals(True)
+    win.video_workspace.check_safe_zones.setChecked(True)
+    win.video_workspace.check_safe_zones.blockSignals(False)
+    check("Safe zones: the preview switch turns the overlay off and on",
+          zones_off is False and win.video_workspace.show_safe_zones is True,
+          (zones_off, win.video_workspace.show_safe_zones))
+
+    # --- platform export presets and limits ------------------------------
+    limits_ok = all(platform in omp.PLATFORM_LIMITS
+                    and "max_seconds" in omp.PLATFORM_LIMITS[platform]
+                    for platform in omp.PLATFORM_PRESETS)
+    check("Export presets: every platform has size and limit details",
+          limits_ok and "Podcast audio" in omp.PLATFORM_LIMITS
+          and "3 min" in omp.platform_limit_text("YouTube Shorts")
+          and "16:9" in omp.platform_limit_text("YouTube")
+          and not omp.platform_warnings("YouTube Shorts", 60, 1080, 1920),
+          (limits_ok, omp.platform_limit_text("YouTube Shorts")))
+    short_warn = omp.platform_warnings("YouTube Shorts", 400, 1080, 1920)
+    aspect_warn = omp.platform_warnings("TikTok", 30, 1920, 1080)
+    check("Export presets: over-length and wrong-shape videos are warned",
+          any("too long" in text for text in short_warn)
+          and any("wants 9:16" in text for text in aspect_warn)
+          and not omp.platform_warnings("Vimeo", 600, 1920, 1080),
+          (short_warn, aspect_warn))
+
+    class _WarnProject:
+        title = "Too long"
+        width = 1080
+        height = 1920
+
+        def duration_seconds(self):
+            return 400.0
+
+    warn_dialog = omp.PublishDialog(_WarnProject(), win.video_workspace)
+    warn_dialog.combo_platform.setCurrentText("YouTube Shorts")
+    warn_dialog._update_name()
+    warn_text = warn_dialog.lbl_warning.text()
+    warn_limits = warn_dialog.lbl_limits.text()
+    warn_visible = not warn_dialog.lbl_warning.isHidden()
+    warn_dialog.close()
+    clean_dialog = omp.PublishDialog(_WarnProject(), win.video_workspace)
+    clean_dialog.combo_platform.setCurrentText("YouTube")
+    clean_dialog._update_name()
+    clean_warn = clean_dialog.lbl_warning.text()
+    clean_visible = not clean_dialog.lbl_warning.isHidden()
+    clean_dialog.close()
+    check("Export presets: the Publish window shows limits and the warning",
+          "3 min" in warn_limits and "too long" in warn_text
+          and warn_visible and clean_warn == "" and not clean_visible,
+          (warn_limits, warn_text, warn_visible, clean_warn, clean_visible))
+
+    # --- voice clean-up chain --------------------------------------------
+    rate_test = 44100
+    tt = np.arange(rate_test * 2, dtype=np.float64) / rate_test
+    noise = np.random.default_rng(7).normal(0, 0.01, len(tt))
+    voice_in = (0.20 * np.sin(2 * np.pi * 220.0 * tt)
+                + 0.18 * np.sin(2 * np.pi * 30.0 * tt) + noise)
+    voice_in = np.stack([voice_in, voice_in], axis=1).astype(np.float32)
+    voice_out, clean_report = creator.clean_voice(voice_in, rate_test)
+    def _band_level(data, freq):
+        mono = np.asarray(data, np.float64)[:, 0]
+        spectrum = np.abs(np.fft.rfft(mono))
+        freqs = np.fft.rfftfreq(len(mono), 1.0 / rate_test)
+        band = (freqs > freq * 0.8) & (freqs < freq * 1.2)
+        return float(spectrum[band].max())
+    in_rumble = _band_level(voice_in, 30.0)
+    out_rumble = _band_level(voice_out, 30.0)
+    check("Voice clean-up: one pass cuts rumble, keeps the voice and limits the peak",
+          voice_out.shape == voice_in.shape
+          and clean_report.get("steps") == 4
+          and out_rumble < in_rumble * 0.2
+          and _band_level(voice_out, 220.0) > 1.0
+          and float(np.max(np.abs(voice_out))) <= 0.895,
+          (in_rumble, out_rumble, float(np.max(np.abs(voice_out)))))
+    clean_editor = omp.AudioEditor()
+    clean_editor.load_data(voice_in.copy(), rate_test, None, "Voice take")
+    before_clean = clean_editor.data.copy()
+    clean_ok = clean_editor.clean_voice()
+    audio_buttons = [b.text() for b in clean_editor.findChildren(omp.QPushButton)]
+    check("Voice clean-up: the audio editor has the one-click button",
+          clean_ok and len(clean_editor.undo_stack) == 1
+          and not np.array_equal(before_clean, clean_editor.data)
+          and "Clean Up Voice" in audio_buttons
+          and "Sound Effects..." in audio_buttons,
+          (clean_ok, len(clean_editor.undo_stack),
+           "Clean Up Voice" in audio_buttons))
+    clean_label = clean_editor.lbl_loudness.text()
+    clean_editor.measure_current_loudness()
+    measured_label = clean_editor.lbl_loudness.text()
+    measured_now = omp.measure_lufs(clean_editor.data, rate_test)
+    check("Voice clean-up: the result matches the Measure Loudness meter",
+          clean_label == measured_label and "Loudness:" in clean_label
+          and abs(measured_now - (-14.0)) <= 2.0,
+          (clean_label, measured_label, measured_now))
+    clean_editor.close()
+
+    # --- sound effects library -------------------------------------------
+    sfx_names = [key for _label, key in creator.sound_effect_names()]
+    sfx_ok = all(tag in sfx_names
+                 for tag in ("whoosh", "click", "pop", "riser"))
+    sfx_shapes = {}
+    for tag in sfx_names:
+        sound = creator.make_sound_effect(tag, 44100)
+        sfx_shapes[tag] = sound.shape
+        if (sound.ndim != 2 or sound.shape[1] != 2 or sound.shape[0] < 100
+                or not np.all(np.isfinite(sound))
+                or float(np.max(np.abs(sound))) < 0.1):
+            sfx_ok = False
+    check("Sound effects: whooshes, clicks, pops and risers are built in",
+          sfx_ok and len(sfx_names) >= 4, sfx_shapes)
+    sfx_dialog = creator.SoundEffectsDialog(None)
+    pop_index = sfx_dialog.combo_effect.findData("pop")
+    sfx_dialog.combo_effect.setCurrentIndex(pop_index)
+    sfx_dialog._choose("new")
+    sfx_values = sfx_dialog.values()
+    sfx_dialog.close()
+    sfx_editor = omp.AudioEditor()
+    real_sfx_dialog = creator.SoundEffectsDialog
+
+    class _FakeSfxDialog:
+        def __init__(self, *a, **k):
+            pass
+
+        def exec(self):
+            return omp.QDialog.DialogCode.Accepted
+
+        def values(self):
+            return {"key": "click", "target": "current"}
+
+    creator.SoundEffectsDialog = _FakeSfxDialog
+    try:
+        sfx_label = sfx_editor.open_sound_effects()
+    finally:
+        creator.SoundEffectsDialog = real_sfx_dialog
+    check("Sound effects: the picker returns an effect and inserts it",
+          sfx_values == {"key": "pop", "target": "new"}
+          and sfx_label == "Click" and sfx_editor.data is not None
+          and len(sfx_editor.data) > 100
+          and sfx_editor.data.shape[1] == 2,
+          (sfx_values, sfx_label,
+           None if sfx_editor.data is None else sfx_editor.data.shape))
+    sfx_editor.close()
+
+    # --- caption styles --------------------------------------------------
+    style_project = omp.VideoProject(1080, 1920)
+    style_project.title = "Style test"
+    style_project.add_caption("hello there friends today", 1.0, 5.0, "caption")
+    style_project.add_caption("second line", 6.0, 8.0, "caption")
+    words_count = creator.apply_caption_style(style_project, "words", "#facc15")
+    words_caps = [dict(cap) for cap in style_project.captions]
+    boxed_count = creator.apply_caption_style(style_project, "boxed", "#facc15")
+    boxed_caps = [dict(cap) for cap in style_project.captions]
+    check("Caption styles: Word Highlight splits a line into word chunks",
+          words_count == 3 and len(words_caps) == 3
+          and words_caps[0]["text"] == "hello there"
+          and words_caps[1]["text"] == "friends today"
+          and words_caps[2]["text"] == "second line"
+          and words_caps[0]["start"] == 1.0
+          and abs(words_caps[-1]["end"] - 8.0) < 0.01
+          and all(cap.get("box_color") == "#facc15"
+                  for cap in words_caps),
+          (words_count, [c.get("text") for c in words_caps]))
+    check("Caption styles: Boxed and Bold Pop update every caption",
+          boxed_count == 3
+          and all(cap.get("background") == "solid"
+                  and cap.get("box_color") == "#000000"
+                  and cap.get("bold") for cap in boxed_caps)
+          and creator.apply_caption_style(style_project, "bold_pop") == 3
+          and all(cap.get("outline") == 5 and cap.get("uppercase")
+                  for cap in style_project.captions),
+          [(c.get("background"), c.get("outline"))
+           for c in style_project.captions])
+    caption_menu = [a.text() for a in win.m_video.actions()
+                    if a.text() == "Caption Styles"]
+    check("Caption styles: the Video menu lists the three styles",
+          bool(caption_menu) and all(
+              label in [a.text() for a in win.m_video.actions()]
+              for label in ("Publish Checklist...", "Caption Styles"))
+          and [label for label, _k in creator.CAPTION_STYLE_PRESETS]
+          == ["Bold Pop", "Boxed", "Word Highlight"],
+          creator.CAPTION_STYLE_PRESETS)
+
+    # --- talking-head helpers --------------------------------------------
+    th_audio_rate = 8000
+    th_t = np.arange(int(th_audio_rate * 4.0)) / float(th_audio_rate)
+    th_audio = 0.2 * np.sin(2 * np.pi * 220.0 * th_t)
+    th_audio[int(th_audio_rate * 1.0):int(th_audio_rate * 2.0)] = 0.0
+    th_gaps = creator.silence_ranges(th_audio, th_audio_rate,
+                                     threshold_db=-40.0, min_silence=0.35,
+                                     pad=0.08)
+    check("Silence trim: quiet gaps longer than the minimum are found",
+          len(th_gaps) == 1 and abs(th_gaps[0][0] - 1.08) < 0.06
+          and abs(th_gaps[0][1] - 1.92) < 0.06,
+          th_gaps)
+    th_frames = ([np.zeros((18, 32), np.float32) for _ in range(5)]
+                 + [np.ones((18, 32), np.float32) for _ in range(5)])
+    th_cuts = creator.scene_cut_positions(th_frames, threshold=0.3)
+    check("Jump cuts: a fast picture change marks a cut point",
+          th_cuts == [5], th_cuts)
+    head_arr = np.zeros((90, 160, 3), np.uint8)
+    head_arr[:, :] = (20, 40, 90)
+    head_arr[25:70, 100:135] = (218, 165, 132)
+    head_path = os.path.join(creator_dir, "head.png")
+    Image.fromarray(head_arr).save(head_path)
+    subject_x = creator.estimate_subject_x(head_arr)
+    check("Auto reframe: the speaker point is found from the picture",
+          abs(subject_x - 0.734) < 0.08, subject_x)
+    # The focus point sits in the middle of the crop and clamps at the edges.
+    focus_arr = np.zeros((90, 160, 3), np.uint8)
+    focus_arr[:, :] = (0, 0, 40)
+    focus_arr[:, 112:124] = (240, 40, 20)
+    focus_crop = omp.fit_frame_cover_focus(
+        focus_arr, 90, 160, 118.0 / 160.0)
+    focus_weights = np.clip(
+        focus_crop[:, :, 0].astype(np.float32) - 40.0, 0.0, None).mean(axis=0)
+    focus_middle = float((focus_weights * np.arange(90)).sum()
+                         / max(1e-6, float(focus_weights.sum())))
+    edge_arr = np.zeros((90, 160, 3), np.uint8)
+    edge_arr[:, :80] = (220, 40, 40)
+    edge_arr[:, 80:] = (40, 40, 220)
+    left_crop = omp.fit_frame_cover_focus(edge_arr, 90, 160, 0.0)
+    right_crop = omp.fit_frame_cover_focus(edge_arr, 90, 160, 1.0)
+    left_clamped = np.array_equal(
+        left_crop, omp.fit_frame_cover_focus(edge_arr, 90, 160, -2.0))
+    right_clamped = np.array_equal(
+        right_crop, omp.fit_frame_cover_focus(edge_arr, 90, 160, 2.0))
+    left_px = [int(v) for v in left_crop[80, 45]]
+    right_px = [int(v) for v in right_crop[80, 45]]
+    check("Auto reframe: the focus point is centered in the crop and clamped",
+          abs(focus_middle - 45.0) <= 1.5
+          and left_px[0] > 150 and left_px[2] < 100
+          and right_px[2] > 150 and right_px[0] < 100
+          and left_clamped and right_clamped,
+          (focus_middle, left_px, right_px, left_clamped, right_clamped))
+    # OpenCV face detection is tried first; the colour estimate is the fallback.
+    class _FakeCascade:
+        def detectMultiScale(self, gray, **kwargs):
+            return np.array([[100, 20, 30, 30], [10, 20, 10, 10]])
+    real_cascade = creator._face_cascade
+    creator._face_cascade = lambda: _FakeCascade()
+    try:
+        face_x = creator.estimate_subject_x(head_arr)
+        creator._face_cascade = lambda: None
+        fallback_x = creator.estimate_subject_x(head_arr)
+    finally:
+        creator._face_cascade = real_cascade
+    check("Auto reframe: face detection runs before the fallback estimate",
+          abs(face_x - 0.71875) < 0.01 and abs(fallback_x - 0.734) < 0.08,
+          (face_x, fallback_x))
+    # Trim the silence from an image timeline and close the holes.
+    trim_project = omp.VideoProject(1920, 1080)
+    trim_project.title = "Trim test"
+    trim_project.add_image_clip(head_path, seconds=3.0)
+    trim_project.add_caption("after silence", 2.2, 2.9)
+    overlay_clip = trim_project.add_image_clip(head_path, seconds=0.5,
+                                               track="overlay", start=75)
+    trim_t = np.arange(int(th_audio_rate * 3.0)) / float(th_audio_rate)
+    trim_audio = 0.2 * np.sin(2 * np.pi * 220.0 * trim_t)
+    trim_audio[int(th_audio_rate * 1.0):int(th_audio_rate * 2.0)] = 0.0
+    trim_stereo = np.stack([trim_audio, trim_audio], axis=1).astype(np.float32)
+    trim_project.build_audio = lambda total_seconds, rate=48000: (
+        trim_stereo, th_audio_rate)
+    trim_report = trim_project.trim_silence(threshold_db=-40.0,
+                                            min_silence=0.35, pad=0.08)
+    trim_clips = list(trim_project.clips)
+    trim_ok = (trim_report.get("cuts") == 1
+               and 0.7 < trim_report.get("removed_seconds", 0.0) < 1.0
+               and len(trim_clips) == 2
+               and trim_clips[1].start == trim_clips[0].end_frame()
+               and 60 <= trim_project.end_frame() <= 68
+               and bool(trim_project.captions)
+               and trim_project.captions[0]["start"] < 2.0
+               and overlay_clip.start == 49)
+    check("Silence trim: silent gaps are cut and clips, text and PIP are moved",
+          trim_ok,
+          (trim_report, [(c.start, c.length()) for c in trim_clips],
+           trim_project.end_frame(), trim_project.captions,
+           overlay_clip.start))
+    trim_project.close()
+    # Jump cuts split a clip when the picture changes fast.
+    cut_clip = omp.VideoClip("fake-take.mp4", "video", start=0, in_frame=0,
+                             out_frame=60, label="Take 1", track="main")
+    cut_clip.fps = 30.0
+    cut_clip.timeline_fps = 30.0
+    cut_clip.source_count = 60
+    cut_clip.source_width = 160
+    cut_clip.source_height = 90
+    cut_clip.focus_x = 0.7
+    cut_clip.background_blur = 25.0
+    cut_project = omp.VideoProject(640, 360)
+    cut_project.fps = 30.0
+    cut_project.clips = [cut_clip]
+
+    def _fake_cut_frame(clip, local, size=None):
+        arr = np.zeros((90, 160, 3), np.uint8)
+        if local >= 30:
+            arr[:] = 255
+        return arr
+
+    cut_project._source_frame = _fake_cut_frame
+    cut_marks = cut_project.detect_jump_cuts(threshold=0.3, samples=90)
+    cut_pieces = list(cut_project.clips)
+    check("Jump cuts: the main clip splits where the picture changes",
+          cut_marks == [30] and len(cut_pieces) == 2
+          and cut_pieces[0].length() == 30
+          and cut_pieces[1].start == 30
+          and cut_pieces[1].length() == 30
+          and all(abs(c.focus_x - 0.7) < 0.001
+                  and abs(c.background_blur - 25.0) < 0.001
+                  for c in cut_pieces),
+          (cut_marks, [(c.start, c.length()) for c in cut_pieces]))
+    cut_project.close()
+    # Auto 9:16 reframe finds the speaker and crops around them.
+    reframe_project = omp.VideoProject(1920, 1080)
+    reframe_project.title = "Reframe test"
+    reframe_project.add_image_clip(head_path, seconds=1.0)
+    reframe_focus = reframe_project.auto_reframe_916()
+    reframe_clip = reframe_project.clips[0]
+    reframe_frame = reframe_project.render_frame(
+        0, (180, 320), with_captions=False, with_watermark=False)
+    centre_rgb = [int(v) for v in reframe_frame[160, 90]]
+    check("Auto reframe: a vertical frame is made and follows the speaker",
+          (reframe_project.width, reframe_project.height) == (1080, 1920)
+          and abs(reframe_clip.focus_x - 0.734375) < 0.03
+          and bool(reframe_focus)
+          and reframe_frame.shape[:2] == (320, 180)
+          and centre_rgb[0] > centre_rgb[1] > centre_rgb[2]
+          and centre_rgb[0] > 140,
+          ((reframe_project.width, reframe_project.height),
+           reframe_clip.focus_x, reframe_frame.shape, centre_rgb))
+    reframe_project.close()
+    # Background blur fills the empty sides with a soft copy of the picture.
+    yy, xx = np.indices((90, 160))
+    tiles = ((xx // 2 + yy // 2) % 2)[:, :, None]
+    checker = np.where(tiles == 0, 30, 230).astype(np.uint8)
+    checker = np.repeat(checker, 3, axis=2)
+    blur_path = os.path.join(creator_dir, "checker.png")
+    Image.fromarray(checker).save(blur_path)
+    blur_project = omp.VideoProject(1080, 1920)
+    blur_project.title = "Blur test"
+    blur_clip = blur_project.add_image_clip(blur_path, seconds=1.0)
+    sharp_render = blur_project._render_clip(blur_clip, 0, (360, 640))
+    blur_applied = blur_project.blur_background(70)
+    soft_render = blur_project._render_clip(blur_clip, 0, (360, 640))
+    sharp_edge = float(np.mean(np.abs(np.diff(
+        sharp_render[2:6].astype(np.float32), axis=1))))
+    soft_edge = float(np.mean(np.abs(np.diff(
+        soft_render[2:6].astype(np.float32), axis=1))))
+    check("Background blur: the side bars show a soft copy of the picture",
+          blur_applied == 1 and abs(blur_clip.background_blur - 70.0) < 0.001
+          and soft_render.shape == sharp_render.shape == (640, 360, 3)
+          and soft_edge < sharp_edge * 0.6
+          and not np.array_equal(sharp_render, soft_render),
+          (blur_applied, sharp_edge, soft_edge))
+    same_project = omp.VideoProject(160, 90)
+    same_project.title = "Same shape blur test"
+    same_clip = same_project.add_image_clip(blur_path, seconds=1.0)
+    same_sharp = same_project._render_clip(same_clip, 0, (160, 90))
+    same_clip.background_blur = 70.0
+    same_soft = same_project._render_clip(same_clip, 0, (160, 90))
+    same_project.close()
+    same_clear = (same_sharp.shape == same_soft.shape == (90, 160, 3)
+                  and np.array_equal(same_sharp, same_soft))
+    check("Background blur: a clip with the project frame shape stays sharp",
+          same_clear, (same_sharp.shape, same_soft.shape,
+                       float(np.mean(np.abs(
+                           same_sharp.astype(np.float32)
+                           - same_soft.astype(np.float32))))))
+    blur_project.close()
+    head_menu = next((a.menu() for a in win.m_video.actions()
+                      if a.text() == "Talking-Head Helpers"), None)
+    head_labels = ([a.text() for a in head_menu.actions()]
+                   if head_menu is not None else [])
+    check("Talking-head helpers: the Video menu lists the four tools",
+          all(label in head_labels for label in (
+              "Jump Cuts", "Trim Silence", "Auto Reframe to 9:16",
+              "Blur Background"))
+          and all(callable(getattr(win.video_workspace, name, None))
+                  for name in ("helper_jump_cuts", "helper_trim_silence",
+                               "helper_auto_reframe", "helper_blur_background")),
+          head_labels)
+
+    # --- publish checklist -----------------------------------------------
+    check_project = omp.VideoProject(1080, 1920)
+    empty_report = creator.publish_checklist(check_project)
+    check_project.title = "My Short"
+    picture_path = os.path.join(creator_dir, "still.png")
+    Image.fromarray(np.full((90, 160, 3), 120, np.uint8)).save(picture_path)
+    check_project.add_image_clip(picture_path, seconds=4.0)
+    check_project.add_caption("Hello", 0.0, 2.0)
+    ready_report = creator.publish_checklist(check_project)
+    labels = [item["label"] for item in ready_report["items"]]
+    over_report = creator.publish_checklist(None, "YouTube Shorts")
+    check_project.close()
+    check("Publish checklist: title, clips, captions, sound and length are checked",
+          len(empty_report["items"]) >= 5
+          and dict((item["label"], item["ok"]) for item in empty_report["items"])["Clips"] is False
+          and ready_report["ready"] is True
+          and all(name in labels for name in ("Title", "Clips", "Captions",
+                                               "Audio", "Length"))
+          and any("No video project" in item["detail"]
+                  for item in over_report["items"]),
+          (labels, ready_report["ready"], empty_report["items"]))
+    check_project2 = omp.VideoProject(1080, 1920)
+    check_project2.title = "Over length"
+    check_project2.add_image_clip(picture_path, seconds=400.0)
+    over_ready = creator.publish_checklist(check_project2, "YouTube Shorts")
+    check_project2.close()
+    check("Publish checklist: an over-length video is not ready to publish",
+          over_ready["ready"] is False
+          and any("too long" in text for text in over_ready["warnings"]),
+          over_ready["warnings"])
+
+    # --- resume workspace -------------------------------------------------
+    old_ws_index = win.workspace_index_path
+    old_ws_dir = win.workspace_dir
+    old_resume = win.resume_workspace
+    try:
+        win.workspace_index_path = os.path.join(creator_dir, "workspace.json")
+        win.workspace_dir = os.path.join(creator_dir, "workspace")
+        win.resume_workspace = True
+        file_menu = [a for a in win.menuBar().actions()
+                     if a.text() == "&File"][0].menu()
+        file_items = [a.text() for a in file_menu.actions()
+                      if not a.isSeparator()]
+        win._set_resume_tabs(False)
+        pref_off = (win.resume_workspace is False
+                    and win._workspace_resume_enabled() is False) if os.path.exists(win.workspace_index_path) else (win.resume_workspace is False)
+        win._set_resume_tabs(True)
+        check("Resume workspace: the File menu and start-up choice are there",
+              "Resume Last Workspace" in file_items
+              and "Reopen Tabs at Start" in file_items
+              and pref_off and win.resume_workspace is True,
+              (file_items[-8:], pref_off, win.resume_workspace))
+        docs_before_ws = len(win.docs)
+        win._ask_unsaved = lambda *a, **k: True
+        ws_video = win.open_starter_template("short")
+        for _ in range(3):
+            app.processEvents()
+        ws_saved = win._save_workspace()
+        entries = win._workspace_entries()
+        kinds = {entry.get("kind") for entry in entries}
+        check("Resume workspace: all open tabs are saved with their snapshots",
+              ws_saved and len(entries) >= 2
+              and "video" in kinds
+              and all(os.path.isfile(entry["file"]) for entry in entries)
+              and os.path.isfile(win.workspace_index_path),
+              (ws_saved, len(entries), kinds))
+        docs_before_restore = len(win.docs)
+        restored_ws = win._restore_workspace(quiet=True)
+        restored_status = win.status_label.text()
+        for _ in range(4):
+            app.processEvents()
+        restored_kinds = [getattr(d, "kind", "image") for d in win.docs[
+            docs_before_restore:]]
+        check("Resume workspace: the saved tabs open again",
+              restored_ws
+              and len(win.docs) >= docs_before_restore + len(entries) - 1
+              and len(restored_kinds) >= len(entries) - 1
+              and "video" in restored_kinds
+              and restored_status.startswith("Workspace restored:"),
+              (restored_ws, len(entries), len(restored_kinds),
+               restored_kinds, restored_status))
+        while len(win.docs) > docs_before_ws:
+            win.close_tab(len(win.docs) - 1)
+    finally:
+        win._ask_unsaved = old_ask_unsaved
+        win.workspace_index_path = old_ws_index
+        win.workspace_dir = old_ws_dir
+        win.resume_workspace = old_resume
+        win._refresh_profile_menu()
+        win.profiles = old_profiles
+        win.profiles_path = old_profiles_path
+        omp.BRAND_FILE = old_brand_file
+        win.brand = old_brand
+        win._sync_brand_toggle()
 
     done = {name for name, _ok in RESULTS}
     missing = [(line, label) for line, label in check_sites()

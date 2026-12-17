@@ -426,8 +426,9 @@ from omp_core.widgets import (
     FREECAD_PANEL_SELECT, FREECAD_PANEL_SELECT_ALPHA, FREECAD_PANEL_TEXT,
     FREECAD_PROP_NAME, FREECAD_PROP_VALUE, FREECAD_SECTION_BG,
     FREECAD_TABLE_STYLE, FREECAD_TREE_STYLE, HELP_SECTIONS,
-    FreeCadPropertyDelegate, FreeCadTreeDelegate, HelpGuideDialog, StartCard,
-    StartTile, ToolSearchDialog, WheelGuard, start_icon,
+    FreeCadPropertyDelegate, FreeCadTreeDelegate, HelpGuideDialog,
+    ShortcutEditorDialog, StartCard, StartTile, ToolSearchDialog, WheelGuard,
+    start_icon,
 )
 
 
@@ -445,7 +446,7 @@ try:
         "omp_create_image", "omp_create_font", "omp_create_3d",
         "omp_create_audio", "omp_audio_formats", "omp_audio_dialogs",
         "omp_card", "omp_engine", "omp_tab_3d", "omp_tab_audio",
-        "omp_tab_video", "omp_app", "omp_core.runtime",
+        "omp_tab_video", "omp_app", "omp_creator", "omp_core.runtime",
     )
     _missing_modules = [name for name in _REQUIRED_MODULES
                         if not module_exists(name)]
@@ -462,12 +463,13 @@ try:
     import omp_blend                # fast blend core (NumPy, plus Numba if present)
     import omp_support              # app log and crash-safe file writes
     import omp_video_proxy          # low-size preview copies of video clips
+    import omp_creator             # creator studio helpers and dialogs
 except Exception as _create_error:  # a source copy must carry the modules
     print(f"The creation tools are missing: {_create_error}")
     print("Keep omp_create_image.py, omp_create_font.py, omp_create_3d.py, "
           "omp_create_audio.py, omp_audio_formats.py, omp_audio_dialogs.py, "
           "omp_card.py, omp_blend.py, omp_preview_cache.py, omp_support.py, "
-          "omp_engine.py, omp_tab_3d.py, omp_tab_audio.py, "
+          "omp_engine.py, omp_tab_3d.py, omp_tab_audio.py, omp_creator.py, "
           "omp_tab_video.py, omp_app.py and the omp_core folder beside "
           "omnipixel-v5.py.")
     input("\nPress Enter to exit...")
@@ -7731,7 +7733,7 @@ class ToolOrderDialog(QDialog):
 
 
 # ---------------------------------------------------------------- updater ----
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 GITHUB_REPO = "Jello-yellow/omnipixel-studio"
 GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
 GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"
@@ -15669,8 +15671,13 @@ class AudioWaveform(QWidget):
                 and self.editor.timeline_frames()):
             control = bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier)
             key = event.key()
-            if key in (Qt.Key.Key_Space, Qt.Key.Key_Delete, Qt.Key.Key_Home,
+            shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            if key in (Qt.Key.Key_Delete, Qt.Key.Key_Home,
                        Qt.Key.Key_End, Qt.Key.Key_Left, Qt.Key.Key_Right):
+                event.accept()
+                return True
+            # Space plays or pauses. Shift+Space stops, so let the menu take it.
+            if key == Qt.Key.Key_Space and not shift:
                 event.accept()
                 return True
             if control and key in (Qt.Key.Key_A, Qt.Key.Key_C, Qt.Key.Key_X,
@@ -18430,6 +18437,19 @@ def mode_profile(key):
 SOCIAL_SIZES = (("16x9", 1920, 1080), ("9x16", 1080, 1920),
                 ("1x1", 1080, 1080), ("thumbnail", 1280, 720))
 
+
+def default_export_folder(parent=None):
+    """The export folder of the active channel profile, or the normal one."""
+    app = getattr(parent, "app", None)
+    if app is not None and hasattr(app, "_profile_export_folder"):
+        try:
+            folder = app._profile_export_folder()
+            if folder:
+                return folder
+        except Exception:
+            pass
+    return data_subfolder("exports")
+
 UPLOAD_PAGES = {
     "YouTube": "https://www.youtube.com/upload",
     "YouTube Shorts": "https://www.youtube.com/upload",
@@ -18481,6 +18501,30 @@ def fit_frame_cover(rgb, width, height):
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
     big = cv2.resize(rgb, (nw, nh), interpolation=interp)
     left = max(0, (nw - width) // 2)
+    top = max(0, (nh - height) // 2)
+    return np.ascontiguousarray(big[top:top + height, left:left + width])
+
+
+def fit_frame_cover_focus(rgb, width, height, focus_x=0.5):
+    """Scale to fill a frame and keep a chosen point near the center."""
+    rgb = np.asarray(rgb)
+    h, w = rgb.shape[:2]
+    width, height = max(1, int(width)), max(1, int(height))
+    if (w, h) == (width, height):
+        return np.ascontiguousarray(rgb)
+    scale = max(width / float(w), height / float(h))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+    big = cv2.resize(rgb, (nw, nh), interpolation=interp)
+    try:
+        fx = float(focus_x)
+    except (TypeError, ValueError):
+        fx = 0.5
+    fx = max(0.0, min(1.0, fx))
+    spare_x = max(0, nw - width)
+    left = int(round(nw * fx - width / 2.0))
+    left = max(0, min(spare_x, left))
     top = max(0, (nh - height) // 2)
     return np.ascontiguousarray(big[top:top + height, left:left + width])
 
@@ -18692,6 +18736,8 @@ class VideoClip:
         self.transition_frames = 12
         self.opacity = 1.0
         self.scale = 1.0
+        self.background_blur = 0.0
+        self.focus_x = 0.5
         self.volume = 100
         self.row = 0
         self.fps = 30.0
@@ -18838,6 +18884,8 @@ class VideoClip:
                 "transition": self.transition,
                 "transition_frames": self.transition_frames,
                 "opacity": self.opacity, "scale": self.scale,
+                "background_blur": self.background_blur,
+                "focus_x": self.focus_x,
                 "volume": self.volume, "row": self.row, "fps": self.fps,
                 "timeline_fps": self.timeline_fps,
                 "source_count": self.source_count,
@@ -18854,6 +18902,8 @@ class VideoClip:
         clip.transition_frames = max(0, int(data.get("transition_frames", 12)))
         clip.opacity = max(0.0, min(1.0, float(data.get("opacity", 1.0))))
         clip.scale = max(0.05, min(1.0, float(data.get("scale", 1.0))))
+        clip.background_blur = max(0.0, min(100.0, float(data.get("background_blur", 0.0) or 0.0)))
+        clip.focus_x = max(0.05, min(0.95, float(data.get("focus_x", 0.5) or 0.5)))
         clip.volume = max(0, min(200, int(data.get("volume", 100))))
         clip.row = max(0, int(data.get("row", 0) or 0))
         clip.fps = float(data.get("fps", 30.0) or 30.0)
@@ -19250,6 +19300,8 @@ class VideoProject:
         second.time_map = copy.deepcopy(clip.time_map)
         second.opacity = clip.opacity
         second.scale = clip.scale
+        second.background_blur = clip.background_blur
+        second.focus_x = clip.focus_x
         second.volume = clip.volume
         second.row = clip.row
         if clip.kind == "video":
@@ -19393,7 +19445,40 @@ class VideoProject:
         rgb = self._source_frame(clip, local, size)
         if rgb is None:
             return np.zeros((height, width, 3), np.uint8)
-        return fit_frame_cover(rgb, width, height)
+        try:
+            focus = float(getattr(clip, "focus_x", 0.5))
+        except (TypeError, ValueError):
+            focus = 0.5
+        focus = max(0.0, min(1.0, focus))
+        if abs(focus - 0.5) < 1e-6:
+            cover = fit_frame_cover(rgb, width, height)
+        else:
+            cover = fit_frame_cover_focus(rgb, width, height, focus)
+        try:
+            blur = float(getattr(clip, "background_blur", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            blur = 0.0
+        if blur <= 0.0:
+            return cover
+        blur = max(1.0, min(100.0, blur))
+        side = min(width, height)
+        sigma = max(2.0, min(80.0, side * (blur / 100.0) * 0.04))
+        backdrop = cv2.GaussianBlur(cover, (0, 0), sigma)
+        src_h, src_w = rgb.shape[:2]
+        if src_w <= 0 or src_h <= 0:
+            return np.ascontiguousarray(backdrop)
+        scale = min(width / float(src_w), height / float(src_h))
+        nw = max(1, min(width, int(round(src_w * scale))))
+        nh = max(1, min(height, int(round(src_h * scale))))
+        if (nw, nh) == (width, height):
+            return np.ascontiguousarray(cover)
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        small = cv2.resize(rgb, (nw, nh), interpolation=interp)
+        left = (width - nw) // 2
+        top = (height - nh) // 2
+        out = np.array(backdrop, dtype=np.uint8, copy=True)
+        out[top:top + nh, left:left + nw] = small
+        return np.ascontiguousarray(out)
 
     def _render_main(self, frame, size):
         width, height = size
@@ -20106,6 +20191,215 @@ class VideoProject:
             clip.fps = float(clip.fps or project.fps)
             clip.timeline_fps = float(project.fps)
         return project
+
+    def detect_jump_cuts(self, threshold=0.28, samples=90):
+        """Split main clips where the picture changes fast, to mark jump cuts."""
+        cuts = []
+        for clip in list(self.clips):
+            if clip.kind != "video":
+                continue
+            length = clip.length()
+            if length < 4:
+                continue
+            count = max(2, min(int(samples), length))
+            locals_ = sorted({int(round(i * (length - 1) / float(count - 1)))
+                              for i in range(count)})
+            frames = []
+            kept = []
+            for local in locals_:
+                frame = self._source_frame(clip, local)
+                if frame is None:
+                    continue
+                arr = np.asarray(frame)
+                if arr.ndim == 3:
+                    gray = arr[:, :, :3].astype(np.float32).mean(axis=2)
+                elif arr.ndim == 2:
+                    gray = arr.astype(np.float32)
+                else:
+                    continue
+                if gray.size == 0:
+                    continue
+                try:
+                    small = cv2.resize(gray, (32, 18),
+                                       interpolation=cv2.INTER_AREA)
+                except Exception:
+                    small = gray
+                if float(small.max()) > 1.5:
+                    small = small / 255.0
+                frames.append(small)
+                kept.append(local)
+            for hit in creator.scene_cut_positions(frames, threshold):
+                if hit <= 0 or hit >= len(kept):
+                    continue
+                cut = int(clip.start + kept[hit])
+                if clip.start < cut < clip.end_frame():
+                    cuts.append(cut)
+        made = []
+        for cut in sorted(set(cuts)):
+            if self.split_at(cut, "main") is not None:
+                made.append(cut)
+        return made
+
+    def trim_silence(self, threshold_db=-40.0, min_silence=0.35, pad=0.08):
+        """Cut long quiet gaps out of the voice sound and close the holes."""
+        music = self.music_path
+        self.music_path = ""
+        try:
+            audio = self.build_audio(self.duration_seconds())
+        finally:
+            self.music_path = music
+        if audio is None:
+            return {"removed": [], "removed_seconds": 0.0, "cuts": 0}
+        data, rate = audio
+        total = float(self.duration_seconds())
+        ranges = creator.silence_ranges(data, rate, threshold_db, min_silence, pad)
+        clean = []
+        for start, end in ranges:
+            start = max(0.0, float(start))
+            end = min(total, float(end))
+            if end - start >= 1.0 / max(1.0, float(self.fps)):
+                clean.append((start, end))
+        if not clean:
+            return {"removed": [], "removed_seconds": 0.0, "cuts": 0}
+        fps = max(1.0, float(self.fps))
+        removed_frames = []
+        for start, end in clean:
+            first = int(round(start * fps))
+            last = int(round(end * fps))
+            if last > first:
+                removed_frames.append((first, last))
+        if not removed_frames:
+            return {"removed": [], "removed_seconds": 0.0, "cuts": 0}
+        clean = [(first / fps, last / fps) for first, last in removed_frames]
+
+        def map_frame_units(value):
+            value = float(value)
+            gone = 0.0
+            for first, last in removed_frames:
+                if value <= first:
+                    break
+                gone += max(0.0, min(value, last) - first)
+            return max(0.0, value - gone)
+
+        def map_time(when):
+            return map_frame_units(float(when) * fps) / fps
+
+        def shift_frame(frame):
+            return int(round(map_frame_units(float(frame))))
+        new_clips = []
+        for clip in sorted(self.clips, key=lambda c: c.start):
+            clip_start, clip_end = clip.start, clip.end_frame()
+            cursor = clip_start
+            keep = []
+            for first, last in removed_frames:
+                if last <= cursor or first >= clip_end:
+                    continue
+                if first > cursor:
+                    keep.append((cursor, min(first, clip_end)))
+                cursor = max(cursor, last)
+            if cursor < clip_end:
+                keep.append((cursor, clip_end))
+            for index, (start, end) in enumerate(keep):
+                if end <= start:
+                    continue
+                offset = start - clip_start
+                length = end - start
+                if offset == 0 and length == clip.length():
+                    piece = clip
+                else:
+                    piece = VideoClip.from_dict(copy.deepcopy(clip.to_dict()))
+                    if clip.kind == "image":
+                        piece.duration = length
+                    else:
+                        if clip._tm():
+                            when = (clip.frame_time(clip.in_frame)
+                                    + offset / max(1e-6, float(clip.timeline_fps or fps)))
+                            src_index = clip.frame_at_time(when)
+                        else:
+                            ratio = max(1e-6, float(clip.fps or fps)
+                                        / float(clip.timeline_fps or fps))
+                            src_index = int(clip.in_frame) + int(round(offset * ratio))
+                        limit = clip.source_frames() or clip.source_count
+                        if limit:
+                            src_index = min(max(0, int(limit) - 1), int(src_index))
+                        piece.in_frame = int(src_index)
+                        piece.out_frame = None
+                        piece.set_length(length)
+                    if index > 0:
+                        piece.transition = "none"
+                piece.start = shift_frame(start)
+                piece.track = "main"
+                new_clips.append(piece)
+        self.clips = sorted(new_clips, key=lambda c: c.start)
+        kept_caps = []
+        for cap in self.captions:
+            old_start = float(cap.get("start", 0.0))
+            old_end = float(cap.get("end", 0.0))
+            cap_start = map_time(old_start)
+            cap_end = map_time(old_end)
+            if cap_end - cap_start >= 0.12:
+                new_cap = dict(cap)
+                new_cap["start"] = round(cap_start, 3)
+                new_cap["end"] = round(cap_end, 3)
+                kept_caps.append(new_cap)
+        self.captions = kept_caps
+        kept_audio = []
+        for item in self.audio_clips:
+            new_item = dict(item)
+            old_start = float(item.get("start", 0.0) or 0.0)
+            new_start = map_time(old_start)
+            if item.get("end") is not None:
+                old_end = max(old_start, float(item.get("end") or 0.0))
+                new_end = map_time(old_end)
+                if new_end - new_start < 0.05:
+                    continue
+                new_item["end"] = round(new_end, 3)
+            new_item["start"] = round(new_start, 3)
+            kept_audio.append(new_item)
+        self.audio_clips = kept_audio
+        for clip in self.overlays:
+            clip.start = shift_frame(clip.start)
+        self.overlays.sort(key=lambda c: c.start)
+        self.selected = ("main", -1)
+        self.touch()
+        return {"removed": clean, "cuts": len(clean),
+                "removed_seconds": float(sum(end - start for start, end in clean))}
+
+    def auto_reframe_916(self):
+        """Find the speaker in each main clip and make the frame 9:16."""
+        if not self.clips:
+            return {}
+        focuses = {}
+        for clip in self.clips:
+            length = clip.length()
+            count = min(7, max(1, length))
+            points = []
+            for i in range(count):
+                local = (int(round(i * (length - 1) / float(count - 1)))
+                         if count > 1 else 0)
+                frame = self._source_frame(clip, local)
+                if frame is None:
+                    continue
+                points.append(creator.estimate_subject_x(frame))
+            if points:
+                focus = float(np.median(points))
+            else:
+                focus = float(getattr(clip, "focus_x", 0.5) or 0.5)
+            clip.focus_x = max(0.05, min(0.95, focus))
+            focuses[clip.label] = clip.focus_x
+        if not creator.is_vertical_size(self.width, self.height):
+            self.width, self.height = 1080, 1920
+        self.touch()
+        return focuses
+
+    def blur_background(self, amount=65):
+        """Blur a backdrop behind every main clip on the timeline."""
+        value = max(0.0, min(100.0, float(amount)))
+        for clip in self.clips:
+            clip.background_blur = value
+        if self.clips:
+            self.touch()
+        return len(self.clips)
 
     def close(self):
         self.sources.close()
@@ -21256,7 +21550,8 @@ class VideoExportDialog(QDialog):
         form.addRow("Frame rate:", self.spin_fps)
         path_row = QHBoxLayout()
         default_name = (project.title or "video").replace("/", "_").replace("\\", "_")
-        self.edit_path = QLineEdit(os.path.join(data_subfolder("exports"), default_name + ".mp4"))
+        self.edit_path = QLineEdit(os.path.join(default_export_folder(parent),
+                                               default_name + ".mp4"))
         btn_browse = QPushButton("Browse...")
         btn_browse.clicked.connect(self._browse)
         path_row.addWidget(self.edit_path, 1)
@@ -21315,6 +21610,14 @@ class PublishDialog(QDialog):
         self.lbl_spec.setWordWrap(True)
         self.lbl_spec.setStyleSheet("color: #a1a1aa; font-size: 11px;")
         form.addRow("Spec:", self.lbl_spec)
+        self.lbl_limits = QLabel("")
+        self.lbl_limits.setWordWrap(True)
+        self.lbl_limits.setStyleSheet("color: #a1a1aa; font-size: 11px;")
+        form.addRow("Limits:", self.lbl_limits)
+        self.lbl_warning = QLabel("")
+        self.lbl_warning.setWordWrap(True)
+        self.lbl_warning.setStyleSheet("color: #fca5a5; font-weight: bold;")
+        form.addRow("", self.lbl_warning)
         self.check_audio = QCheckBox("Include sound")
         self.check_audio.setChecked(True)
         form.addRow("", self.check_audio)
@@ -21342,6 +21645,14 @@ class PublishDialog(QDialog):
         row = PLATFORM_PRESETS.get(name, (1920, 1080, name, ""))
         w, h = int(row[0]), int(row[1])
         self.lbl_spec.setText(row[3])
+        try:
+            self.lbl_limits.setText(platform_limit_text(name))
+            duration = float(self.project.duration_seconds())
+            warnings = platform_warnings(name, duration, w, h)
+        except Exception:
+            warnings = []
+        self.lbl_warning.setText("\n".join(warnings))
+        self.lbl_warning.setVisible(bool(warnings))
         base = (self.project.title or "video").replace(" ", "_")
         self.lbl_file.setText(f"Will write {base}_{name.replace(' ', '_')}_{w}x{h}.mp4")
 
@@ -21350,7 +21661,7 @@ class PublishDialog(QDialog):
         row = PLATFORM_PRESETS.get(name, (1920, 1080, name, ""))
         w, h = int(row[0]), int(row[1])
         folder = QFileDialog.getExistingDirectory(self, "Where to put the file",
-                                                  data_subfolder("exports"))
+                                                  default_export_folder(self.parent()))
         if not folder:
             return None
         base = (self.project.title or "video").replace(" ", "_").replace("/", "_")
@@ -21484,7 +21795,7 @@ class VideoSaveAsDialog(QDialog):
 
         path_row = QHBoxLayout()
         base = (project.title or "video").replace("/", "_").replace("\\", "_")
-        self.edit_path = QLineEdit(os.path.join(data_subfolder("exports"),
+        self.edit_path = QLineEdit(os.path.join(default_export_folder(parent),
                                                 base + ".mp4"))
         btn_browse = QPushButton("Browse...")
         btn_browse.clicked.connect(self._browse)
@@ -24695,8 +25006,8 @@ def run_selfcheck(out_path):
         result["stage"] = "done"
     except Exception as exc:
         result["error"] = "%s: %s" % (type(exc).__name__, exc)
-    wanted = ["&File", "&Edit", "&View", "&Mode", "&Macro", "&Sketch",
-              "&Part Design", "&Windows", "&Help"]
+    wanted = ["&File", "&Edit", "&View", "&Mode", "&Workstation", "&Macro",
+              "&Sketch", "&Part Design", "&Windows", "&Help"]
     brand = [name for name in result["menus"]
              if name in ("&Brand Kit: On", "&Brand Kit: Off")]
     image_menus = result.get("image_menus") or []
@@ -24848,6 +25159,26 @@ def main():
 # namespace stays the one place that holds the shared names, so tests and
 # callers that change an omp.<name> value still reach the moved classes.
 # A moved module imported by itself loads this file and gets the same names.
+# Creator studio helpers are shared with the tab and dialog modules.
+creator = omp_creator
+PLATFORM_LIMITS = omp_creator.PLATFORM_LIMITS
+STARTER_TEMPLATES = omp_creator.STARTER_TEMPLATES
+SOUND_EFFECTS = omp_creator.SOUND_EFFECTS
+CAPTION_STYLE_PRESETS = omp_creator.CAPTION_STYLE_PRESETS
+platform_warnings = omp_creator.platform_warnings
+platform_limit_text = omp_creator.platform_limit_text
+publish_checklist = omp_creator.publish_checklist
+apply_caption_style = omp_creator.apply_caption_style
+clean_voice = omp_creator.clean_voice
+make_sound_effect = omp_creator.make_sound_effect
+sound_effect_names = omp_creator.sound_effect_names
+starter_recipe = omp_creator.starter_recipe
+build_starter_picture = omp_creator.build_starter_picture
+build_carousel_slides = omp_creator.build_carousel_slides
+safe_zone_rects = omp_creator.safe_zone_rects
+is_vertical_size = omp_creator.is_vertical_size
+draw_safe_zones = omp_creator.draw_safe_zones
+
 import omp_core.runtime as _omp_runtime
 
 _omp_runtime.set_app_globals(globals())

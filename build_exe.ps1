@@ -21,7 +21,8 @@ Set-Location $PSScriptRoot
 # PyInstaller writes new .spec files on every build. Put these names back when
 # a build leaves any of them out.
 $splitHiddenImports = @("omp_engine", "omp_tab_3d", "omp_tab_audio",
-                        "omp_tab_video", "omp_app", "omp_core.runtime")
+                        "omp_tab_video", "omp_app", "omp_creator",
+                        "omp_core.runtime")
 
 function Repair-SpecHiddenImports([string]$SpecPath) {
     if (-not (Test-Path $SpecPath)) { return }
@@ -164,7 +165,7 @@ python -m PyInstaller --noconfirm --onedir --windowed `
     --hidden-import omp_video_worker `
     --hidden-import omp_engine --hidden-import omp_tab_3d `
     --hidden-import omp_tab_audio --hidden-import omp_tab_video `
-    --hidden-import omp_app `
+    --hidden-import omp_app --hidden-import omp_creator `
     --hidden-import omp_core.formats --hidden-import omp_core.widgets `
     --hidden-import omp_core.model --hidden-import omp_core.lazy `
     --hidden-import omp_core.runtime `
@@ -184,7 +185,7 @@ foreach ($name in @("omnipixel-v5.py", "omp_create_image.py",
                     "omp_preview_cache.py", "omp_support.py",
                     "omp_video_proxy.py", "omp_video_worker.py",
                     "omp_engine.py", "omp_tab_3d.py", "omp_tab_audio.py",
-                    "omp_tab_video.py", "omp_app.py",
+                    "omp_tab_video.py", "omp_app.py", "omp_creator.py",
                     "omp_freecad_pool.py", "README.md",
                     "build_exe.ps1", "OmniPixelStudio.iss", "requirements.txt",
                     "requirements-gpu.txt")) {
@@ -234,7 +235,7 @@ python -m PyInstaller --noconfirm --onefile --windowed `
     --hidden-import omp_video_worker `
     --hidden-import omp_engine --hidden-import omp_tab_3d `
     --hidden-import omp_tab_audio --hidden-import omp_tab_video `
-    --hidden-import omp_app `
+    --hidden-import omp_app --hidden-import omp_creator `
     --hidden-import omp_core.formats --hidden-import omp_core.widgets `
     --hidden-import omp_core.model --hidden-import omp_core.lazy `
     --hidden-import omp_core.runtime `
@@ -259,7 +260,7 @@ if ($cmd) {
 }
 
 $versionLine = Select-String -Path "omnipixel-v5.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
-$appVersion = "1.5.0"
+$appVersion = "1.5.1"
 if ($versionLine) { $appVersion = $versionLine.Matches[0].Groups[1].Value }
 
 if ($isccPath -ne "") {

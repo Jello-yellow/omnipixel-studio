@@ -6,17 +6,21 @@ window.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Optional
 
 from PyQt6.QtCore import (QEvent, QObject, QPointF, QRect, QRectF, QSize, Qt,
                           QTimer, pyqtSignal)
-from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon, QPainter,
-                         QPalette, QPen, QPixmap, QPolygonF)
-from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QDialog,
-                             QFrame, QHBoxLayout, QLabel, QLineEdit,
-                             QPushButton, QStyle, QStyledItemDelegate,
-                             QStyleOptionViewItem, QTextBrowser, QTreeWidget,
-                             QTreeWidgetItem, QVBoxLayout, QWidget)
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon,
+                         QKeySequence, QPainter, QPalette, QPen, QPixmap,
+                         QPolygonF)
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
+                             QComboBox, QDialog, QFileDialog, QFrame,
+                             QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit,
+                             QMessageBox, QPushButton, QStyle,
+                             QStyledItemDelegate, QStyleOptionViewItem,
+                             QTextBrowser, QTreeWidget, QTreeWidgetItem,
+                             QVBoxLayout, QWidget)
 
 
 class WheelGuard(QObject):
@@ -356,6 +360,12 @@ HELP_SECTIONS = [
          ("Ctrl+O", "Open an image. Camera RAW files work too."),
          ("Ctrl+N", "New blank canvas. Pick a size or a preset."),
          ("Ctrl+Shift+O", "Import an image as a new layer on top of the stack."),
+         ("Each tab", "Each tab has its own keys, listed under Image tab keys, "
+                        "Sound tab keys, Video tab keys and 3D tab keys. Open, save, "
+                        "export, record, play, fit, undo and full screen keep the "
+                        "same key where the tab has that job. Workstation &gt; "
+                        "Keyboard Shortcuts... changes a key and resets the "
+                        "defaults."),
          ("File &gt; Open Recent", "The last 8 files you opened."),
          ("Tab", "Hide or show both side panels, for more room to paint."),
          ("Ctrl+0", "Fit the whole picture on the screen."),
@@ -591,6 +601,108 @@ HELP_SECTIONS = [
          ("Keep the Base on the Plane", "Turning a body or resizing a shape on Z keeps the lowest point at the height it had, so nothing sinks under the work plane."),
          ("3D Position Z", "Z is the height of the bottom of the shape above the work plane. Z = 0 stands the shape on the plane. X = 0 and Y = 0 are the middle of the plane."),
      ]),
+
+    ("Sound tab keys",
+     "These keys work on a sound tab. Open, save, export, fit, undo and full "
+     "screen keep the same keys as on the other tabs.",
+     [
+         ("Ctrl+N", "New empty track."),
+         ("Ctrl+O", "Open a sound file."),
+         ("Ctrl+R", "Record from the microphone."),
+         ("Ctrl+Shift+O", "Add tracks from sound files."),
+         ("Ctrl+Shift+S", "Save the sound as a file."),
+         ("Ctrl+Shift+E", "Export the selection."),
+         ("Ctrl+Shift+M", "Export stems: one file for each track."),
+         ("Ctrl+Alt+M", "Open Music Studio."),
+         ("Ctrl+Alt+P", "Publish for a podcast or audiobook."),
+         ("Space / Shift+Space", "Play or pause, or stop."),
+         ("Ctrl+A / Ctrl+D", "Select all, or clear the selection."),
+         ("Ctrl+T", "Trim to the selection."),
+         ("Ctrl+L", "Silence the selection."),
+         ("Ctrl+Shift+R", "Reverse the selection."),
+         ("Ctrl+Alt+N", "Normalize the level."),
+         ("Ctrl+Shift+I", "Invert the phase."),
+         ("Ctrl+0 / Ctrl++ / Ctrl+-", "Fit the sound, zoom in and zoom out."),
+         ("Ctrl+Z / Ctrl+Shift+Z", "Undo and redo. Ctrl+Y also redoes."),
+         ("F11", "Full screen."),
+     ]),
+
+    ("Video tab keys",
+     "These keys work on a video tab. Open, save, export and full screen use "
+     "the same keys as on the other tabs.",
+     [
+         ("Ctrl+N", "New video project."),
+         ("Ctrl+O", "Open a video project."),
+         ("Ctrl+S", "Save the video project."),
+         ("Ctrl+Shift+S", "Save Video As."),
+         ("Ctrl+Alt+S", "Save As in any format."),
+         ("Ctrl+Shift+E", "Export the video."),
+         ("Ctrl+K", "Split the selected clip at the playhead."),
+         ("Delete", "Delete the selected clip."),
+         ("Space / Shift+Space", "Play or pause, or stop."),
+         ("Ctrl+R", "Record the screen or the webcam."),
+         ("Ctrl+Alt+V", "Add a video."),
+         ("Ctrl+I", "Add a picture."),
+         ("Ctrl+M", "Add music."),
+         ("Ctrl+T", "Add text or a caption."),
+         ("Ctrl+Shift+T", "Auto transcribe with Whisper."),
+         ("Ctrl+Shift+O", "Import captions (SRT)."),
+         ("Ctrl+Shift+C", "Export captions (SRT)."),
+         ("Ctrl+Shift+N", "Add an audio row."),
+         ("Ctrl+Shift+P", "Add a PIP row."),
+         ("Ctrl+Alt+P", "Publish the video."),
+         ("F11", "Full screen."),
+     ]),
+
+    ("3D tab keys",
+     "These keys work on a 3D tab. Open, save, export, fit, undo and full "
+     "screen use the same keys as on the other tabs. The number keys follow "
+     "FreeCAD.",
+     [
+         ("Ctrl+N", "New 3D object."),
+         ("Ctrl+O", "Open a 3D object."),
+         ("Ctrl+Shift+O", "Import an STL or OBJ file."),
+         ("Ctrl+Shift+E", "Export STL."),
+         ("Ctrl+Shift+S", "Export OBJ."),
+         ("Ctrl+0", "Fit all."),
+         ("0 / 1 / 2 / 3", "Isometric, front, top and right views."),
+         ("S / L", "Create a sketch, then draw a line."),
+         ("Delete", "Delete the selected sketch constraint."),
+         ("B", "Create a body."),
+         ("A / Shift+A", "Add an additive box or cylinder."),
+         ("P / Shift+P", "Pad or pocket the sketch."),
+         ("Shift+B", "Boolean: combine the shapes."),
+         ("E", "Build the exact solid with FreeCAD."),
+         ("F", "Open the model in FreeCAD."),
+         ("G", "Check the geometry."),
+         ("T", "Open the Texture Painter."),
+         ("Ctrl+P", "Print Prep (slicer)."),
+         ("W", "Open World Builder."),
+         ("Ctrl+Z / Ctrl+Y", "Undo and redo. Ctrl+Shift+Z also redoes."),
+         ("F11", "Full screen."),
+     ]),
+
+    ("Change the keys",
+     "Change any key, save it and put the defaults back.",
+     [
+         ("Workstation &gt; Keyboard Shortcuts...",
+          "Opens the key editor. Pick a tab, pick a command, press the new keys "
+          "in the box and choose Apply Key."),
+         ("Ctrl+Alt+K", "Opens the Keyboard Shortcuts window from any tab."),
+         ("Apply Key", "Sets the key for the chosen command. Clear Key gives "
+                       "the command no key."),
+         ("Swap Keys or Replace", "When another command on the tab uses the "
+                                  "key, the editor offers to swap the two keys "
+                                  "or clear the other command."),
+         ("Reset This Key / Reset Tab / Reset All", "Puts one key, one tab or "
+                                                    "every key back to the default."),
+         ("Apply", "Saves your keys in shortcuts.json in the OmniPixel config "
+                   "folder. They load at the next start."),
+         ("Export... / Import...", "Writes your keys to a file, or reads a file "
+                                   "made on another computer."),
+         ("Search Tools, Shortcuts & Tool Guide", "Both windows show the keys "
+                                                  "in use now, after a change."),
+     ]),
 ]
 
 
@@ -618,7 +730,8 @@ class ToolSearchDialog(QDialog):
         layout.addWidget(title)
 
         hint = QLabel("Every menu command, toolbar button and panel button is here. "
-                      "Type a name, a menu or a key.")
+                      "Type a name, a menu or a key. The Key column shows the keys "
+                      "in use now.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #a1a1aa;")
         layout.addWidget(hint)
@@ -658,6 +771,11 @@ class ToolSearchDialog(QDialog):
         self.status.setStyleSheet("color: #fca5a5;")
         row.addWidget(self.status)
         row.addStretch()
+        self.shortcuts_btn = QPushButton("Keyboard Shortcuts...")
+        self.shortcuts_btn.setToolTip("Change, save or reset the keys of every tab")
+        self.shortcuts_btn.setAutoDefault(False)
+        self.shortcuts_btn.clicked.connect(self._open_shortcuts)
+        row.addWidget(self.shortcuts_btn)
         self.open_btn = QPushButton("Open")
         self.open_btn.setObjectName("primary")
         self.open_btn.setAutoDefault(False)
@@ -743,6 +861,14 @@ class ToolSearchDialog(QDialog):
             item = self.results.topLevelItem(0)
         self._open_current(item)
 
+    def _open_shortcuts(self):
+        """Close this search and open the keyboard shortcut editor."""
+        app = self.app_ref
+        self.accept()
+        opener = getattr(app, "open_shortcut_editor", None)
+        if callable(opener):
+            QTimer.singleShot(0, opener)
+
     def _open_current(self, item=None, _column=0):
         if item is None:
             item = self.results.currentItem()
@@ -789,8 +915,9 @@ class HelpGuideDialog(QDialog):
         layout.addWidget(title)
 
         sub = QLabel("Every tool, key and feature, grouped by the job you want to do. "
-                     "Type in the box to find one, or use Search Every Tool for "
-                     "every menu and button command.")
+                     "The keys show what is in use now. Type in the box to find one, "
+                     "use Change Shortcuts to change a key, or use Search Every Tool "
+                     "for every menu and button command.")
         sub.setWordWrap(True)
         sub.setStyleSheet("color: #a1a1aa;")
         layout.addWidget(sub)
@@ -817,6 +944,10 @@ class HelpGuideDialog(QDialog):
         self.count.setStyleSheet("color: #a1a1aa;")
         row.addWidget(self.count)
         row.addStretch()
+        self.shortcuts_btn = QPushButton("Change Shortcuts...")
+        self.shortcuts_btn.setToolTip("Change, save or reset the keys of every tab")
+        self.shortcuts_btn.clicked.connect(self._open_shortcuts)
+        row.addWidget(self.shortcuts_btn)
         search_btn = QPushButton("Search Every Tool...")
         search_btn.setToolTip("Search every menu and toolbar command")
         search_btn.clicked.connect(self._search_tools)
@@ -835,6 +966,14 @@ class HelpGuideDialog(QDialog):
         app = self.app_ref
         self.accept()
         QTimer.singleShot(0, app.open_tool_search)
+
+    def _open_shortcuts(self):
+        """Close this guide and open the keyboard shortcut editor."""
+        app = self.app_ref
+        self.accept()
+        opener = getattr(app, "open_shortcut_editor", None)
+        if callable(opener):
+            QTimer.singleShot(0, opener)
 
     def _fit_to_screen(self):
         """Pick a size that fits the screen, with room to spare."""
@@ -855,7 +994,7 @@ class HelpGuideDialog(QDialog):
             "and PSD export.</p>",
         ]
         shown = 0
-        for title, intro, rows in HELP_SECTIONS:
+        for title, intro, rows in self._sections():
             hits = rows
             if query:
                 hits = [r for r in rows
@@ -885,3 +1024,704 @@ class HelpGuideDialog(QDialog):
             self.count.setText(f"{shown} entries")
         parts.append("</body></html>")
         self.view.setHtml("".join(parts))
+
+    DEFAULT_TAB_INTROS = {
+        "image": "Keys on an image tab. Open, save, export, fit, undo and full "
+                 "screen keep the same keys where the tab has that job.",
+        "audio": "Keys on a sound tab. Open, save, export, fit, undo and full "
+                 "screen keep the same keys where the tab has that job.",
+        "video": "Keys on a video tab. Open, save, export and full screen keep "
+                 "the same keys where the tab has that job.",
+        "3d": "Keys on a 3D tab. Open, save, export, fit, undo and full screen "
+              "keep the same keys where the tab has that job. The number keys "
+              "follow FreeCAD.",
+    }
+    TAB_TITLES = {"image": "Image tab keys", "audio": "Sound tab keys",
+                  "video": "Video tab keys", "3d": "3D tab keys"}
+    LIVE_TITLES = ("Image tab keys", "Sound tab keys", "Video tab keys",
+                   "3D tab keys", "Change the keys")
+
+    def _sections(self):
+        """The guide rows, with the keys in use now instead of the defaults."""
+        app = self.app_ref
+        builder = getattr(app, "shortcut_entries", None)
+        entries = []
+        if callable(builder):
+            try:
+                entries = builder()
+            except Exception:
+                entries = []
+        image_keys = {}
+        if entries:
+            for entry in entries:
+                if "image" in entry["kinds"] and entry["default"]:
+                    image_keys.setdefault(entry["default"], entry["key"])
+        sections = []
+        for title, intro, rows in HELP_SECTIONS:
+            if title in self.LIVE_TITLES:
+                continue
+            new_rows = []
+            for keys, text in rows:
+                new_rows.append((self._swap_key_label(keys, image_keys),
+                                 self._swap_key_words(text, image_keys)))
+            sections.append((title, intro, new_rows))
+        if entries:
+            for kind in ("image", "audio", "video", "3d"):
+                rows = []
+                for entry in entries:
+                    if kind not in entry["kinds"]:
+                        continue
+                    key = entry["key"] or "No key"
+                    desc = "<b>%s</b> &mdash; %s" % (entry["name"],
+                                                    entry["menu"])
+                    if entry.get("changed"):
+                        desc += (" <span style='color:#fbbf24;'>(changed; "
+                                 "default %s)</span>"
+                                 % (entry.get("default") or "No key"))
+                    rows.append((key, desc))
+                sections.append((self.TAB_TITLES[kind],
+                                 self.DEFAULT_TAB_INTROS[kind], rows))
+            quick = next((entry["key"] for entry in entries
+                          if entry["name"] == "Keyboard Shortcuts..."), "")
+            sections.append((
+                "Change the keys",
+                "Change any key, save it and put the defaults back.",
+                [
+                    ("Workstation &gt; Keyboard Shortcuts...",
+                     "Opens the key editor. Pick a tab, pick a command, press "
+                     "the new keys in the box and choose Apply Key."),
+                    (quick or "No key",
+                     "Opens the Keyboard Shortcuts window from any tab."),
+                    ("Apply Key", "Sets the key for the chosen command. Clear "
+                                  "Key gives the command no key."),
+                    ("Swap Keys or Replace",
+                     "When another command on the tab uses the key, the "
+                     "editor offers to swap the two keys or clear the other "
+                     "command."),
+                    ("Reset This Key / Reset Tab / Reset All",
+                     "Puts one key, one tab or every key back to the default."),
+                    ("Apply", "Saves your keys in shortcuts.json in the "
+                              "OmniPixel config folder. They load at the next "
+                              "start."),
+                    ("Export... / Import...",
+                     "Writes your keys to a file, or reads a file made on "
+                     "another computer."),
+                ]))
+        return sections
+
+    @staticmethod
+    def _swap_key_label(label, mapping):
+        if not mapping:
+            return label
+        if label in mapping:
+            return mapping[label] or "No key"
+        parts = label.split(" / ")
+        if len(parts) > 1:
+            out = []
+            for part in parts:
+                if part in mapping:
+                    out.append(mapping[part] or "No key")
+                else:
+                    out.append(part)
+            return " / ".join(out)
+        return label
+
+    @staticmethod
+    def _swap_key_words(text, mapping):
+        if not mapping:
+            return text
+        for old in sorted(mapping, key=len, reverse=True):
+            if "+" not in old:
+                continue
+            new = mapping[old] or "no key"
+            if old != new and old in text:
+                text = text.replace(old, new)
+        return text
+
+
+class ShortcutEditorDialog(QDialog):
+    """Change, save and reset the keyboard shortcuts of every tab."""
+
+    TABS = (("all", "All tabs"), ("image", "Image"), ("audio", "Sound"),
+            ("video", "Video"), ("3d", "3D"))
+
+    def __init__(self, app_ref: Any) -> None:
+        super().__init__(app_ref)
+        self.app_ref = app_ref
+        self.setWindowTitle("Keyboard Shortcuts")
+        self.setModal(True)
+        self.resize(980, 640)
+        self.setMinimumSize(760, 480)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(8)
+
+        title = QLabel("Keyboard Shortcuts")
+        title.setStyleSheet("font-size: 18px; font-weight: bold;")
+        layout.addWidget(title)
+
+        sub = QLabel(
+            "Change the key of any command in the list. Pick a tab and a "
+            "command, press the keys in the box and choose Apply Key. If "
+            "another command on the tab uses the key, you can swap the two "
+            "keys or clear the other command. Apply saves your keys. Reset "
+            "puts the defaults back.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #a1a1aa;")
+        layout.addWidget(sub)
+
+        filters = QHBoxLayout()
+        filters.setSpacing(8)
+        filters.addWidget(QLabel("Tab:"))
+        self.tab_combo = QComboBox()
+        for key, label in self.TABS:
+            self.tab_combo.addItem(label, key)
+        self.tab_combo.setMinimumWidth(130)
+        self.tab_combo.currentIndexChanged.connect(self._refresh)
+        filters.addWidget(self.tab_combo)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Find a command, a menu, a tab or a key...")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self._refresh)
+        filters.addWidget(self.search, 1)
+
+        self.changed_only = QCheckBox("Only changed keys")
+        self.changed_only.toggled.connect(self._refresh)
+        filters.addWidget(self.changed_only)
+        layout.addLayout(filters)
+
+        self.results = QTreeWidget()
+        self.results.setHeaderLabels(["Command", "Menu", "Tabs", "Key",
+                                      "Default"])
+        self.results.setRootIsDecorated(False)
+        self.results.setUniformRowHeights(True)
+        self.results.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection)
+        self.results.setColumnWidth(0, 270)
+        self.results.setColumnWidth(1, 150)
+        self.results.setColumnWidth(2, 110)
+        self.results.setColumnWidth(3, 150)
+        self.results.setColumnWidth(4, 150)
+        self.results.setStyleSheet(
+            "QTreeWidget { background-color: #1f1f23; color: #f4f4f5;"
+            " border: 1px solid #3f3f46; border-radius: 6px; }"
+            "QTreeWidget::item { padding: 4px; }"
+            "QTreeWidget::item:selected { background-color: #2563eb;"
+            " color: #ffffff; }"
+            "QHeaderView::section { background-color: #27272a;"
+            " color: #d4d4d8; border: 0px; padding: 4px; }")
+        self.results.itemSelectionChanged.connect(self._selection_changed)
+        self.results.itemDoubleClicked.connect(self._begin_edit)
+        layout.addWidget(self.results, 1)
+
+        edit_row = QHBoxLayout()
+        edit_row.setSpacing(8)
+        self.target_label = QLabel("Pick a command above.")
+        self.target_label.setStyleSheet("color: #d4d4d8;")
+        self.target_label.setMinimumWidth(220)
+        edit_row.addWidget(self.target_label, 1)
+        edit_row.addWidget(QLabel("New keys:"))
+        self.key_edit = QKeySequenceEdit()
+        if hasattr(self.key_edit, "setMaximumSequenceLength"):
+            self.key_edit.setMaximumSequenceLength(1)
+        self.key_edit.setMinimumWidth(190)
+        self.key_edit.setEnabled(False)
+        self.key_edit.setToolTip(
+            "Click the box and press the new keys. Use Clear Key to remove "
+            "the key.")
+        self.key_edit.keySequenceChanged.connect(self._key_typed)
+        self.key_edit.installEventFilter(self)
+        edit_row.addWidget(self.key_edit)
+        self.apply_key_btn = QPushButton("Apply Key")
+        self.apply_key_btn.setObjectName("primary")
+        self.apply_key_btn.setEnabled(False)
+        self.apply_key_btn.clicked.connect(self._apply_key_clicked)
+        edit_row.addWidget(self.apply_key_btn)
+        self.clear_key_btn = QPushButton("Clear Key")
+        self.clear_key_btn.setEnabled(False)
+        self.clear_key_btn.setToolTip("Give this command no key.")
+        self.clear_key_btn.clicked.connect(self._clear_key_clicked)
+        edit_row.addWidget(self.clear_key_btn)
+        self.reset_key_btn = QPushButton("Reset This Key")
+        self.reset_key_btn.setEnabled(False)
+        self.reset_key_btn.setToolTip(
+            "Put this command back on its default key.")
+        self.reset_key_btn.clicked.connect(self._reset_key_clicked)
+        edit_row.addWidget(self.reset_key_btn)
+        layout.addLayout(edit_row)
+
+        info_row = QHBoxLayout()
+        self.count_label = QLabel("")
+        self.count_label.setStyleSheet("color: #a1a1aa;")
+        info_row.addWidget(self.count_label)
+        info_row.addStretch()
+        self.status_label = QLabel("")
+        self.status_label.setStyleSheet("color: #a1a1aa;")
+        info_row.addWidget(self.status_label)
+        layout.addLayout(info_row)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.reset_tab_btn = QPushButton("Reset Tab")
+        self.reset_tab_btn.setToolTip(
+            "Put every key of the chosen tab back to its default.")
+        self.reset_tab_btn.clicked.connect(self._reset_tab_clicked)
+        buttons.addWidget(self.reset_tab_btn)
+        self.reset_all_btn = QPushButton("Reset All")
+        self.reset_all_btn.setToolTip(
+            "Put every key of every tab back to its default.")
+        self.reset_all_btn.clicked.connect(self._reset_all_clicked)
+        buttons.addWidget(self.reset_all_btn)
+        self.export_btn = QPushButton("Export...")
+        self.export_btn.setToolTip("Write your keys to a JSON file.")
+        self.export_btn.clicked.connect(self._export_clicked)
+        buttons.addWidget(self.export_btn)
+        self.import_btn = QPushButton("Import...")
+        self.import_btn.setToolTip("Read keys from a JSON file.")
+        self.import_btn.clicked.connect(self._import_clicked)
+        buttons.addWidget(self.import_btn)
+        buttons.addStretch()
+        close_btn = QPushButton("Cancel")
+        close_btn.clicked.connect(self.reject)
+        buttons.addWidget(close_btn)
+        self.apply_btn = QPushButton("Apply")
+        self.apply_btn.setObjectName("primary")
+        self.apply_btn.setToolTip("Save these keys and close this window.")
+        self.apply_btn.clicked.connect(self._apply_clicked)
+        buttons.addWidget(self.apply_btn)
+        layout.addLayout(buttons)
+
+        builder = getattr(app_ref, "shortcut_entries", None)
+        entries = builder() if callable(builder) else []
+        self._order = [entry["id"] for entry in entries]
+        self._entries = {entry["id"]: entry for entry in entries}
+        self._defaults = {entry["id"]: entry["default"] for entry in entries}
+        self._keys = {entry["id"]: entry["key"] for entry in entries}
+        self._refresh()
+        self.search.setFocus()
+
+    # --- filtering and display -------------------------------------------
+    def current_tab(self):
+        return self.tab_combo.currentData()
+
+    def set_tab_filter(self, kind):
+        index = self.tab_combo.findData(kind)
+        if index >= 0:
+            self.tab_combo.setCurrentIndex(index)
+
+    def set_search(self, text):
+        self.search.setText(text)
+
+    def set_only_changed(self, on):
+        self.changed_only.setChecked(bool(on))
+
+    def listed_ids(self):
+        out = []
+        for index in range(self.results.topLevelItemCount()):
+            item = self.results.topLevelItem(index)
+            out.append(item.data(0, Qt.ItemDataRole.UserRole))
+        return out
+
+    def _set_status(self, text, error=False):
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet(
+            "color: #fca5a5;" if error else "color: #a1a1aa;")
+
+    def _current_id(self):
+        item = self.results.currentItem()
+        if item is None:
+            items = self.results.selectedItems()
+            item = items[0] if items else None
+        return None if item is None else item.data(0, Qt.ItemDataRole.UserRole)
+
+    def _select_command(self, cmd_id):
+        for index in range(self.results.topLevelItemCount()):
+            item = self.results.topLevelItem(index)
+            if item.data(0, Qt.ItemDataRole.UserRole) == cmd_id:
+                self.results.setCurrentItem(item)
+                return True
+        return False
+
+    def _refresh(self, *_args):
+        kind = self.current_tab()
+        words = self.search.text().strip().lower().split()
+        only = self.changed_only.isChecked()
+        keep = self._current_id()
+        self.results.blockSignals(True)
+        self.results.clear()
+        shown = 0
+        for cid in self._order:
+            meta = self._entries[cid]
+            if kind != "all" and kind not in meta["kinds"]:
+                continue
+            key = self._keys.get(cid, "")
+            default = self._defaults.get(cid, "")
+            changed = key != default
+            if only and not changed:
+                continue
+            haystack = " ".join((meta["name"], meta["menu"], meta["tabs"],
+                                 key or "no key", default or "no key")).lower()
+            if words and not all(word in haystack for word in words):
+                continue
+            item = QTreeWidgetItem([meta["name"], meta["menu"],
+                                    meta["tabs"], key or "No key",
+                                    default or "No key"])
+            item.setData(0, Qt.ItemDataRole.UserRole, cid)
+            if changed:
+                item.setForeground(3, QBrush(QColor("#fbbf24")))
+                item.setToolTip(0, "%s (changed; default %s)"
+                                % (meta["name"], default or "No key"))
+                item.setToolTip(3, "Changed from %s. Use Reset This Key "
+                                   "to go back." % (default or "No key"))
+            elif not key:
+                item.setForeground(3, QBrush(QColor("#71717a")))
+            self.results.addTopLevelItem(item)
+            if cid == keep:
+                self.results.setCurrentItem(item)
+            shown += 1
+        self.results.blockSignals(False)
+        total = sum(1 for cid in self._order
+                    if kind == "all" or kind in self._entries[cid]["kinds"])
+        self.count_label.setText(
+            "%d of %d commands" % (shown, total) if shown != total
+            else "%d commands" % total)
+        pending = sum(1 for cid in self._order
+                      if self._keys.get(cid, "") != self._defaults.get(cid, ""))
+        self.apply_btn.setText("Apply (%d changed)" % pending if pending
+                               else "Apply")
+        self.reset_tab_btn.setEnabled(kind != "all")
+        self._selection_changed()
+        if pending:
+            self._set_status("%d key(s) changed. Press Apply to save them."
+                             % pending)
+        else:
+            self._set_status("Every key is the default.")
+
+    def _selection_changed(self):
+        cid = self._current_id()
+        has = cid is not None
+        self.key_edit.setEnabled(has)
+        self.key_edit.blockSignals(True)
+        self.key_edit.setKeySequence(QKeySequence())
+        self.key_edit.blockSignals(False)
+        self.apply_key_btn.setEnabled(False)
+        self.clear_key_btn.setEnabled(has)
+        self.reset_key_btn.setEnabled(
+            has and self._keys.get(cid) != self._defaults.get(cid))
+        if has:
+            meta = self._entries[cid]
+            shown = self._keys.get(cid) or "No key"
+            self.target_label.setText("Command: %s  (%s)  &mdash;  now: %s"
+                                      % (meta["name"], meta["menu"], shown))
+        else:
+            self.target_label.setText("Pick a command above.")
+
+    def _key_typed(self, sequence):
+        self.apply_key_btn.setEnabled(
+            self._current_id() is not None and not sequence.isEmpty())
+
+    def _begin_edit(self, item, _column=0):
+        self.results.setCurrentItem(item)
+        self.key_edit.setFocus()
+
+    def eventFilter(self, obj, event):
+        # QKeySequenceEdit lets Tab move the focus. Catch Tab so it can be
+        # used as a key too.
+        if obj is self.key_edit and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+                mods = event.modifiers() & (
+                    Qt.KeyboardModifier.ControlModifier
+                    | Qt.KeyboardModifier.AltModifier
+                    | Qt.KeyboardModifier.ShiftModifier
+                    | Qt.KeyboardModifier.MetaModifier)
+                combo = int(mods.value) | int(Qt.Key.Key_Tab.value)
+                sequence = QKeySequence(combo)
+                if not sequence.isEmpty():
+                    self.key_edit.setKeySequence(sequence)
+                    return True
+        return super().eventFilter(obj, event)
+
+    # --- changing keys ---------------------------------------------------
+    def _clashing_ids(self, cmd_id, key, keys=None):
+        if not key:
+            return []
+        keys = self._keys if keys is None else keys
+        kinds = self._entries[cmd_id]["kinds"]
+        found = []
+        for other in self._order:
+            if other == cmd_id or keys.get(other, "") != key:
+                continue
+            if any(kind in self._entries[other]["kinds"]
+                   for kind in kinds):
+                found.append(other)
+        return found
+
+    def _can_swap(self, cmd_id, other, old_key):
+        if not old_key:
+            return False
+        trial = dict(self._keys)
+        trial[cmd_id] = ""
+        return not self._clashing_ids(other, old_key, trial)
+
+    def _ask_conflict(self, cmd_id, key, clash_ids, old_key):
+        names = []
+        for other in clash_ids:
+            meta = self._entries[other]
+            names.append("%s (%s)" % (meta["name"], meta["tabs"]))
+        box = QMessageBox(self)
+        box.setWindowTitle("Key Already In Use")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("%s is already used by %s." % (key, ", ".join(names)))
+        box.setInformativeText(
+            "Use Swap Keys to give the other command your old key, or "
+            "Replace to clear the other key. Cancel keeps the keys as they are.")
+        swap_btn = None
+        if old_key and self._can_swap(cmd_id, clash_ids[0], old_key):
+            swap_btn = box.addButton("Swap Keys",
+                                     QMessageBox.ButtonRole.AcceptRole)
+        replace_btn = box.addButton("Replace",
+                                    QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if swap_btn is not None and clicked is swap_btn:
+            return "swap"
+        if clicked is replace_btn:
+            return "replace"
+        return "cancel"
+
+    def set_key(self, cmd_id, key, policy="ask"):
+        """Set one command's key in the dialog. policy: ask, swap, replace,
+        cancel or skip."""
+        if cmd_id not in self._keys:
+            return False
+        text = str(key or "").strip()
+        new_key = QKeySequence(text).toString() if text else ""
+        if text and not new_key:
+            self._set_status("That key cannot be used. Pick another key.",
+                             error=True)
+            return False
+        old_key = self._keys.get(cmd_id, "")
+        if new_key == old_key:
+            return True
+        clash_ids = self._clashing_ids(cmd_id, new_key)
+        if clash_ids:
+            if policy == "ask":
+                policy = self._ask_conflict(cmd_id, new_key, clash_ids,
+                                            old_key)
+            if policy in ("cancel", "skip", None):
+                return False
+            if policy == "replace":
+                for other in clash_ids:
+                    self._keys[other] = ""
+            elif policy == "swap":
+                first = clash_ids[0]
+                if old_key and self._can_swap(cmd_id, first, old_key):
+                    self._keys[first] = old_key
+                else:
+                    self._keys[first] = ""
+                for other in clash_ids[1:]:
+                    self._keys[other] = ""
+            else:
+                return False
+        self._keys[cmd_id] = new_key
+        self._refresh()
+        self._select_command(cmd_id)
+        return True
+
+    def _apply_key_clicked(self):
+        cid = self._current_id()
+        sequence = self.key_edit.keySequence()
+        if cid is None or sequence.isEmpty():
+            return
+        if not self.set_key(cid, sequence.toString(), policy="ask"):
+            self._set_status("No key changed.", error=True)
+            return
+        self.key_edit.setKeySequence(QKeySequence())
+        self._selection_changed()
+
+    def _clear_key_clicked(self):
+        cid = self._current_id()
+        if cid is not None:
+            self.set_key(cid, "", policy="ask")
+
+    def _reset_key_clicked(self):
+        cid = self._current_id()
+        if cid is not None and self.reset_key(cid):
+            self._set_status("Key put back on the default.")
+
+    # --- reset, import, export, apply ------------------------------------
+    def reset_key(self, cmd_id):
+        if cmd_id not in self._keys:
+            return False
+        self._keys[cmd_id] = self._defaults.get(cmd_id, "")
+        self._refresh()
+        self._select_command(cmd_id)
+        return True
+
+    def reset_tab(self, kind=None):
+        kind = self.current_tab() if kind is None else kind
+        if kind not in ("image", "audio", "video", "3d"):
+            return 0
+        count = 0
+        for cid in self._order:
+            if (kind in self._entries[cid]["kinds"]
+                    and self._keys.get(cid) != self._defaults.get(cid)):
+                self._keys[cid] = self._defaults[cid]
+                count += 1
+        self._refresh()
+        return count
+
+    def reset_all(self):
+        count = 0
+        for cid in self._order:
+            if self._keys.get(cid) != self._defaults.get(cid):
+                self._keys[cid] = self._defaults[cid]
+                count += 1
+        self._refresh()
+        return count
+
+    def _reset_tab_clicked(self):
+        kind = self.current_tab()
+        if kind == "all":
+            self._set_status("Pick a tab first.")
+            return
+        count = self.reset_tab(kind)
+        self._set_status("%d key(s) put back on the default." % count
+                         if count else "That tab already uses the default keys.")
+
+    def _reset_all_clicked(self):
+        count = self.reset_all()
+        self._set_status("%d key(s) put back on the default." % count
+                         if count else "Every key is already the default.")
+
+    def export_keys(self, path):
+        data = {"version": 1,
+                "overrides": {cid: key for cid, key in self._keys.items()
+                              if key != self._defaults.get(cid, "")}}
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=1)
+        return True
+
+    def import_keys(self, path):
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        raw = data.get("overrides", data) if isinstance(data, dict) else None
+        if not isinstance(raw, dict):
+            raise ValueError("This file is not a shortcuts file.")
+        proposed = dict(self._defaults)
+        applied_ids = []
+        skipped = 0
+        for cid, value in raw.items():
+            if cid not in self._keys:
+                continue
+            if not isinstance(value, str):
+                skipped += 1
+                continue
+            text = value.strip()
+            key = QKeySequence(text).toString() if text else ""
+            if text and not key:
+                skipped += 1
+                continue
+            if key != self._defaults.get(cid, ""):
+                proposed[cid] = key
+            applied_ids.append(cid)
+        if self._find_clashes(proposed):
+            # Keep the safe keys from a file that clashes with itself.
+            keys = dict(self._defaults)
+            accepted = []
+            for cid in applied_ids:
+                trial = dict(keys)
+                trial[cid] = proposed[cid]
+                if self._find_clashes(trial):
+                    skipped += 1
+                    continue
+                keys = trial
+                accepted.append(cid)
+            proposed = keys
+            applied_ids = accepted
+        self._keys = proposed
+        self._refresh()
+        return len(applied_ids), skipped
+
+    def _export_clicked(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Shortcuts", "shortcuts.json",
+            "Shortcut File (*.json);;All Files (*)")
+        if not path:
+            return
+        try:
+            self.export_keys(path)
+            self._set_status("Keys written to %s." % path)
+        except Exception as exc:
+            self._set_status("Could not write that file: %s" % exc, error=True)
+
+    def _import_clicked(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Shortcuts", "",
+            "Shortcut File (*.json);;All Files (*)")
+        if not path:
+            return
+        try:
+            applied, skipped = self.import_keys(path)
+        except Exception as exc:
+            self._set_status("Could not read that file: %s" % exc, error=True)
+            return
+        self._set_status(
+            "Imported %d key(s)%s. Press Apply to save them."
+            % (applied, ", %d skipped" % skipped if skipped else ""))
+
+    def _find_clashes(self, keys=None):
+        keys = self._keys if keys is None else keys
+        clashes = []
+        for kind in ("image", "audio", "video", "3d"):
+            by_key = {}
+            for cid in self._order:
+                if kind not in self._entries[cid]["kinds"]:
+                    continue
+                key = keys.get(cid, "")
+                if key:
+                    by_key.setdefault(key, []).append(cid)
+            for key, ids in by_key.items():
+                if len(ids) > 1:
+                    clashes.append((kind, key, ids))
+        return clashes
+
+    def _active_keys(self):
+        getter = getattr(self.app_ref, "shortcut_entries", None)
+        if callable(getter):
+            try:
+                return {entry["id"]: entry["key"] for entry in getter()}
+            except Exception:
+                pass
+        return dict(self._keys)
+
+    def apply_changes(self):
+        if self._find_clashes():
+            self._set_status(
+                "Two commands share a key on the same tab. Fix that first.",
+                error=True)
+            return False
+        keys = {cid: self._keys.get(cid, self._defaults.get(cid, ""))
+                for cid in self._order}
+        applier = getattr(self.app_ref, "apply_shortcut_keys", None)
+        saved = True
+        if callable(applier):
+            before = self._active_keys()
+            saved = applier(keys, save=True)
+            if not saved:
+                applier(before, save=False)
+        if not saved:
+            self._set_status(
+                "Could not save shortcuts.json. Check the config folder and "
+                "try again.", error=True)
+            return False
+        self.accept()
+        return True
+
+    def _apply_clicked(self):
+        self.apply_changes()

@@ -51,6 +51,8 @@ class VideoWorkspace(QWidget):
         # The preview size the user picks. It is not saved in the project,
         # and it never changes the export.
         self.preview_quality = "full"
+        # The overlay areas of the app on a vertical 9:16 preview.
+        self.show_safe_zones = True
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._abort_recording)
@@ -170,11 +172,19 @@ class VideoWorkspace(QWidget):
         self.lbl_time.setMinimumWidth(130)
         self.lbl_format = QLabel("")
         self.lbl_format.setStyleSheet("color: #71717a; font-size: 11px;")
+        self.check_safe_zones = QCheckBox("Safe zones")
+        self.check_safe_zones.setChecked(True)
+        self.check_safe_zones.setToolTip(
+            "Show the areas where app buttons cover a vertical 9:16 video: "
+            "the top, the bottom and the right side. It changes the preview "
+            "only, not the export.")
+        self.check_safe_zones.toggled.connect(self._toggle_safe_zones)
         transport.addWidget(self.btn_play)
         transport.addWidget(self.btn_stop)
         transport.addWidget(self.slider_time, 1)
         transport.addWidget(self.lbl_time)
         transport.addWidget(self.lbl_format)
+        transport.addWidget(self.check_safe_zones)
         left.addLayout(transport)
 
         sound_row = QHBoxLayout()
@@ -434,6 +444,48 @@ class VideoWorkspace(QWidget):
             self.app._doc_name = project.title
             self.app._sync_tab_name()
             self.app._update_title()
+
+    def _toggle_safe_zones(self, checked=None):
+        """Show or hide the 9:16 overlay areas on the preview."""
+        self.show_safe_zones = bool(
+            self.check_safe_zones.isChecked() if checked is None else checked)
+        self.update_preview()
+        if self.show_safe_zones:
+            self._say("Safe zones show where app buttons cover a vertical "
+                      "9:16 video.")
+        else:
+            self._say("Safe zones are off.")
+
+    def set_caption_style(self, key):
+        """Apply Bold Pop, Boxed or Word Highlight to every caption."""
+        project = self._project()
+        accent = "#facc15"
+        if self.app is not None and hasattr(self.app, "_brand_for_studio"):
+            try:
+                brand = self.app._brand_for_studio() or {}
+                accent = color_to_hex(brand.get("accent"), "#facc15")
+            except Exception:
+                pass
+        count = creator.apply_caption_style(project, key, accent)
+        if not count:
+            self._say("Add captions or text before you pick a caption style.")
+            return 0
+        self._mark_dirty()
+        self.refresh()
+        label = dict(creator.CAPTION_STYLE_PRESETS).get(key, key)
+        self._say("Caption style %s applied to %d text item(s)."
+                  % (label, count))
+        return count
+
+    def publish_checklist(self):
+        """Show the checks to do before an export."""
+        report = creator.publish_checklist(self._project())
+        dialog = creator.PublishChecklistDialog(report, self)
+        dialog.exec()
+        self._say("Publish checklist: %s."
+                  % ("ready" if report.get("ready") else
+                     "some items need work"))
+        return report
 
     def refresh(self):
         project = self.project
@@ -844,6 +896,12 @@ class VideoWorkspace(QWidget):
                             else Qt.TransformationMode.SmoothTransformation)
                     pixmap = pixmap.scaled(
                         width, height, Qt.AspectRatioMode.KeepAspectRatio, mode)
+                if (getattr(self, "show_safe_zones", True)
+                        and self.project is not None
+                        and creator.is_vertical_size(self.project.width,
+                                                     self.project.height)):
+                    pixmap = creator.draw_safe_zones(
+                        pixmap, pixmap.width(), pixmap.height())
                 self.preview.setText("")
                 self.preview.setPixmap(pixmap)
             except Exception as exc:
@@ -1575,6 +1633,26 @@ class VideoWorkspace(QWidget):
             spin_scale.valueChanged.connect(
                 lambda value, c=clip: self._set_scale(c, value))
             form.addRow("Size:", spin_scale)
+            spin_focus = QSpinBox()
+            spin_focus.setRange(5, 95)
+            spin_focus.setValue(int(round(float(getattr(clip, "focus_x", 0.5)) * 100)))
+            spin_focus.setSuffix(" %")
+            spin_focus.setToolTip(
+                "The horizontal point to keep when a vertical 9:16 or square "
+                "frame cuts the sides. 50% is the middle.")
+            spin_focus.valueChanged.connect(
+                lambda value, c=clip: self._set_focus_x(c, value))
+            form.addRow("Focus point:", spin_focus)
+            spin_blur = QSpinBox()
+            spin_blur.setRange(0, 100)
+            spin_blur.setValue(int(round(float(getattr(clip, "background_blur", 0.0)))))
+            spin_blur.setSuffix(" %")
+            spin_blur.setToolTip(
+                "Blur a copy of the clip behind the full picture when the frame "
+                "shape differs. 0% is off.")
+            spin_blur.valueChanged.connect(
+                lambda value, c=clip: self._set_background_blur(c, value))
+            form.addRow("Background blur:", spin_blur)
             spin_volume = QSpinBox()
             spin_volume.setRange(0, 200)
             spin_volume.setValue(int(clip.volume))
@@ -1787,6 +1865,18 @@ class VideoWorkspace(QWidget):
         clip.volume = max(0, min(200, int(value)))
         self._clip_changed()
 
+    def _set_focus_x(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.focus_x = max(0.05, min(0.95, float(value) / 100.0))
+        self._clip_changed()
+
+    def _set_background_blur(self, clip, value):
+        if self._inspector_guard:
+            return
+        clip.background_blur = max(0.0, min(100.0, float(value)))
+        self._clip_changed()
+
     def _clip_changed(self):
         self._mark_dirty()
         self._update_transport()
@@ -1857,6 +1947,84 @@ class VideoWorkspace(QWidget):
             return
         self.project.duck_music = bool(checked)
         self._mark_dirty()
+
+    # --- talking-head helpers -------------------------------------------
+    def helper_jump_cuts(self):
+        project = self.project
+        if project is None or not project.clips:
+            self._say("Add a video clip first.")
+            return []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            cuts = project.detect_jump_cuts()
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"Jump cuts did not run: {exc}")
+            return []
+        QApplication.restoreOverrideCursor()
+        if cuts:
+            self._mark_dirty()
+            self.refresh()
+            self._say("Jump cuts: split the main clips at %d place(s) where "
+                      "the picture changed." % len(cuts))
+        else:
+            self._say("No jump cuts found in the main clips.")
+        return cuts
+
+    def helper_trim_silence(self):
+        project = self.project
+        if project is None or not project.clips:
+            self._say("Add a clip first.")
+            return {"removed": [], "removed_seconds": 0.0, "cuts": 0}
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            report = project.trim_silence()
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"Silence trim did not run: {exc}")
+            return {"removed": [], "removed_seconds": 0.0, "cuts": 0}
+        QApplication.restoreOverrideCursor()
+        if report.get("cuts"):
+            self._mark_dirty()
+            self.refresh()
+            self._say("Silence trim removed %.1f s in %d place(s)."
+                      % (float(report.get("removed_seconds", 0.0)),
+                         int(report.get("cuts", 0))))
+        else:
+            self._say("No long silent gaps found in the sound.")
+        return report
+
+    def helper_auto_reframe(self):
+        project = self.project
+        if project is None or not project.clips:
+            self._say("Add a clip first.")
+            return {}
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            focuses = project.auto_reframe_916()
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"Auto reframe did not run: {exc}")
+            return {}
+        QApplication.restoreOverrideCursor()
+        self._mark_dirty()
+        self.refresh()
+        self._say("Reframed to 1080 x 1920 and set the focus point of %d "
+                  "clip(s)." % len(focuses))
+        return focuses
+
+    def helper_blur_background(self, amount=65):
+        project = self.project
+        if project is None or not project.clips:
+            self._say("Add a clip first.")
+            return 0
+        count = project.blur_background(amount)
+        if count:
+            self._mark_dirty()
+            self.refresh()
+            self._say("Background blur %d%% is on %d main clip(s). Adjust it "
+                      "in the clip inspector." % (int(round(float(amount))), count))
+        return count
 
     # --- clip and caption actions ---------------------------------------
     def split_selected(self):
@@ -2117,7 +2285,7 @@ class VideoWorkspace(QWidget):
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "Save the Thumbnail",
-            os.path.join(data_subfolder("exports"),
+            os.path.join(default_export_folder(self),
                          (project.title or "video") + "-thumbnail.png"),
             "PNG picture (*.png);;JPEG picture (*.jpg)")
         if not path:

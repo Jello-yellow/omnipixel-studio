@@ -207,8 +207,10 @@ On a 3D tab the menu bar takes FreeCAD's names and order, from the source
 
 `File, Edit, View, Tools, Macro, Sketch, Part Design, Windows, Help`
 
-- The image menus (`Image`, `Layer`, `Select`, `Filter`, `Convert`, `Mode`,
-  `Workstation`) hide on a 3D tab and come back on an image tab.
+- The image menus (`Image`, `Layer`, `Select`, `Filter`, `Convert`, `Mode`)
+  hide on a 3D tab and come back on an image tab. The `Workstation` menu
+  stays on every tab; on a 3D tab it holds `Workbench`, `CAD Units` and
+  `Decimals`.
 - `Macro` has the FreeCAD engine commands. `Windows` has the 3D editor and the
   speed dialog. `Help` has `Search Tools...`, `Discord` (it opens
   https://discord.gg/jbq9EU5cDc), `FreeCAD Website` and `About FreeCAD`.

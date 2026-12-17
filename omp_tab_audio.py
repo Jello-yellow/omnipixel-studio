@@ -256,7 +256,8 @@ class AudioEditor(QWidget):
 
         body = QHBoxLayout()
         body.setSpacing(6)
-        body.addWidget(self._build_tool_panel())
+        self.tool_panel = self._build_tool_panel()
+        body.addWidget(self.tool_panel)
 
         center = QVBoxLayout()
         center.setSpacing(3)
@@ -276,7 +277,8 @@ class AudioEditor(QWidget):
         center.addWidget(self.status)
         body.addLayout(center, stretch=1)
 
-        body.addWidget(self._build_effect_panel())
+        self.effect_panel = self._build_effect_panel()
+        body.addWidget(self.effect_panel)
         root.addLayout(body, stretch=1)
         self._needs_audio += [self.btn_save, self.btn_export, self.btn_publish,
                               self.btn_play, self.btn_stop,
@@ -597,7 +599,16 @@ class AudioEditor(QWidget):
         btn_mix.clicked.connect(self.open_mix_tracks)
         btn_measure = QPushButton("Measure Loudness")
         btn_measure.clicked.connect(self.measure_current_loudness)
-        for widget in (btn_music, btn_mix, btn_measure):
+        btn_clean = QPushButton("Clean Up Voice")
+        btn_clean.setToolTip(
+            "One pass for a voice: cut rumble, close the noise gate, "
+            "compress the loud parts and set the level to about -14 LUFS")
+        btn_clean.clicked.connect(self.clean_voice)
+        btn_effects = QPushButton("Sound Effects...")
+        btn_effects.setToolTip(
+            "Whooshes, clicks, pops, risers and chimes that need no extra files")
+        btn_effects.clicked.connect(self.open_sound_effects)
+        for widget in (btn_music, btn_mix, btn_measure, btn_clean, btn_effects):
             creator_box.addWidget(widget)
         quality_row = QHBoxLayout()
         quality_row.addWidget(QLabel("Export quality:"))
@@ -2116,6 +2127,48 @@ class AudioEditor(QWidget):
         self._begin_change()
         self._commit(out, f"Loudness {before:.1f} to {after:.1f} LUFS, peak limited.")
         self.lbl_loudness.setText(f"Loudness: {after:.1f} LUFS (about)")
+
+    def clean_voice(self, target=-14.0):
+        """One button for a voice using the editor's own filters and meter."""
+        if self.data is None:
+            self._say("Open a sound file first.")
+            return False
+        level = float(target)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            out = audio_shape_fft(self.data, self.rate, _highpass_curve(80.0))
+            out = audio_noise_gate(out, self.rate, -45.0)
+            out = audio_compress(out, self.rate, -24.0, 3.0)
+            out, before, after = normalize_loudness(out, self.rate, level)
+        except Exception as exc:
+            QApplication.restoreOverrideCursor()
+            self._say(f"Voice clean-up did not run: {exc}")
+            return False
+        QApplication.restoreOverrideCursor()
+        self._begin_change()
+        self._commit(
+            out,
+            "Voice clean-up: cut rumble under 80 Hz, closed the noise gate, "
+            "compressed the loud parts. Loudness %.1f to %.1f LUFS."
+            % (before, after))
+        self.lbl_loudness.setText(f"Loudness: {after:.1f} LUFS (about)")
+        return True
+
+    def open_sound_effects(self):
+        """Insert one sound from the built-in effects pack."""
+        rate = self.rate if (self.data is not None and len(self.data)) else 44100
+        dialog = creator.SoundEffectsDialog(self, rate=rate)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        values = dialog.values()
+        key = str(values.get("key") or "whoosh")
+        if (values.get("target") == "new" and self.app is not None
+                and hasattr(self.app, "open_sound_effect_tab")):
+            return self.app.open_sound_effect_tab(key)
+        label = dict(creator.sound_effect_names()).get(key, key.title())
+        sound = creator.make_sound_effect(key, rate)
+        self.insert_recording(sound, rate, name=label)
+        return label
 
     def open_music_bed(self):
         """Mix a music file under this sound, lower while the voice is loud."""

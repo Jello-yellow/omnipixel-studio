@@ -48,6 +48,13 @@ class OmniPixelApp(QMainWindow):
         self.autosave_meta_path = self.autosave_path + ".json"
         self._dirty = False
         self.tools_path = os.path.join(data_subfolder("config"), "tools.json")
+        self.shortcuts_path = os.path.join(data_subfolder("config"),
+                                           "shortcuts.json")
+        self._shortcut_actions = {}
+        self._shortcut_meta = {}
+        self._shortcut_defaults = {}
+        self._shortcut_order = []
+        self.shortcut_overrides = {}
         self.tool_order = [t[2] for t in DEFAULT_TOOLS]
         self.tool_hidden = set()
         self.tool_cols = 1
@@ -89,9 +96,23 @@ class OmniPixelApp(QMainWindow):
         self.brand = load_brand_kit()
         self.media_files = load_media_list()
         self.current_project_path = None
+        self.profiles_path = os.path.join(data_subfolder("config"),
+                                          "profiles.json")
+        if os.path.isfile(self.profiles_path):
+            self.profiles = creator.load_profiles(self.profiles_path)
+        else:
+            self.profiles = creator.default_profiles(self.brand)
+        self.resume_workspace = True
+        self.workspace_index_path = os.path.join(data_subfolder("config"),
+                                                 "workspace.json")
+        self.workspace_dir = data_subfolder("workspace")
+        if os.path.isfile(self.workspace_index_path):
+            self.resume_workspace = self._workspace_resume_enabled()
 
         self._setup_ui()
         self._setup_menu()
+        self._build_shortcut_registry()
+        self._load_shortcuts()
         self._apply_dark_theme()
         self._update_tool_options(getattr(self.canvas, "active_tool", "brush"))
         self._make_new_document(1280, 800)
@@ -110,7 +131,7 @@ class OmniPixelApp(QMainWindow):
         self.autosave_timer.setInterval(120000)
         self.autosave_timer.timeout.connect(self._autosave_timer_tick)
         self.autosave_timer.start()
-        QTimer.singleShot(900, self._check_recovery)
+        QTimer.singleShot(900, self._startup_restore)
         QTimer.singleShot(2500, self._run_first_hardware_test)
 
     # ---------- UI ----------
@@ -929,9 +950,20 @@ class OmniPixelApp(QMainWindow):
         m_create.addSeparator()
         self._action(m_create, "Export Pen Paths as SVG...",
                      self.export_paths_svg)
+        m_create.addSeparator()
+        m_creator = m_create.addMenu("Creator Starters")
+        for starter_key, starter_label in creator.STARTER_TEMPLATES:
+            self._action(
+                m_creator, starter_label,
+                lambda checked=False, k=starter_key:
+                    self.open_starter_template(k))
         m_file.addSeparator()
         self._action(m_file, "Media Bin...", self.open_media_bin, "Ctrl+Alt+M")
         self._action(m_file, "Version History...", self.open_version_history)
+        self._action(m_file, "Resume Last Workspace", self.resume_last_workspace)
+        self.resume_tabs_action = self._action(
+            m_file, "Reopen Tabs at Start", self._set_resume_tabs,
+            checkable=True, checked=bool(self.resume_workspace))
         m_file.addSeparator()
         self._action(m_file, "Quit", self.close, "Ctrl+Q")
 
@@ -943,23 +975,29 @@ class OmniPixelApp(QMainWindow):
             # File commands of the sound tab and the video tab. They sit at
             # the top of File, and ITEM_KINDS shows them on their own tab.
             anchor = m_file.actions()[0]
-            for label, slot in (
-                    ("Open Sound...", self.open_audio_file),
-                    ("Record from Microphone...", self.record_audio),
-                    ("Save Sound As...", lambda: self.audio_editor.save_as()),
+            # Each tab keeps its own keys. A hidden command does not take its
+            # key, so the same key can do the same job on every tab.
+            for label, slot, shortcut in (
+                    ("Open Sound...", self.open_audio_file, "Ctrl+O"),
+                    ("Record from Microphone...", self.record_audio, "Ctrl+R"),
+                    ("Save Sound As...", lambda: self.audio_editor.save_as(),
+                     "Ctrl+Shift+S"),
                     ("Export Selection...",
-                     lambda: self.audio_editor.export_selection()),
-                    ("Export Stems...", lambda: self.audio_editor.export_stems()),
-                    ("New Video Project", lambda: self._open_video_editor()),
+                     lambda: self.audio_editor.export_selection(),
+                     "Ctrl+Shift+E"),
+                    ("Export Stems...", lambda: self.audio_editor.export_stems(),
+                     "Ctrl+Shift+M"),
+                    ("New Video Project", lambda: self._open_video_editor(),
+                     "Ctrl+N"),
                     ("Open Video Project...",
-                     lambda: self._video_call("open_project")),
+                     lambda: self._video_call("open_project"), "Ctrl+O"),
                     ("Save Video Project...",
-                     lambda: self._video_call("save_project")),
+                     lambda: self._video_call("save_project"), None),
                     ("Export Video...",
-                     lambda: self._video_call("export_video")),
+                     lambda: self._video_call("export_video"), "Ctrl+Shift+E"),
                     ("Save Video As...",
-                     lambda: self._video_call("save_as_video"))):
-                act = self._action(m_file, label, slot)
+                     lambda: self._video_call("save_as_video"), "Ctrl+Shift+S")):
+                act = self._action(m_file, label, slot, shortcut)
                 m_file.removeAction(act)
                 m_file.insertAction(anchor, act)
 
@@ -983,17 +1021,19 @@ class OmniPixelApp(QMainWindow):
         self._action(m_edit, "Flip Layer Vertical", lambda: self._flip_layer(False))
         # Edit commands of the sound tab and the video tab.
         m_edit.addSeparator()
-        for label, slot in (
-                ("Select All", lambda: self.audio_editor.select_all()),
-                ("Clear Selection", lambda: self.audio_editor.clear_selection()),
+        for label, slot, shortcut in (
+                ("Select All", lambda: self.audio_editor.select_all(), "Ctrl+A"),
+                ("Clear Selection", lambda: self.audio_editor.clear_selection(),
+                 "Ctrl+D"),
                 ("Trim to Selection",
-                 lambda: self.audio_editor.trim_to_selection()),
-                ("Silence", lambda: self.audio_editor.silence()),
-                ("Reverse", lambda: self.audio_editor.reverse()),
+                 lambda: self.audio_editor.trim_to_selection(), "Ctrl+T"),
+                ("Silence", lambda: self.audio_editor.silence(), "Ctrl+L"),
+                ("Reverse", lambda: self.audio_editor.reverse(), "Ctrl+Shift+R"),
                 ("Split at Playhead",
-                 lambda: self._video_call("split_selected")),
-                ("Delete Clip", lambda: self._video_call("delete_selected"))):
-            self._action(m_edit, label, slot)
+                 lambda: self._video_call("split_selected"), "Ctrl+K"),
+                ("Delete Clip", lambda: self._video_call("delete_selected"),
+                 "Delete")):
+            self._action(m_edit, label, slot, shortcut)
         m_edit.addSeparator()
         self._chord_sep = m_edit.addSeparator()
         m_chord = m_edit.addMenu("Chord Names")
@@ -1134,49 +1174,57 @@ class OmniPixelApp(QMainWindow):
         # View commands of the video tab: the preview transport.
         m_view.addSeparator()
         self._action(m_view, "Play / Pause",
-                     lambda: self._video_call("toggle_play"))
-        self._action(m_view, "Stop", lambda: self._video_call("stop_play"))
+                     lambda: self._video_call("toggle_play"), "Space")
+        self._action(m_view, "Stop", lambda: self._video_call("stop_play"),
+                     "Shift+Space")
+        # The 3D menus show only on a 3D tab, so the single keys below clash
+        # with no picture tool. The view keys 0 to 3 follow FreeCAD.
         m_sketch = bar.addMenu("&Sketch")
         self._action(m_sketch, "Create Sketch",
-                     lambda: self.menu_3d("Sketcher", "new_sketch"))
+                     lambda: self.menu_3d("Sketcher", "new_sketch"), "S")
         self._action(m_sketch, "Line",
-                     lambda: self.menu_3d("Sketcher", "add_loose_line"))
+                     lambda: self.menu_3d("Sketcher", "add_loose_line"), "L")
         self._action(m_sketch, "Pad",
                      lambda: self.menu_3d("Part Design", "pad_sketch"))
         self._action(m_sketch, "Pocket",
                      lambda: self.menu_3d("Part Design", "pocket_sketch"))
         self._action(m_sketch, "Delete Constraint",
-                     lambda: self.menu_3d("Sketcher", "delete_constraint"))
+                     lambda: self.menu_3d("Sketcher", "delete_constraint"),
+                     "Delete")
 
         m_part_design = bar.addMenu("&Part Design")
         self._action(m_part_design, "Create Body",
-                     lambda: self.menu_3d("Part Design", "group_shapes"))
+                     lambda: self.menu_3d("Part Design", "group_shapes"), "B")
         self._action(m_part_design, "Additive Box",
                      lambda: self.menu_3d("Part Design",
-                                          lambda: self.view3d.add_shape("box", "Box")))
+                                          lambda: self.view3d.add_shape("box", "Box")),
+                     "A")
         self._action(m_part_design, "Additive Cylinder",
                      lambda: self.menu_3d("Part Design",
                                           lambda: self.view3d.add_shape("cylinder",
-                                                                        "Cylinder")))
+                                                                        "Cylinder")),
+                     "Shift+A")
         self._action(m_part_design, "Pad",
-                     lambda: self.menu_3d("Part Design", "pad_sketch"))
+                     lambda: self.menu_3d("Part Design", "pad_sketch"), "P")
         self._action(m_part_design, "Pocket",
-                     lambda: self.menu_3d("Part Design", "pocket_sketch"))
+                     lambda: self.menu_3d("Part Design", "pocket_sketch"),
+                     "Shift+P")
         self._action(m_part_design, "Boolean",
-                     lambda: self.menu_3d("Part Design", "combine_shapes"))
+                     lambda: self.menu_3d("Part Design", "combine_shapes"),
+                     "Shift+B")
         self._action(m_part_design, "Exact Solid (FreeCAD)",
-                     lambda: self.menu_3d("Part Design", "exact_solid"))
+                     lambda: self.menu_3d("Part Design", "exact_solid"), "E")
         self._action(m_part_design, "Open in FreeCAD",
-                     lambda: self.menu_3d("Part Design", "open_in_freecad"))
+                     lambda: self.menu_3d("Part Design", "open_in_freecad"), "F")
         self._action(m_part_design, "Check Geometry",
-                     lambda: self.menu_3d("Part Design", "check_geometry"))
+                     lambda: self.menu_3d("Part Design", "check_geometry"), "G")
         m_part_design.addSeparator()
         self._action(m_part_design, "Texture Painter...",
-                     self.open_texture_painter)
+                     self.open_texture_painter, "T")
         self._action(m_part_design, "Print Prep (Slicer)...",
-                     self.open_print_prep)
+                     self.open_print_prep, "Ctrl+P")
         self._action(m_part_design, "World Builder...",
-                     self.open_world_builder)
+                     self.open_world_builder, "W")
 
         m_view.addSeparator()
         self._action(m_view, "Speed and Memory...", self.open_performance)
@@ -1229,56 +1277,77 @@ class OmniPixelApp(QMainWindow):
         # Menu bar of the audio tab. It shows only while a sound tab is open.
         self.m_audio = bar.addMenu("&Audio")
         self._audio_actions = []
-        for label, slot in (
-                ("Open Sound...", self.open_audio_file),
-                ("New Empty Track", lambda: self.audio_editor.new_track()),
-                ("Add Tracks...", lambda: self.audio_editor.add_tracks_from_files()),
-                ("Export Stems...", lambda: self.audio_editor.export_stems()),
-                ("Record from Microphone...", self.record_audio),
-                ("Music Studio...", self.open_music_studio),
-                ("Audio Session (Tracks and Clips)...", self.open_audio_session),
+        for label, slot, shortcut in (
+                ("Open Sound...", self.open_audio_file, None),
+                ("New Empty Track", lambda: self.audio_editor.new_track(),
+                 "Ctrl+N"),
+                ("Add Tracks...", lambda: self.audio_editor.add_tracks_from_files(),
+                 "Ctrl+Shift+O"),
+                ("Export Stems...", lambda: self.audio_editor.export_stems(),
+                 None),
+                ("Record from Microphone...", self.record_audio, None),
+                ("Music Studio...", self.open_music_studio, "Ctrl+Alt+M"),
+                ("Audio Session (Tracks and Clips)...", self.open_audio_session,
+                 None),
+                ("Clean Up Voice", lambda: self.audio_editor.clean_voice(), None),
+                ("Sound Effects...",
+                 lambda: self.audio_editor.open_sound_effects(), None),
                 ("Publish for Podcast or Audiobook...",
-                 lambda: self.audio_editor.publish_audio()),
-                ("Save As...", lambda: self.audio_editor.save_as()),
-                ("Export Selection...", lambda: self.audio_editor.export_selection()),
-                ("Play / Pause", lambda: self.audio_editor.toggle_play()),
-                ("Stop", lambda: self.audio_editor.stop()),
-                ("Select All", lambda: self.audio_editor.select_all()),
-                ("Clear Selection", lambda: self.audio_editor.clear_selection()),
-                ("Trim to Selection", lambda: self.audio_editor.trim_to_selection()),
-                ("Silence", lambda: self.audio_editor.silence()),
-                ("Normalize", lambda: self.audio_editor.normalize()),
-                ("Reverse", lambda: self.audio_editor.reverse()),
-                ("Invert Phase", lambda: self.audio_editor.invert()),
-                ("Undo", lambda: self.audio_editor.undo()),
-                ("Redo", lambda: self.audio_editor.redo()),
-                ("Fit the Whole Sound", lambda: self.audio_editor.fit_view())):
-            self._audio_actions.append(self._action(self.m_audio, label, slot))
+                 lambda: self.audio_editor.publish_audio(), "Ctrl+Alt+P"),
+                ("Save As...", lambda: self.audio_editor.save_as(), None),
+                ("Export Selection...", lambda: self.audio_editor.export_selection(),
+                 None),
+                ("Play / Pause", lambda: self.audio_editor.toggle_play(), "Space"),
+                ("Stop", lambda: self.audio_editor.stop(), "Shift+Space"),
+                ("Select All", lambda: self.audio_editor.select_all(), None),
+                ("Clear Selection", lambda: self.audio_editor.clear_selection(),
+                 None),
+                ("Trim to Selection", lambda: self.audio_editor.trim_to_selection(),
+                 None),
+                ("Silence", lambda: self.audio_editor.silence(), None),
+                ("Normalize", lambda: self.audio_editor.normalize(),
+                 "Ctrl+Alt+N"),
+                ("Reverse", lambda: self.audio_editor.reverse(), None),
+                ("Invert Phase", lambda: self.audio_editor.invert(),
+                 "Ctrl+Shift+I"),
+                ("Undo", lambda: self.audio_editor.undo(), None),
+                ("Redo", lambda: self.audio_editor.redo(), None),
+                ("Fit the Whole Sound", lambda: self.audio_editor.fit_view(), None)):
+            self._audio_actions.append(
+                self._action(self.m_audio, label, slot, shortcut))
         self.m_audio.menuAction().setVisible(False)
 
         self.m_video = bar.addMenu("&Video")
         self._video_actions = []
         video_menu = (
             ("Add Video...", lambda: self._video_call("add_videos"), "Ctrl+Alt+V"),
-            ("Add Image...", lambda: self._video_call("add_image"), None),
-            ("Add Music...", lambda: self._video_call("add_music"), None),
+            ("Add Image...", lambda: self._video_call("add_image"), "Ctrl+I"),
+            ("Add Music...", lambda: self._video_call("add_music"), "Ctrl+M"),
             (None, None, None),
             ("New Video Project", lambda: self._open_video_editor(), None),
             ("Open Video Project...", lambda: self._video_call("open_project"), None),
             ("Save Video Project...", lambda: self._video_call("save_project"), None),
             (None, None, None),
-            ("Add Text or Caption...", lambda: self._video_call("_caption_add"), None),
-            ("Auto Transcribe (Whisper)...", lambda: self._video_call("transcribe_captions"), None),
-            ("Import Captions (SRT)...", lambda: self._video_call("import_captions"), None),
-            ("Export Captions (SRT)...", lambda: self._video_call("export_captions"), None),
+            ("Add Text or Caption...", lambda: self._video_call("_caption_add"),
+             "Ctrl+T"),
+            ("Auto Transcribe (Whisper)...", lambda: self._video_call("transcribe_captions"),
+             "Ctrl+Shift+T"),
+            ("Import Captions (SRT)...", lambda: self._video_call("import_captions"),
+             "Ctrl+Shift+O"),
+            ("Export Captions (SRT)...", lambda: self._video_call("export_captions"),
+             "Ctrl+Shift+C"),
             (None, None, None),
-            ("Add Audio Row", lambda: self._video_call("add_audio_row"), None),
-            ("Add PIP Row", lambda: self._video_call("add_pip_row"), None),
+            ("Publish Checklist...", lambda: self._video_call("publish_checklist"), None),
+            (None, None, None),
+            ("Add Audio Row", lambda: self._video_call("add_audio_row"),
+             "Ctrl+Shift+N"),
+            ("Add PIP Row", lambda: self._video_call("add_pip_row"),
+             "Ctrl+Shift+P"),
             (None, None, None),
             ("Split at Playhead", lambda: self._video_call("split_selected"), None),
             ("Delete Clip", lambda: self._video_call("delete_selected"), None),
             (None, None, None),
-            ("Record...", lambda: self._video_call("record_capture"), None),
+            ("Record...", lambda: self._video_call("record_capture"), "Ctrl+R"),
             ("Open Sound of the Video...",
              lambda: self._video_call("open_sound_of_video"), None),
             ("Save Thumbnail...", lambda: self._video_call("save_thumbnail"), None),
@@ -1293,6 +1362,23 @@ class OmniPixelApp(QMainWindow):
                 continue
             self._video_actions.append(
                 self._action(self.m_video, label, slot, shortcut))
+        m_cap = self.m_video.addMenu("Caption Styles")
+        self._caption_style_actions = []
+        for cap_label, cap_key in creator.CAPTION_STYLE_PRESETS:
+            self._caption_style_actions.append(self._action(
+                m_cap, cap_label,
+                lambda checked=False, k=cap_key:
+                    self._video_call("set_caption_style", k)))
+        m_head = self.m_video.addMenu("Talking-Head Helpers")
+        self._talking_head_actions = []
+        for head_label, head_method in (
+                ("Jump Cuts", "helper_jump_cuts"),
+                ("Trim Silence", "helper_trim_silence"),
+                ("Auto Reframe to 9:16", "helper_auto_reframe"),
+                ("Blur Background", "helper_blur_background")):
+            self._talking_head_actions.append(self._action(
+                m_head, head_label,
+                lambda checked=False, m=head_method: self._video_call(m)))
         self.m_video.menuAction().setVisible(False)
 
         m_work = bar.addMenu("&Workstation")
@@ -1308,6 +1394,63 @@ class OmniPixelApp(QMainWindow):
             self._mode_sep = m_work.addSeparator()
             self._mode_action.setVisible(False)
             self._mode_sep.setVisible(False)
+        # Sound tab: pick the speakers, and show or hide the two side panels.
+        self._audio_output_menu = m_work.addMenu("Listen Through")
+        self._audio_output_group = QActionGroup(self._audio_output_menu)
+        self._audio_output_group.setExclusive(True)
+        self._audio_output_menu.aboutToShow.connect(
+            self._fill_audio_output_menu)
+        self._audio_panel_actions = [
+            self._action(m_work, "Show Tool Panel",
+                         lambda checked: self._show_audio_panel("tool", checked),
+                         checkable=True, checked=True),
+            self._action(m_work, "Show Effects Panel",
+                         lambda checked: self._show_audio_panel("effects", checked),
+                         checkable=True, checked=True),
+        ]
+        # 3D tab: the workbench, the CAD unit and the number of decimals.
+        self._workbench_menu_actions = {}
+        m_workbench = m_work.addMenu("Workbench")
+        self._workbench_group = QActionGroup(self)
+        self._workbench_group.setExclusive(True)
+        for name in WORKBENCHES_3D:
+            act = QAction(name, self)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda checked=False, n=name:
+                checked and self._set_workbench_from_menu(n))
+            self._workbench_group.addAction(act)
+            m_workbench.addAction(act)
+            self._workbench_menu_actions[name] = act
+        m_workbench.aboutToShow.connect(self._sync_workbench_actions)
+        self._cad_units_actions = {}
+        m_units = m_work.addMenu("CAD Units")
+        self._cad_units_group = QActionGroup(self)
+        self._cad_units_group.setExclusive(True)
+        for label in ("mm", "cm", "in"):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda checked=False, l=label:
+                checked and self._set_cad_units(l))
+            self._cad_units_group.addAction(act)
+            m_units.addAction(act)
+            self._cad_units_actions[label] = act
+        m_units.aboutToShow.connect(self._sync_cad_unit_actions)
+        self._cad_decimal_actions = {}
+        m_decimals = m_work.addMenu("Decimals")
+        self._cad_decimal_group = QActionGroup(self)
+        self._cad_decimal_group.setExclusive(True)
+        for label in ("2", "3", "4"):
+            act = QAction(label, self)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda checked=False, l=label:
+                checked and self._set_cad_decimals(l))
+            self._cad_decimal_group.addAction(act)
+            m_decimals.addAction(act)
+            self._cad_decimal_actions[label] = act
+        m_decimals.aboutToShow.connect(self._sync_cad_decimal_actions)
         self._action(m_work, "Arrange Tools...", self.open_tool_layout)
         m_place = m_work.addMenu("Put the Tool Panel")
         self._place_group = QActionGroup(self)
@@ -1324,44 +1467,57 @@ class OmniPixelApp(QMainWindow):
             self.place_actions[key] = act
         self._sync_place_actions()
         self._action(m_work, "Reset Tool Layout", self.reset_tool_layout)
+        m_work.addSeparator()
+        self._action(m_work, "Keyboard Shortcuts...",
+                     self.open_shortcut_editor, "Ctrl+Alt+K")
 
         m_file = [a for a in bar.actions() if a.text() == "&File"][0].menu()
         m_view = [a for a in bar.actions() if a.text() == "&View"][0].menu()
         self._actions_3d = []
         if m_file is not None and m_view is not None:
-            def add_3d(menu, label, slot):
-                act = self._action(menu, label, slot)
+            def add_3d(menu, label, slot, shortcut=None):
+                act = self._action(menu, label, slot, shortcut)
                 act.setVisible(False)
                 self._actions_3d.append(act)
                 return act
             # The 3D commands sit at the top of File while a 3D tab is open.
             file_top = m_file.actions()[0]
-            for label, slot in (
-                    ("New 3D Object", lambda: self._open_object_editor()),
-                    ("Open 3D Object...", lambda: self.open_3d_object()),
+            for label, slot, shortcut in (
+                    ("New 3D Object", lambda: self._open_object_editor(),
+                     "Ctrl+N"),
+                    ("Open 3D Object...", lambda: self.open_3d_object(),
+                     "Ctrl+O"),
                     ("Import STL / OBJ...",
-                     lambda: self.menu_3d("Part Design", "import_stl")),
+                     lambda: self.menu_3d("Part Design", "import_stl"),
+                     "Ctrl+Shift+O"),
                     ("Export STL...",
-                     lambda: self.menu_3d("Part Design", "export_stl")),
+                     lambda: self.menu_3d("Part Design", "export_stl"),
+                     "Ctrl+Shift+E"),
                     ("Export OBJ...",
-                     lambda: self.menu_3d("Part Design", "export_obj"))):
-                act = add_3d(m_file, label, slot)
+                     lambda: self.menu_3d("Part Design", "export_obj"),
+                     "Ctrl+Shift+S")):
+                act = add_3d(m_file, label, slot, shortcut)
                 m_file.removeAction(act)
                 m_file.insertAction(file_top, act)
             # The 3D views sit above the encoder options in View.
             view_tail = next((a for a in m_view.actions()
                               if a.text() == "Speed and Memory..."), None)
-            for label, slot in (
-                    ("Fit All", lambda: self.menu_3d("Part Design", "fit_view")),
+            for label, slot, shortcut in (
+                    ("Fit All", lambda: self.menu_3d("Part Design", "fit_view"),
+                     "Ctrl+0"),
                     ("Isometric", lambda: self.menu_3d("Part Design",
-                                                      lambda: self.view3d.look(-38.0, 24.0))),
+                                                      lambda: self.view3d.look(-38.0, 24.0)),
+                     "0"),
                     ("Front", lambda: self.menu_3d("Part Design",
-                                                   lambda: self.view3d.look(0.0, 0.0))),
+                                                   lambda: self.view3d.look(0.0, 0.0)),
+                     "1"),
                     ("Top", lambda: self.menu_3d("Part Design",
-                                                 lambda: self.view3d.look(0.0, 89.0))),
+                                                 lambda: self.view3d.look(0.0, 89.0)),
+                     "2"),
                     ("Right", lambda: self.menu_3d("Part Design",
-                                                   lambda: self.view3d.look(-90.0, 0.0)))):
-                act = add_3d(m_view, label, slot)
+                                                   lambda: self.view3d.look(-90.0, 0.0)),
+                     "3")):
+                act = add_3d(m_view, label, slot, shortcut)
                 if view_tail is not None:
                     m_view.removeAction(act)
                     m_view.insertAction(view_tail, act)
@@ -1396,6 +1552,10 @@ class OmniPixelApp(QMainWindow):
             "Apply the brand colours, font, handle and logo to templates, "
             "thumbnails and videos")
         self.m_brand.addSeparator()
+        self._action(self.m_brand, "Channel Profiles...",
+                     self.open_channel_profiles)
+        self._profile_switch_menu = self.m_brand.addMenu("Switch Channel")
+        self._refresh_profile_menu()
         self._action(self.m_brand, "Edit Brand Kit...", self.open_brand_kit)
         m_starters = self.m_brand.addMenu("Starter Kits")
         for preset_name, _preset in BRAND_PRESETS:
@@ -1422,12 +1582,17 @@ class OmniPixelApp(QMainWindow):
         self._action(self.m_brand, "Template Studio...", self.open_template_studio)
         self._action(self.m_brand, "Make Video Intro and Outro",
                      self.make_brand_intro_outro)
-        self._action(self.m_brand, "Export Social Pack...", self.export_social_pack)
+        self._brand_social_pack_action = self._action(
+            self.m_brand, "Export Social Pack...", self.export_social_pack)
         self.m_brand.addSeparator()
-        self._action(self.m_brand, "Export App Icons...", self.export_brand_icons)
-        self._action(self.m_brand, "Export Brand Kit...", self.export_brand_kit)
+        self._brand_export_actions = [
+            self._brand_social_pack_action,
+            self._action(self.m_brand, "Export App Icons...", self.export_brand_icons),
+            self._action(self.m_brand, "Export Brand Kit...", self.export_brand_kit),
+        ]
         self._action(self.m_brand, "Import Brand Kit...", self.import_brand_kit)
         self._action(self.m_brand, "Reset Brand Kit", self.reset_brand_kit)
+        self.m_brand.aboutToShow.connect(self._update_brand_export_actions)
 
         # FreeCAD's own menus. They show only on a 3D tab.
         self.m_3d_macro = bar.addMenu("&Macro")
@@ -1508,7 +1673,7 @@ class OmniPixelApp(QMainWindow):
         "&Mode": ("image", "audio", "video", "3d"),
         "&Audio": ("audio",),
         "&Video": ("video",),
-        "&Workstation": ("image", "video"),
+        "&Workstation": ("image", "audio", "video", "3d"),
         "&Help": ("image", "audio", "video", "3d"),
         "&Brand Kit": ("image", "audio", "video", "3d"),
         "&Macro": ("3d",),
@@ -1612,6 +1777,18 @@ class OmniPixelApp(QMainWindow):
         # View: the encoder and render options on every tab
         "Speed and Memory...": ("image", "audio", "video", "3d"),
         "Encoding and Rendering...": ("image", "audio", "video", "3d"),
+        # Workstation: the tool layout of the picture and video tabs
+        "Arrange Tools...": ("image", "video"),
+        "Put the Tool Panel": ("image", "video"),
+        "Reset Tool Layout": ("image", "video"),
+        # Workstation: the sound tab
+        "Listen Through": ("audio",),
+        "Show Tool Panel": ("audio",),
+        "Show Effects Panel": ("audio",),
+        # Workstation: the 3D tab
+        "Workbench": ("3d",),
+        "CAD Units": ("3d",),
+        "Decimals": ("3d",),
     }
 
     @staticmethod
@@ -1670,9 +1847,13 @@ class OmniPixelApp(QMainWindow):
             # The Brand Kit label shows the state, so use its stable name.
             allowed = self.MENUS_FOR_KIND.get(self._menu_key(action), kinds)
             action.setVisible(kind in allowed)
-            if action.text() not in ("&File", "&Edit", "&View"):
+            if action.text() not in ("&File", "&Edit", "&View", "&Workstation"):
                 continue
             menu = action.menu()
+            if action.text() == "&Workstation":
+                picker = getattr(self, "_mode_action", None)
+                if picker is not None:
+                    picker.setVisible(kind == "video")
             for item in menu.actions():
                 if item.isSeparator():
                     continue
@@ -1680,6 +1861,7 @@ class OmniPixelApp(QMainWindow):
                 if allowed is not None:
                     item.setVisible(kind in allowed)
             self._tidy_menu_separators(menu)
+        self._update_brand_export_actions()
 
     def _set_audio_menus(self, on):
         """The chord names menu, and the menus of an audio tab."""
@@ -1850,6 +2032,201 @@ class OmniPixelApp(QMainWindow):
             act.triggered.connect(slot)
         menu.addAction(act)
         return act
+
+    # ---------- keyboard shortcuts ----------
+    KIND_NAMES = {"image": "Image", "audio": "Sound", "video": "Video",
+                  "3d": "3D"}
+    TAB_KINDS = ("image", "audio", "video", "3d")
+
+    def _build_shortcut_registry(self):
+        """List every command with a default key, and the tabs it shows on."""
+        self._shortcut_actions = {}
+        self._shortcut_meta = {}
+        self._shortcut_defaults = {}
+        self._shortcut_order = []
+        counts = {}
+
+        def add_action(act, path, kinds):
+            label = self._plain_command_name(act.text())
+            if not label:
+                return
+            key = act.shortcut().toString()
+            if not key:
+                return
+            base = " > ".join(list(path) + [label])
+            cid = base
+            if cid in self._shortcut_actions:
+                counts[base] = counts.get(base, 1) + 1
+                cid = "%s #%d" % (base, counts[base])
+            kinds = tuple(kind for kind in self.TAB_KINDS if kind in kinds)
+            if not kinds:
+                kinds = self.TAB_KINDS
+            labels = [self.KIND_NAMES[kind] for kind in kinds]
+            tabs = ("All tabs" if len(kinds) == len(self.TAB_KINDS)
+                    else ", ".join(labels))
+            self._shortcut_actions[cid] = act
+            self._shortcut_defaults[cid] = key
+            self._shortcut_meta[cid] = {
+                "name": label, "menu": " > ".join(path) or "Menu",
+                "kinds": kinds, "tabs": tabs}
+            self._shortcut_order.append(cid)
+
+        def limit_kinds(act, kinds, path):
+            if path and path[0] in ("File", "Edit", "View"):
+                rule = self.ITEM_KINDS.get(act.text())
+                if rule is not None:
+                    return tuple(kind for kind in kinds if kind in rule)
+            return kinds
+
+        def walk(menu, path, kinds):
+            for act in menu.actions():
+                if act.isSeparator():
+                    continue
+                sub = act.menu()
+                if sub is not None:
+                    label = self._plain_command_name(act.text())
+                    walk(sub, path + ([label] if label else []),
+                         limit_kinds(act, kinds, path))
+                    continue
+                add_action(act, path, limit_kinds(act, kinds, path))
+
+        for top in self.menuBar().actions():
+            if top.isSeparator() or top.menu() is None:
+                continue
+            key_name = self._menu_key(top)
+            title = self._plain_command_name(key_name)
+            kinds = self.MENUS_FOR_KIND.get(key_name, self.TAB_KINDS)
+            walk(top.menu(), [title], tuple(kinds))
+
+    def shortcut_entries(self):
+        """Every shortcut command, with its current key and its default."""
+        entries = []
+        for cid in self._shortcut_order:
+            meta = self._shortcut_meta[cid]
+            act = self._shortcut_actions.get(cid)
+            key = act.shortcut().toString() if act is not None else ""
+            default = self._shortcut_defaults.get(cid, "")
+            entries.append({
+                "id": cid, "name": meta["name"], "menu": meta["menu"],
+                "kinds": meta["kinds"], "tabs": meta["tabs"],
+                "key": key, "default": default, "changed": key != default})
+        return entries
+
+    def _shortcut_clash_map(self, keys):
+        """Find keys used by two or more commands on the same tab."""
+        clashes = []
+        for kind in self.TAB_KINDS:
+            by_key = {}
+            for cid in self._shortcut_order:
+                if kind not in self._shortcut_meta[cid]["kinds"]:
+                    continue
+                key = keys.get(cid, self._shortcut_defaults[cid])
+                if key:
+                    by_key.setdefault(key, []).append(cid)
+            for key, ids in by_key.items():
+                if len(ids) > 1:
+                    clashes.append({"kind": kind, "key": key, "ids": ids})
+        return clashes
+
+    def _set_action_shortcut(self, cid, key):
+        act = self._shortcut_actions.get(cid)
+        if act is not None:
+            act.setShortcut(QKeySequence(key) if key else QKeySequence())
+
+    def apply_shortcut_keys(self, keys, save=True):
+        """Use these keys now, and keep the changed ones for the next start."""
+        effective = {}
+        for cid in self._shortcut_order:
+            key = keys.get(cid, self._shortcut_defaults[cid])
+            key = QKeySequence(key).toString() if key else ""
+            effective[cid] = key
+            self._set_action_shortcut(cid, key)
+        self.shortcut_overrides = {
+            cid: key for cid, key in effective.items()
+            if key != self._shortcut_defaults[cid]}
+        self._refresh_tool_tooltips()
+        if save:
+            return self._save_shortcuts()
+        return True
+
+    def _refresh_tool_tooltips(self):
+        """Put the current tool keys in the tool button tips."""
+        buttons = getattr(self, "tool_buttons", None)
+        if not buttons:
+            return
+        for name, _shortcut, key in DEFAULT_TOOLS:
+            btn = buttons.get(key)
+            if btn is None:
+                continue
+            act = self._shortcut_actions.get("Tools > " + name)
+            shown = act.shortcut().toString() if act is not None else ""
+            btn.setToolTip(f"{name} ({shown})" if shown else name)
+
+    def _save_shortcuts(self):
+        try:
+            omp_support.atomic_json_dump(
+                self.shortcuts_path,
+                {"version": 1, "overrides": dict(self.shortcut_overrides)},
+                indent=1)
+            return True
+        except Exception as exc:
+            omp_support.log_error("Save shortcuts", exc)
+            return False
+
+    def _load_shortcuts(self):
+        """Read the saved keys and use them. Bad files keep the defaults."""
+        raw = {}
+        try:
+            with open(self.shortcuts_path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, dict):
+                overrides = data.get("overrides", data)
+                if isinstance(overrides, dict):
+                    raw = overrides
+        except Exception:
+            raw = {}
+        proposed = dict(self._shortcut_defaults)
+        for cid in self._shortcut_order:
+            value = raw.get(cid)
+            if not isinstance(value, str):
+                continue
+            text = value.strip()
+            key = QKeySequence(text).toString() if text else ""
+            if text and not key:
+                continue
+            if key != self._shortcut_defaults[cid]:
+                proposed[cid] = key
+        if self._shortcut_clash_map(proposed):
+            # A bad file may clash. Keep only the overrides that are safe.
+            keys = dict(self._shortcut_defaults)
+            for cid in self._shortcut_order:
+                key = proposed[cid]
+                if key == self._shortcut_defaults[cid]:
+                    continue
+                trial = dict(keys)
+                trial[cid] = key
+                if any(cid in clash["ids"]
+                       for clash in self._shortcut_clash_map(trial)):
+                    continue
+                keys[cid] = key
+            proposed = keys
+        self.apply_shortcut_keys(proposed, save=False)
+
+    def reset_shortcut_keys(self, kind=None, ids=None):
+        """Put one tab, chosen commands or every command back on its default."""
+        keys = {}
+        for cid in self._shortcut_order:
+            act = self._shortcut_actions.get(cid)
+            key = act.shortcut().toString() if act is not None else ""
+            reset = (cid in ids if ids is not None
+                     else (kind is None
+                           or kind in self._shortcut_meta[cid]["kinds"]))
+            keys[cid] = self._shortcut_defaults[cid] if reset else key
+        return self.apply_shortcut_keys(keys, save=True)
+
+    def open_shortcut_editor(self):
+        """Open the window that changes, saves and resets the keys."""
+        ShortcutEditorDialog(self).exec()
 
     # ---------- right-click menu ----------
     def _pick_canvas_color(self, img_pt, background=False):
@@ -2700,7 +3077,7 @@ class OmniPixelApp(QMainWindow):
                                      max(0, len(clone.layers) - 1))
         return clone
 
-    def _autosave_jobs(self):
+    def _autosave_jobs(self, ignore_cached=False):
         """Capture what to write, on the window thread."""
         try:
             self.docs[self.current_doc] = self._capture_doc()
@@ -2739,7 +3116,8 @@ class OmniPixelApp(QMainWindow):
             version = getattr(doc.engine, "version", 0)
             if kind == "3d" and doc.scene is not None:
                 version = (version, int(getattr(doc.scene, "version", 0)))
-            if doc.autosaved_version == version and os.path.exists(path):
+            if (not ignore_cached and doc.autosaved_version == version
+                    and os.path.exists(path)):
                 continue
             try:
                 scene = (doc.scene.to_dict()
@@ -2870,6 +3248,186 @@ class OmniPixelApp(QMainWindow):
                     os.remove(path)
             except Exception:
                 pass
+
+    # ---------- resume workspace ----------
+    def _workspace_auto_ok(self):
+        """Automatic save and restore run only in the real app, not in tests."""
+        if os.environ.get("OMP_WORKSPACE_TEST"):
+            return True
+        app = QApplication.instance()
+        return app is None or app.platformName().lower() != "offscreen"
+
+    def _read_workspace_index(self):
+        try:
+            with open(self.workspace_index_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_workspace_index(self, data):
+        try:
+            folder = os.path.dirname(self.workspace_index_path)
+            if folder:
+                os.makedirs(folder, exist_ok=True)
+            omp_support.atomic_write_text(
+                self.workspace_index_path, json.dumps(data))
+            return True
+        except Exception as exc:
+            omp_support.log_error("Write workspace index", exc)
+            return False
+
+    def _workspace_resume_enabled(self):
+        data = self._read_workspace_index()
+        return bool(data.get("resume", True))
+
+    def _workspace_entries(self):
+        """The saved workspace entries whose snapshot files are still there."""
+        data = self._read_workspace_index()
+        entries = []
+        for entry in data.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            path = str(entry.get("file") or "")
+            if path and os.path.isfile(path):
+                entries.append(dict(entry))
+        return entries
+
+    def _clear_workspace(self):
+        try:
+            if os.path.exists(self.workspace_index_path):
+                os.remove(self.workspace_index_path)
+        except Exception:
+            pass
+        for path in glob.glob(os.path.join(self.workspace_dir, "tab*")):
+            try:
+                os.remove(path)
+            except Exception:
+                pass
+
+    def _save_workspace(self):
+        """Keep a snapshot of every open tab, so the next start can open them."""
+        if not self.docs:
+            return False
+        try:
+            self.docs[self.current_doc] = self._capture_doc()
+            os.makedirs(self.workspace_dir, exist_ok=True)
+            for old in glob.glob(os.path.join(self.workspace_dir, "tab*")):
+                try:
+                    os.remove(old)
+                except Exception:
+                    pass
+            jobs = self._autosave_jobs(ignore_cached=True)
+            entries = []
+            for job in jobs:
+                index = int(job.get("index", 0))
+                job = dict(job)
+                job["path"] = os.path.join(self.workspace_dir,
+                                           "tab%d.omp" % index)
+                if not self._write_autosave_jobs([job]):
+                    continue
+                doc = job.get("doc")
+                kind = str(job.get("kind") or
+                           getattr(doc, "kind", "image"))
+                entries.append({
+                    "index": index,
+                    "name": getattr(doc, "doc_name", "Untitled") or "Untitled",
+                    "file": job["path"], "kind": kind,
+                    "active": index == self.current_doc})
+            entries.sort(key=lambda item: item.get("index", 0))
+            data = {"version": 1,
+                    "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "resume": bool(getattr(self, "resume_workspace", True)),
+                    "active": int(self.current_doc),
+                    "entries": entries}
+            self._write_workspace_index(data)
+            return bool(entries)
+        except Exception as exc:
+            omp_support.log_error("Save workspace", exc)
+            return False
+
+    def _current_tab_is_blank(self):
+        """True when the shown tab is the empty starting canvas."""
+        if not self.docs:
+            return True
+        try:
+            self.docs[self.current_doc] = self._capture_doc()
+        except Exception:
+            pass
+        doc = self.docs[self.current_doc]
+        if getattr(doc, "kind", "image") != "image" or self._dirty:
+            return False
+        name = str(getattr(doc, "doc_name", "") or "")
+        if not name.startswith("Untitled"):
+            return False
+        engine = getattr(doc, "engine", None)
+        return engine is not None and len(getattr(engine, "layers", []) or []) <= 1
+
+    def _restore_workspace(self, quiet=True):
+        """Open the tabs of the last workspace again."""
+        entries = self._workspace_entries()
+        if not entries:
+            if not quiet:
+                QMessageBox.information(
+                    self, "Resume Workspace",
+                    "There is no saved workspace yet. Close the app with your "
+                    "tabs open and it keeps them for the next start.")
+            return False
+        reused = False
+        active_index = -1
+        restored = 0
+        for entry in entries:
+            path = str(entry.get("file") or "")
+            if not os.path.isfile(path):
+                continue
+            if not reused and self._current_tab_is_blank():
+                reused = True
+            else:
+                self.add_tab()
+            kind = self._recovery_kind(entry, path)
+            name = entry.get("name") or "Untitled"
+            try:
+                self._recover_one_tab(entry, path, kind, name)
+            except Exception as exc:
+                omp_support.log_error("Restore workspace tab", exc)
+                continue
+            restored += 1
+            self.docs[self.current_doc] = self._capture_doc()
+            self.docs[self.current_doc].dirty = False
+            self._dirty = False
+            if entry.get("active"):
+                active_index = self.current_doc
+        if 0 <= active_index < len(self.docs):
+            self.tab_bar.setCurrentIndex(active_index)
+        self._sync_tab_name()
+        self._update_title()
+        if restored:
+            self.status_label.setText(
+                "Workspace restored: %d tab(s)." % restored)
+        return bool(restored)
+
+    def _startup_restore(self):
+        """At start: reopen the last workspace, or offer a recovery copy."""
+        if (self._workspace_auto_ok() and self._workspace_resume_enabled()
+                and self._workspace_entries()):
+            if self._restore_workspace(quiet=True):
+                return
+        self._check_recovery()
+
+    def _set_resume_tabs(self, checked=False):
+        """Keep the choice to open the last tabs at start."""
+        self.resume_workspace = bool(checked)
+        data = self._read_workspace_index()
+        data["resume"] = self.resume_workspace
+        if data.get("entries"):
+            self._write_workspace_index(data)
+        self.status_label.setText(
+            "The last set of tabs opens at start." if self.resume_workspace
+            else "The app starts with one new tab.")
+
+    def resume_last_workspace(self):
+        """Open the tabs that were open when the app last closed."""
+        return self._restore_workspace(quiet=False)
 
     def _check_recovery(self):
         """Offer the recovery copies of the last session."""
@@ -3339,6 +3897,96 @@ class OmniPixelApp(QMainWindow):
         self._apply_tool_placement("left", save=False)
         self._save_tool_layout()
         self.status_label.setText("Tool layout is back to the default order, on the left.")
+
+    # ---------- workstation: sound and 3D controls ----------
+    def _fill_audio_output_menu(self):
+        """List the speakers and headphones in the Workstation menu."""
+        menu = getattr(self, "_audio_output_menu", None)
+        group = getattr(self, "_audio_output_group", None)
+        if menu is None or group is None:
+            return
+        menu.clear()
+        editor = getattr(self, "audio_editor", None)
+        combo = getattr(editor, "combo_output", None)
+        if combo is None:
+            return
+        actions = []
+        for index in range(combo.count()):
+            act = QAction(combo.itemText(index), menu)
+            act.setCheckable(True)
+            act.triggered.connect(
+                lambda checked=False, i=index: self._set_audio_output(i))
+            group.addAction(act)
+            menu.addAction(act)
+            actions.append(act)
+        current = combo.currentIndex()
+        if 0 <= current < len(actions):
+            actions[current].setChecked(True)
+
+    def _set_audio_output(self, index):
+        """Send sound playback to one of the listed output devices."""
+        editor = getattr(self, "audio_editor", None)
+        combo = getattr(editor, "combo_output", None)
+        if combo is not None and 0 <= int(index) < combo.count():
+            combo.setCurrentIndex(int(index))
+
+    def _show_audio_panel(self, which, shown):
+        """Show or hide the sound tool panel or the effects panel."""
+        editor = getattr(self, "audio_editor", None)
+        if editor is None:
+            return
+        panel = getattr(editor, "tool_panel" if which == "tool"
+                        else "effect_panel", None)
+        if panel is not None:
+            panel.setVisible(bool(shown))
+
+    def _sync_workbench_actions(self):
+        """Tick the workbench that the 3D tab uses now."""
+        combo = getattr(getattr(self, "view3d", None), "workbench_combo", None)
+        current = combo.currentText() if combo is not None else ""
+        for name, act in getattr(self, "_workbench_menu_actions", {}).items():
+            act.setChecked(name == current)
+
+    def _set_workbench_from_menu(self, name):
+        """Pick a workbench in the 3D tab from the Workstation menu."""
+        combo = getattr(getattr(self, "view3d", None), "workbench_combo", None)
+        if combo is None:
+            return
+        index = combo.findText(name)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    def _sync_cad_unit_actions(self):
+        """Tick the CAD unit that the 3D tab shows now."""
+        combo = getattr(getattr(self, "view3d", None), "cad_units_combo", None)
+        current = combo.currentText() if combo is not None else ""
+        for label, act in getattr(self, "_cad_units_actions", {}).items():
+            act.setChecked(label == current)
+
+    def _set_cad_units(self, label):
+        """Pick the CAD unit of the 3D tab from the Workstation menu."""
+        combo = getattr(getattr(self, "view3d", None), "cad_units_combo", None)
+        if combo is None:
+            return
+        index = combo.findText(label)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    def _sync_cad_decimal_actions(self):
+        """Tick the number of decimals that the 3D tab shows now."""
+        combo = getattr(getattr(self, "view3d", None), "dimension_combo", None)
+        current = combo.currentText() if combo is not None else ""
+        for label, act in getattr(self, "_cad_decimal_actions", {}).items():
+            act.setChecked(label == current)
+
+    def _set_cad_decimals(self, label):
+        """Pick the number of decimals of the 3D tab from the menu."""
+        combo = getattr(getattr(self, "view3d", None), "dimension_combo", None)
+        if combo is None:
+            return
+        index = combo.findText(label)
+        if index >= 0:
+            combo.setCurrentIndex(index)
 
     # ---------- video tab ----------
     def add_video_frames(self, paths=None):
@@ -4553,6 +5201,7 @@ class OmniPixelApp(QMainWindow):
             cb.blockSignals(True)
             cb.setChecked(bool(self.engine.params.get(key, False)))
             cb.blockSignals(False)
+        self._update_brand_export_actions()
 
     # ---------- sliders ----------
     def _add_slider(self, layout, label_text, key, min_v, max_v, default_v, scale):
@@ -5725,6 +6374,56 @@ class OmniPixelApp(QMainWindow):
         """The brand that the templates, thumbnails and videos use now."""
         return brand_in_use(getattr(self, "brand", None))
 
+    def _brand_current_has_content(self):
+        """True when the shown tab has something that can be exported."""
+        kind = getattr(self, "_doc_kind", "image")
+        if kind == "image":
+            engine = getattr(self, "engine", None)
+            layers = getattr(engine, "layers", None) or []
+            if not layers or not getattr(engine, "canvas_size", None):
+                return False
+            name = str(getattr(self, "_doc_name", "") or "")
+            return not (len(layers) <= 1 and not getattr(self, "_dirty", False)
+                        and name.startswith("Untitled"))
+        if kind == "video":
+            workspace = getattr(self, "video_workspace", None)
+            project = getattr(workspace, "project", None) if workspace else None
+            try:
+                return bool(project is not None and project.has_content())
+            except Exception:
+                return False
+        if kind == "audio":
+            editor = getattr(self, "audio_editor", None)
+            data = getattr(editor, "data", None) if editor is not None else None
+            try:
+                return bool(data is not None and len(data) > 0)
+            except Exception:
+                return False
+        if kind == "3d":
+            view = getattr(self, "view3d", None)
+            scene = getattr(view, "scene", None) if view is not None else None
+            return bool(scene is not None and getattr(scene, "objects", None))
+        return False
+
+    def _brand_social_pack_ready(self):
+        """True when an image tab has a picture for the social pack."""
+        return (getattr(self, "_doc_kind", "image") == "image"
+                and self._brand_current_has_content())
+
+    def _update_brand_export_actions(self):
+        """Show the Brand Kit exports only when there is something to export."""
+        actions = getattr(self, "_brand_export_actions", None) or []
+        if not actions:
+            return
+        ready = self._brand_current_has_content()
+        social = getattr(self, "_brand_social_pack_action", None)
+        social_ready = self._brand_social_pack_ready()
+        for action in actions:
+            action.setVisible(bool(social_ready if action is social else ready))
+        menu = getattr(self, "m_brand", None)
+        if menu is not None:
+            self._tidy_menu_separators(menu)
+
     def _brand_menu_title(self, on=None):
         """The Brand Kit menu label, which shows whether the kit is on."""
         if on is None:
@@ -5784,7 +6483,181 @@ class OmniPixelApp(QMainWindow):
         dialog = BrandKitDialog(self.brand, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        self._apply_brand(dialog.values())
+        if self._apply_brand(dialog.values()):
+            # Keep the active channel profile in step with its brand kit.
+            try:
+                data = creator.normalise_profiles(self.profiles)
+                index = int(data["active"])
+                data["profiles"][index] = creator.profile_from_brand(
+                    self.brand, data["profiles"][index])
+                self.profiles = data
+                self._save_profiles()
+                self._refresh_profile_menu()
+            except Exception as exc:
+                omp_support.log_error("Sync channel profile", exc)
+
+    # ---------- channel profiles ----------------------------------------
+    def _save_profiles(self):
+        try:
+            self.profiles = creator.save_profiles(self.profiles,
+                                                  self.profiles_path)
+            return True
+        except Exception as exc:
+            omp_support.log_error("Save channel profiles", exc)
+            self.status_label.setText("The channel profiles could not be written.")
+            return False
+
+    def _profile_export_folder(self):
+        """The default export folder of the active channel."""
+        try:
+            profile = creator.active_profile(self.profiles)
+        except Exception:
+            return data_subfolder("exports")
+        folder = os.path.expanduser(str(profile.get("export_folder") or "").strip())
+        return folder or data_subfolder("exports")
+
+    def _refresh_profile_menu(self):
+        """Tick the active channel in the Brand Kit menu."""
+        menu = getattr(self, "_profile_switch_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        try:
+            data = creator.normalise_profiles(self.profiles)
+        except Exception:
+            return
+        active_key = data["profiles"][int(data["active"])].get("key")
+        for profile in data["profiles"]:
+            act = QAction(str(profile.get("name") or "Channel"), self)
+            act.setCheckable(True)
+            act.setChecked(profile.get("key") == active_key)
+            act.triggered.connect(
+                lambda checked=False, key=profile.get("key"):
+                    self.switch_channel_profile(key))
+            menu.addAction(act)
+        menu.addSeparator()
+        manage = menu.addAction("Manage Channel Profiles...")
+        manage.triggered.connect(self.open_channel_profiles)
+
+    def open_channel_profiles(self):
+        """Edit the channel profiles and use the active one at once."""
+        dialog = creator.ChannelProfilesDialog(self.profiles, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        self.profiles = dialog.values()
+        self._save_profiles()
+        profile = creator.active_profile(self.profiles)
+        brand = creator.brand_from_profile(
+            profile, enabled=bool(self.brand.get("enabled", True)))
+        self._apply_brand(brand)
+        self._refresh_profile_menu()
+        self.status_label.setText(
+            "Channel profile: %s. Templates, captions, thumbnails and exports "
+            "use this look." % (profile.get("name") or "Channel"))
+        return True
+
+    def switch_channel_profile(self, key):
+        """Make one channel active and apply its look to every studio."""
+        try:
+            data = creator.normalise_profiles(self.profiles)
+            old = creator.active_profile(data)
+            old_index = creator.find_profile(data, old.get("key"))
+            if old_index >= 0:
+                data["profiles"][old_index] = creator.profile_from_brand(
+                    self.brand, data["profiles"][old_index])
+            new_data, brand = creator.switch_profile(data, key)
+            if new_data is None or brand is None:
+                return False
+            brand["enabled"] = bool(self.brand.get("enabled", True))
+            self.profiles = new_data
+            self._save_profiles()
+            self._apply_brand(brand)
+            self._refresh_profile_menu()
+            profile = creator.active_profile(self.profiles)
+            self.status_label.setText(
+                "Channel profile: %s. Templates, captions, thumbnails and "
+                "exports use this look." % (profile.get("name") or "Channel"))
+            return True
+        except Exception as exc:
+            omp_support.log_error("Switch channel profile", exc)
+            return False
+
+    # ---------- creator starter templates ---------------------------------
+    def open_starter_template(self, key):
+        """Open a ready-made starter with its frame, rows and text in place."""
+        brand = self._brand_for_studio()
+        profile = creator.active_profile(self.profiles)
+        recipe = creator.starter_recipe(key, brand, profile)
+        for field in ("primary", "accent", "background", "font", "handle"):
+            if brand.get(field) not in (None, "", []):
+                recipe[field] = brand.get(field)
+        kind = recipe.get("kind")
+        if kind == "video":
+            project = VideoProject(int(recipe["width"]),
+                                   int(recipe["height"]),
+                                   float(recipe.get("fps", 30.0)))
+            project.title = str(recipe.get("title") or recipe.get("name")
+                                or "Video")
+            project.genre = str(recipe.get("genre") or "normal")
+            project.target_seconds = float(recipe.get("target_seconds") or 0.0)
+            project.audio_rows = int(recipe.get("audio_rows") or 1)
+            project.overlay_rows = int(recipe.get("overlay_rows") or 1)
+            project.row_names = dict(recipe.get("row_names") or {})
+            accent_hex = color_to_hex(brand.get("accent"), "#facc15")
+            for cap in recipe.get("captions") or []:
+                look = None
+                if cap.get("style") == "caption":
+                    look = creator.caption_style_look("bold_pop", accent_hex)
+                project.add_caption(cap.get("text", ""),
+                                    cap.get("start", 0.0),
+                                    cap.get("end", 2.5),
+                                    cap.get("style", "caption"), 100, look)
+            self._open_video_editor(project=project)
+            try:
+                self.docs[self.current_doc].dirty = True
+                self._dirty = True
+                self.video_workspace.refresh()
+                self._sync_tab_name()
+            except Exception:
+                pass
+            self.status_label.setText(
+                "%s starter: %d x %d, %d text item(s), %d audio row(s). "
+                "Add the clips and sound to the timeline." %
+                (recipe.get("name") or "Video", project.width,
+                 project.height, len(project.captions), project.audio_rows))
+            return project
+        if kind == "picture":
+            rgba = creator.build_starter_picture(recipe)
+            name = "%s Starter" % (recipe.get("name") or "Picture")
+            self._new_picture_tab(rgba, name)
+            self.status_label.setText(
+                "%s made at %d x %d in a picture tab. Add your picture "
+                "under the text layer." %
+                (name, recipe["width"], recipe["height"]))
+            return rgba
+        if kind == "carousel":
+            slides = creator.build_carousel_slides(brand, profile)
+            for slide in slides:
+                self._new_picture_tab(slide["rgba"], slide["name"])
+            self.status_label.setText(
+                "Carousel starter: %d square slides in their own tabs." %
+                len(slides))
+            return slides
+        return None
+
+    def open_sound_effect_tab(self, key="whoosh"):
+        """Open one built-in sound effect in a new audio tab."""
+        label = dict(creator.sound_effect_names()).get(
+            str(key), str(key).title())
+        sound = creator.make_sound_effect(key, 44100)
+        editor = self._open_audio_editor(label=label)
+        if editor is None:
+            return None
+        editor.load_data(sound, 44100, None, label)
+        self.status_label.setText(
+            "%s sound effect in a sound tab. Drag on the wave to edit it."
+            % label)
+        return editor
 
     def make_brand_sheet(self):
         """Put a brand sheet picture in a new tab."""
@@ -6789,11 +7662,16 @@ class OmniPixelApp(QMainWindow):
 
     def export_social_pack(self):
         """Write the picture in 16:9, 9:16, 1:1 and thumbnail sizes."""
+        if not self._brand_social_pack_ready():
+            self.status_label.setText(
+                "Export Social Pack writes the open picture. "
+                "Open an image tab with a picture first.")
+            return
         if not self.engine.layers or not self.engine.canvas_size:
             self.status_label.setText("Open a picture or a template first.")
             return
         folder = QFileDialog.getExistingDirectory(
-            self, "Where to put the social pack", data_subfolder("exports"))
+            self, "Where to put the social pack", self._profile_export_folder())
         if not folder:
             return
         base_name, ok = QInputDialog.getText(
@@ -7774,6 +8652,14 @@ class OmniPixelApp(QMainWindow):
         if names:
             # The user chose to lose the work, so do not bring it back later.
             self._clear_autosave()
+        try:
+            if self._workspace_auto_ok():
+                if names:
+                    self._clear_workspace()
+                else:
+                    self._save_workspace()
+        except Exception as exc:
+            omp_support.log_error("Workspace on close", exc)
         self._close_video()
         workspace = getattr(self, "video_workspace", None)
         if workspace is not None:

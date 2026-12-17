@@ -14,7 +14,7 @@ sound. The editors share one window, and each open project has its own tab.
   and an exact solid from FreeCAD.
 - **Audio editor:** a wave view, edits, effects and export.
 
-This is version **1.5.0**, for 64-bit Windows.
+This is version **1.5.1**, for 64-bit Windows.
 
 ![The image editor with a photo open](docs/screenshot.png)
 
@@ -23,7 +23,7 @@ them, and the layers and colour controls are on the right.*
 
 ## Contents
 
-1. [What is new in 1.5.0](#what-is-new-in-150)
+1. [What is new in 1.5.1](#what-is-new-in-151)
 2. [Download for Windows](#download-for-windows)
 3. [Create: the studios](#create-the-studios)
 4. [The image editor](#the-image-editor)
@@ -35,17 +35,60 @@ them, and the layers and colour controls are on the right.*
 10. [Sessions and publishing](#sessions-and-publishing)
 11. [Animation and keyframes](#animation-and-keyframes)
 12. [Templates, brand and social pack](#templates-brand-and-social-pack)
-13. [Media bin, versions and plugins](#media-bin-versions-and-plugins)
-14. [Updates](#updates)
-15. [Community](#community)
-16. [Run from source](#run-from-source)
-17. [Graphics card](#graphics-card)
-18. [Build for Windows](#build-for-windows)
-19. [Speed](#speed)
-20. [Tests](#tests)
-21. [Where the app keeps its files](#where-the-app-keeps-its-files)
+13. [Creator studio](#creator-studio)
+14. [Media bin, versions and plugins](#media-bin-versions-and-plugins)
+15. [Updates](#updates)
+16. [Community](#community)
+17. [Run from source](#run-from-source)
+18. [Graphics card](#graphics-card)
+19. [Build for Windows](#build-for-windows)
+20. [Speed](#speed)
+21. [Tests](#tests)
+22. [Where the app keeps its files](#where-the-app-keeps-its-files)
 
-## What is new in 1.5.0
+## What is new in 1.5.1
+
+- **Keys for each tab.** The image, sound, video and 3D tabs each have their
+  own keyboard shortcuts. The same job keeps the same key on every tab where
+  the tab has that job: Ctrl+N new, Ctrl+O open, Ctrl+Shift+O import, Ctrl+S
+  save, Ctrl+Shift+S save as, Ctrl+Shift+E export, Ctrl+R record, Space play
+  or pause, Shift+Space stop, Ctrl+0 fit, Ctrl+Z undo, Ctrl+Shift+Z or Ctrl+Y
+  redo, and F11 fullscreen. **Help > Shortcuts & Tool Guide** lists the keys
+  of every tab. **Workstation > Keyboard Shortcuts...** (Ctrl+Alt+K) changes
+  any key, saves the changes in `shortcuts.json` in the config folder, and
+  puts the defaults back with Reset This Key, Reset Tab or Reset All.
+  **Help > Search Tools...** and the guide show the keys in use now.
+- **Workstation menu on every tab.** The **Workstation** menu shows on the
+  image, sound, video and 3D tabs and holds controls for the editor in use.
+  Image and video tabs keep **Arrange Tools...**, **Put the Tool Panel** and
+  **Reset Tool Layout**. A sound tab has **Listen Through**, **Show Tool
+  Panel** and **Show Effects Panel**. A 3D tab has **Workbench**, **CAD
+  Units** and **Decimals**. **Keyboard Shortcuts...** is at the bottom of the
+  menu on every tab.
+- **Creator Studio.** **Brand Kit > Channel Profiles...** keeps one profile
+  for each channel, and **Switch Channel** makes one active. **File > Create
+  > Creator Starters** makes a Short, a Reel, a long-form video, a podcast
+  clip, a thumbnail or a carousel. The video tab has a **Safe zones** tick,
+  a **Caption Styles** menu and a **Talking-Head Helpers** menu. The audio
+  editor has **Clean Up Voice** and **Sound Effects...**. See [Creator
+  studio](#creator-studio) below.
+- **Resume workspace.** Closing the app with tabs open keeps a snapshot. The
+  next start opens those tabs again. **File > Reopen Tabs at Start** turns
+  this on or off, and **File > Resume Last Workspace** opens them at any time.
+- **Export limits and checklist.** The **Publish...** window shows each
+  platform's size, aspect, length limit and bit rate, and warns when the
+  video is too long or has the wrong shape. **Video > Publish Checklist...**
+  checks the title, clips, captions, sound and length.
+- **Brand Kit menu.** The export commands show only when the shown tab has
+  something to export. **Export Social Pack** stays in the Brand Kit menu on
+  every tab, but shows only on an image tab with a picture.
+- **Docs and source copy.** **Download for Windows** now sits right below
+  this section, the **Tests** section explains the test command, and the
+  `source` folder in the installer and the zip matches the repo.
+
+The full notes are in [docs/release-1.5.1.md](docs/release-1.5.1.md).
+
+### What was new in 1.5.0
 
 - **File > Create.** Ten tools now make a new thing: a layout page with real
   SVG text, a screen mockup with an HTML page, a comic page, pixel art with a
@@ -65,26 +108,26 @@ them, and the layers and colour controls are on the right.*
   1920 x 1080 and fits inside the screen edges. The Music Studio window opens
   at 1400 x 940 at most.
 
-The full notes are in [docs/release-1.5.0.md](docs/release-1.5.0.md).
+The 1.5.0 notes are in [docs/release-1.5.0.md](docs/release-1.5.0.md).
 
 ## Download for Windows
 
-Get a file from the latest build, v1.5.0.
+Get a file from the latest build, v1.5.1.
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.5.0
+https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.5.1
 
 The builds carry the FreeCAD engine, so the files are large. The folder build
-is about 3.0 GB on disk.
+is about 3.1 GB on disk.
 
 | File | Size | Use it for |
 | --- | --- | --- |
-| `OmniPixelStudio-Setup-1.5.0.exe` | 733 MB | The installer. It holds the FreeCAD engine. |
-| `OmniPixelStudio-v1.5.0-win64.zip` | 1123 MB | The folder build, as a zip. |
-| `OmniPixelStudio.exe` | 441 MB | One file, no install. |
+| `OmniPixelStudio-Setup-1.5.1.exe` | 755 MB | The installer. It holds the FreeCAD engine. |
+| `OmniPixelStudio-v1.5.1-win64.zip` | 1158 MB | The folder build, as a zip. |
+| `OmniPixelStudio.exe` | 476 MB | One file, no install. |
 
 ### Easiest: the installer
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-Setup-1.5.0.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.1/OmniPixelStudio-Setup-1.5.1.exe
 
 1. Download the Setup file.
 2. Run it. It installs for your user account, so it needs no admin rights.
@@ -96,7 +139,7 @@ Keep about 3 GB free.
 
 ### One file, no install
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.1/OmniPixelStudio.exe
 
 1. Download the single exe.
 2. Double-click it.
@@ -106,7 +149,7 @@ Solid** in this file needs FreeCAD installed on the PC.
 
 ### Folder build
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.0/OmniPixelStudio-v1.5.0-win64.zip
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.1/OmniPixelStudio-v1.5.1-win64.zip
 
 1. Unpack the zip.
 2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
@@ -748,7 +791,10 @@ the brand kit on and off, and **Edit Brand Kit...** changes the values. The
 menu holds every brand kit tool: **Use Brand Kit**, **Edit Brand Kit...**,
 **Make a Brand Sheet**, **Make a Logo Mark**, **Copy Brand Colours**,
 **Template Studio...**, **Export Social Pack...**, **Export Brand Kit...**,
-**Import Brand Kit...** and **Reset Brand Kit**. While the kit is on, the
+**Import Brand Kit...** and **Reset Brand Kit**. Export Social Pack stays in
+the Brand Kit menu on every tab. The export commands show only when the shown
+tab has something to export. Export Social Pack shows only on an image tab
+with a picture, because it writes the open picture. While the kit is on, the
 templates, the watermark, the thumbnail, the brand sheet and the logo mark use
 the brand colours and font. The watermark can also use the logo. While it is
 off, they use the plain look and leave out the handle and the logo.
@@ -808,7 +854,64 @@ font pair.
 
 **Brand Kit > Export Social Pack...** writes four JPEG files from the open
 picture: 16:9, 9:16, 1:1 and a 1280 x 720 thumbnail with the title and the
-handle.
+handle. The folder starts at the active channel's export folder.
+
+## Creator studio
+
+- **Channel profiles.** **Brand Kit > Channel Profiles...** stores one profile
+  for each channel: name, studio name, handle, tagline, website, three
+  colours, font, logo, default video size and default export folder.
+  **Brand Kit > Switch Channel** makes a profile active. Templates, caption
+  styles, thumbnails, the social pack and all video export windows use the
+  active channel's look and export folder. Profiles stay in
+  `%USERPROFILE%\OmniPixel\config\profiles.json`. Changes to the brand kit
+  update the active profile too.
+- **Starter templates.** **File > Create > Creator Starters** holds six
+  ready-made starts: **Short**, **Reel**, **Long-form video**, **Podcast
+  clip**, **Thumbnail** and **Carousel**. A video starter opens in a video
+  tab with its frame size, named audio rows, target length and text on the
+  timeline. The thumbnail opens as a 1280 x 720 picture, and the carousel
+  opens three square slides in picture tabs. Colours, font and handle come
+  from the active channel and brand kit.
+- **Resume workspace.** Close the app with tabs open and it keeps a snapshot
+  of them. The next start opens the same tabs again. **File > Reopen Tabs at
+  Start** turns this on or off, and **File > Resume Last Workspace** brings the
+  last set back at any time. The files stay in `%USERPROFILE%\OmniPixel\workspace\`.
+- **Safe zones for vertical video.** The **Safe zones** tick in the video tab
+  draws the areas where app buttons cover a 9:16 picture: the top, the bottom
+  and the right side. It changes the preview only, not the export.
+- **Caption styles.** **Video > Caption Styles** has **Bold Pop**, **Boxed** and
+  **Word Highlight**. Word Highlight splits each line into short word groups,
+  timed over the original caption. The box uses the active channel's accent
+  colour.
+- **Export limits and warnings.** The **Publish...** window shows the size, best
+  aspect, length limit and bit rate of the platform. It shows a warning when
+  the video is too long or has the wrong shape for that platform.
+- **Publish checklist.** **Video > Publish Checklist...** checks the title,
+  clips, captions, sound and length before an export.
+- **Voice clean-up.** **Clean Up Voice** in the audio editor's Creator Tools
+  (and the **Audio** menu) uses the editor's own high-pass filter, noise gate,
+  compressor and loudness meter. It cuts rumble under 80 Hz, gates quiet
+  background sound, compresses the loud parts and sets the level to about
+  -14 LUFS in one pass. The loudness number matches **Measure Loudness**.
+  One undo takes it back.
+- **Talking-head helpers.** **Video > Talking-Head Helpers** has four tools:
+  - **Jump Cuts** finds fast picture changes in the main clips and splits the
+    clip at each one.
+  - **Trim Silence** finds quiet gaps in the voice sound, cuts them out and
+    closes the holes. Clips, captions, audio rows and PIP clips move with the
+    cut.
+  - **Auto Reframe to 9:16** finds the speaker in each main clip with OpenCV
+    face detection first, then a colour and detail estimate. It stores a focus
+    point and changes the frame to 1080 x 1920. The crop puts that point in the
+    middle and clamps at the picture edges.
+  - **Blur Background** puts a soft copy of the clip behind the full picture
+    when the frame shape differs. A clip with the project's frame shape stays
+    sharp. The clip inspector has **Focus point** and **Background blur**
+    controls for each clip.
+- **Sound effects.** **Sound Effects...** in the audio editor opens a built-in
+  pack of eight effects: whoosh, click, pop, riser, ding, boom, swipe and a
+  success chime. Insert one at the playhead or open it in a new sound tab.
 
 ## Media bin, versions and plugins
 
@@ -847,7 +950,9 @@ https://discord.gg/jbq9EU5cDc
 The menu item has the Discord picture. **Help > Search Tools...** (Ctrl+Shift+F)
 searches every menu command and every toolbar or panel button. Choose a result
 and press **Open** or Enter. **Help > Shortcuts & Tool Guide** lists the keys
-and what each tool does. **Help > About OmniPixel** shows the version.
+in use and what each tool does. **Workstation > Keyboard Shortcuts...**
+(Ctrl+Alt+K) changes a key, saves it and resets the defaults. **Help > About
+OmniPixel** shows the version.
 
 ## Run from source
 
@@ -995,13 +1100,13 @@ PyInstaller writes new `.spec` files on each build. The script puts the hidden
 imports of the split modules back into `OmniPixelStudio.spec` and
 `OmniPixelStudioOneFile.spec` when a build leaves any of them out.
 
-With FreeCAD on Windows 11, the 1.5.0 build made:
+With FreeCAD on Windows 11, the 1.5.1 build made:
 
 | File | Size |
 | --- | --- |
-| `dist\OmniPixelStudio-Setup-1.5.0.exe` | 733 MB |
-| `dist\OmniPixelStudio\` (folder build with source and engine) | 3.0 GB |
-| `dist\OmniPixelStudioOneFile.exe` | 441 MB |
+| `dist\OmniPixelStudio-Setup-1.5.1.exe` | 755 MB |
+| `dist\OmniPixelStudio\` (folder build with source and engine) | 3.1 GB |
+| `dist\OmniPixelStudioOneFile.exe` | 476 MB |
 
 The one-file exe has no folder for the engine. **Exact Solid** in that file
 needs FreeCAD installed on the PC. The Setup and the folder build have the
@@ -1019,8 +1124,9 @@ dist\OmniPixelStudio\OmniPixelStudio.exe --selfcheck report.json
 
 Without a path, the report goes to `%USERPROFILE%\OmniPixel\reports\selfcheck.json`.
 
-A good report has nine menus from `&File` to `&Help` in FreeCAD's order, then
-the Brand Kit menu (`&Brand Kit: On` or `&Brand Kit: Off`), `"plane": "xz"`,
+A good report has ten menus from `&File` to `&Help` in FreeCAD's order, with
+**Workstation** between **Mode** and **Macro**, then the Brand Kit menu
+(`&Brand Kit: On` or `&Brand Kit: Off`), `"plane": "xz"`,
 the engine path beside the exe, and a volume in mm3.
 
 To check the video export workers, run the export self check:
@@ -1114,7 +1220,7 @@ engines, the audio editor, the new creation studios, their files (SVG, HTML,
 TTF, JSON, MIDI and G-code), the MIDI, MusicXML, SFZ and tracker readers, the
 track-and-clip session, the publisher and its feed, the recorder options, the
 Add Video button, the preview sound, the command search, the Listen through
-picker and the menu wiring. The last run passed **576 of 578 checks**, with
+picker and the menu wiring. The last run passed **626 of 628 checks**, with
 2 skipped. The tests use a
 1920 x 1080 offscreen screen, so window and dialog sizes match a full HD
 monitor. One check confirms that the app window opens in fullscreen on it.
@@ -1149,6 +1255,9 @@ All of the app's own files stay in one folder: `%USERPROFILE%\OmniPixel`.
 | `OmniPixel\config\recent.json` | The list in **Open Recent** |
 | `OmniPixel\config\tools.json` | The tool order, hidden tools and tool panel place |
 | `OmniPixel\config\brand.json` | The studio name, handle, colours, font, logo and the on/off switch |
+| `OmniPixel\config\profiles.json` | Channel profiles: names, handles, looks, sizes and export folders |
+| `OmniPixel\config\workspace.json` | The list of tabs kept for **Resume Last Workspace** |
+| `OmniPixel\workspace\` | The tab snapshots for **Resume Last Workspace** |
 | `OmniPixel\config\media.json` | The list in the Media Bin |
 | `OmniPixel\versions\` | The saved copies for Version History |
 | `OmniPixel\plugins\` | The Python plugins |
