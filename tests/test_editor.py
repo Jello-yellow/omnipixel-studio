@@ -31,6 +31,7 @@ sys.excepthook = sys.__excepthook__
 
 import omp_create_image as create_image
 import omp_create_font as create_font
+import omp_create_codes as create_codes
 import omp_create_3d as create_3d
 import omp_create_audio as create_audio
 import omp_audio_formats as audio_formats
@@ -1300,16 +1301,185 @@ def main():
           and omp.ENGINE_INFO["threads"] == omp.CPU_CORES,
           omp.ENGINE_INFO)
 
-    check("a small computer starts in Fast mode, a roomy one in Balanced",
+    check("a small computer starts in Fast mode, a strong one in Maximum",
           omp.default_performance_mode(2, 4.0) == "fast"
           and omp.default_performance_mode(8, 4.0) == "fast"
-          and omp.default_performance_mode(16, 32.0) == "balanced"
+          and omp.default_performance_mode(8, 16.0) == "balanced"
+          and omp.default_performance_mode(16, 32.0) == "maximum"
+          and omp.default_performance_mode(16, 16.0) == "maximum"
+          and omp.default_performance_mode(8, 32.0) == "maximum"
           and omp.DEFAULT_PERFORMANCE in omp.PERFORMANCE_LABELS,
           (omp.DEFAULT_PERFORMANCE, omp.RAM_GB, omp.CPU_CORES))
+
+    small_scale = omp.performance_multiplier(4, 8.0)
+    big_scale = omp.performance_multiplier(64, 128.0)
+    expected_max = tuple(int(value * omp.performance_multiplier())
+                         for value in (32_000_000, 64_000_000))
+    check("preview caps grow with a strong computer and never shrink",
+          small_scale == 1.0 and big_scale > 2.0
+          and omp.performance_multiplier(16, 16.0) >= 1.0
+          and omp.performance_caps("maximum") == expected_max
+          and omp.performance_caps("fast")[0] < omp.performance_caps("maximum")[0],
+          (small_scale, big_scale, expected_max, omp.performance_caps("maximum")))
+
+    saved_ram = omp.RAM_GB
+    saved_cores = omp.CPU_CORES
+    try:
+        omp.RAM_GB = 8.0
+        small_budget = omp.export_memory_budget()
+        omp.RAM_GB = 128.0
+        big_budget = omp.export_memory_budget()
+        omp.CPU_CORES = 4
+        small_work = omp.process_export_min_work()
+        omp.CPU_CORES = 64
+        big_work = omp.process_export_min_work()
+    finally:
+        omp.RAM_GB = saved_ram
+        omp.CPU_CORES = saved_cores
+    check("export memory and process work follow the computer",
+          small_budget == 1024 ** 3 and big_budget == 16 * 1024 ** 3
+          and small_work == 120_000_000 and big_work == 1_920_000_000,
+          (small_budget, big_budget, small_work, big_work))
+
+    old_worker = omp._GPU_SPEED_THREAD.get("thread")
+    if old_worker is not None and old_worker.is_alive():
+        old_worker.join(2.0)
+    saved_speed = dict(omp.GPU_SPEED)
+    try:
+        omp.GPU_SPEED.update(cpu=2.0, base=0.5, hue=3.0, detail=4.0,
+                             checked=True, busy=False)
+        scaled_params = dict(omp.TONE_COLOUR_NEUTRAL)
+        scaled_params.update(saturation=1.2, hue=15.0, clarity=0.4)
+        use_hue, use_detail, _handled, cpu_cost, card_cost = \
+            omp.gpu_planned_steps(scaled_params)
+        want_cpu = 2.0 * (omp.GPU_CPU_COST["saturation"]
+                          + omp.GPU_CPU_COST["hue"]
+                          + omp.GPU_CPU_COST["clarity"])
+        want_card = (omp.GPU_BASE_COST * 0.5 + omp.GPU_HUE_COST * 3.0
+                     + omp.GPU_DETAIL_COST * 4.0)
+        check("the cost model scales the CPU and card with the computer",
+              use_hue and use_detail
+              and abs(cpu_cost - want_cpu) < 1e-12
+              and abs(card_cost - want_card) < 1e-12,
+              (cpu_cost, want_cpu, card_cost, want_card))
+
+        sat_params = dict(omp.TONE_COLOUR_NEUTRAL)
+        sat_params["saturation"] = 1.2
+        omp.GPU_SPEED.update(cpu=0.5, base=2.0, hue=1.0, detail=1.0)
+        slow_route = omp.gpu_work_is_faster(sat_params)
+        omp.GPU_SPEED.update(cpu=2.0, base=0.5, hue=1.0, detail=1.0)
+        fast_route = omp.gpu_work_is_faster(sat_params)
+        check("the measured scales change the card route",
+              not slow_route and fast_route, (slow_route, fast_route))
+
+        omp.GPU_SPEED.update(cpu=1.0, base=1.0, hue=1.0, detail=1.0)
+        normal_limit = omp.gpu_min_pixels()
+        omp.GPU_SPEED.update(cpu=1.0, base=0.25, hue=1.0, detail=1.0)
+        fast_card_limit = omp.gpu_min_pixels()
+        omp.GPU_SPEED.update(cpu=1.0, base=4.0, hue=1.0, detail=1.0)
+        slow_card_limit = omp.gpu_min_pixels()
+        check("the automatic card size follows the speed scales",
+              fast_card_limit < normal_limit < slow_card_limit,
+              (fast_card_limit, normal_limit, slow_card_limit))
+    finally:
+        omp.GPU_SPEED.clear()
+        omp.GPU_SPEED.update(saved_speed)
+
+    saved_test = omp._measure_gpu_speed_unlocked
+    started = {}
+
+    def slow_test():
+        started["ran"] = True
+        time.sleep(0.3)
+        omp.GPU_SPEED["checked"] = True
+        omp.GPU_SPEED["busy"] = False
+        return dict(omp.GPU_SPEED)
+
+    omp.GPU_SPEED.update(cpu=1.0, base=1.0, hue=1.0, detail=1.0,
+                         checked=False, busy=False)
+    omp._measure_gpu_speed_unlocked = slow_test
+    try:
+        before = time.perf_counter()
+        worker = omp.start_gpu_speed_test()
+        wait = time.perf_counter() - before
+        alive = bool(worker and worker.is_alive())
+        if worker is not None:
+            worker.join(2.0)
+    finally:
+        omp._measure_gpu_speed_unlocked = saved_test
+    check("the speed test runs in the background and does not hold the first preview",
+          wait < 0.1 and alive and started.get("ran")
+          and omp.GPU_SPEED["checked"] and not omp.GPU_SPEED["busy"],
+          (round(wait, 3), alive, started, omp.GPU_SPEED))
+    omp.GPU_SPEED.clear()
+    omp.GPU_SPEED.update(saved_speed)
+
+    saved_mode = dict(omp.GPU_RENDER_MODE)
+    saved_on = omp.GPU_COLOUR_ON["on"]
+    saved_start = omp.start_gpu_speed_test
+    started_first = {"count": 0}
+
+    def mark_start():
+        started_first["count"] += 1
+        return None
+
+    omp.GPU_RENDER_MODE["mode"] = "auto"
+    omp.GPU_COLOUR_ON["on"] = True
+    omp.GPU_SPEED.update(cpu=1.0, base=1.0, hue=1.0, detail=1.0,
+                         checked=False, busy=False)
+    omp.start_gpu_speed_test = mark_start
+    try:
+        before = time.perf_counter()
+        first_out = omp.gpu_tone_colour(
+            np.zeros((500, 500, 4), np.float32), dict(omp.DEFAULT_PARAMS))[0]
+        first_wait = time.perf_counter() - before
+    finally:
+        omp.start_gpu_speed_test = saved_start
+        omp.GPU_RENDER_MODE.clear()
+        omp.GPU_RENDER_MODE.update(saved_mode)
+        omp.GPU_COLOUR_ON["on"] = saved_on
+        omp.GPU_SPEED.clear()
+        omp.GPU_SPEED.update(saved_speed)
+    check("the first preview starts the speed test and does not wait",
+          first_out is None and started_first["count"] == 1
+          and first_wait < 0.2,
+          (first_out is None, started_first, round(first_wait, 3)))
+
+    saved_mode = dict(omp.GPU_RENDER_MODE)
+    saved_on = omp.GPU_COLOUR_ON["on"]
+    busy_params = dict(omp.DEFAULT_PARAMS)
+    busy_params["saturation"] = 1.2
+    busy_shot = np.zeros((500, 500, 4), np.float32)
+    omp.GPU_COLOUR_ON["on"] = True
+    omp.GPU_SPEED.update(cpu=2.0, base=0.5, hue=1.0, detail=1.0,
+                         checked=True, busy=False)
+    omp._CARD_TONE_RUN_LOCK.acquire()
+    try:
+        omp.GPU_RENDER_MODE["mode"] = "auto"
+        before = time.perf_counter()
+        auto_busy = omp.gpu_tone_colour(busy_shot, busy_params)[0]
+        auto_wait = time.perf_counter() - before
+        omp.GPU_RENDER_MODE["mode"] = "gpu"
+        before = time.perf_counter()
+        gpu_busy = omp.gpu_tone_colour(busy_shot, busy_params)[0]
+        gpu_wait = time.perf_counter() - before
+    finally:
+        omp._CARD_TONE_RUN_LOCK.release()
+        omp.GPU_RENDER_MODE.clear()
+        omp.GPU_RENDER_MODE.update(saved_mode)
+        omp.GPU_COLOUR_ON["on"] = saved_on
+        omp.GPU_SPEED.clear()
+        omp.GPU_SPEED.update(saved_speed)
+    check("a busy card falls back to the CPU in both picture modes",
+          auto_busy is None and gpu_busy is None
+          and auto_wait < 0.2 and gpu_wait < 0.2,
+          (auto_busy is None, gpu_busy is None,
+           round(auto_wait, 3), round(gpu_wait, 3)))
 
     saved_gpu = dict(omp.GPU_INFO)
     saved_gpu_on = omp.GPU_COLOUR_ON["on"]
     saved_gpu_limit = omp.GPU_MIN_PIXELS
+    omp.GPU_SPEED.update(checked=True, busy=False)
     if not omp.card_ready():
         check("no card backend means the CPU does the colour work",
               omp.gpu_tone_colour(np.zeros((8, 8, 4), np.float32),
@@ -1360,6 +1530,8 @@ def main():
               f"largest step {hue_gap} of 255")
         check("the card does the detail steps like the CPU", detail_gap <= 3,
               f"largest step {detail_gap} of 255")
+    omp.GPU_SPEED.clear()
+    omp.GPU_SPEED.update(saved_speed)
 
     omp.GPU_COLOUR_ON["on"] = False
     win._save_tool_layout()
@@ -1371,8 +1543,8 @@ def main():
     check("the graphics card choice is kept", kept_gpu, omp.GPU_INFO["ready"])
 
     speed_dialog = omp.PerformanceDialog("quality")
-    check("the speed dialog offers three choices",
-          len(speed_dialog.buttons) == 3 and speed_dialog.chosen() == "quality",
+    check("the speed dialog offers four choices",
+          len(speed_dialog.buttons) == 4 and speed_dialog.chosen() == "quality",
           [radio.text()[:8] for radio in speed_dialog.buttons])
     speed_dialog.deleteLater()
 
@@ -1488,7 +1660,7 @@ def main():
     if omp.card_ready():
         hardware.render_buttons[1].setChecked(True)
         hardware.apply()
-        # 64 x 64 is far below the 2 million pixels the auto mode wants.
+        # 64 x 64 is far below the pixels the automatic mode wants.
         small_shot = omp.gpu_tone_colour(np.zeros((64, 64, 4), np.float32),
                                          dict(omp.DEFAULT_PARAMS))[0]
         check("the card for every picture lets a small picture use the card",
@@ -2891,6 +3063,356 @@ def main():
     check("Audio: the editor has a Record button",
           hasattr(win.audio_editor, "btn_record"))
 
+    stereo_take = np.stack([np.full(1000, 0.8, np.float32),
+                            np.full(1000, 0.4, np.float32)], axis=1)
+    win.audio_editor.load_data(stereo_take, 44100, None, "Stereo take")
+    win.audio_editor.sel = (200, 600)
+    win.audio_editor.downmix_mono()
+    mono_take = win.audio_editor.data
+    downmix_ok = (mono_take.shape == (1000, 1)
+                  and abs(float(mono_take[100, 0]) - 0.6) < 1e-4
+                  and abs(float(mono_take[400, 0]) - 0.6) < 1e-4)
+    win.audio_editor.load_data(np.full((1000, 1), 0.3, np.float32),
+                               44100, None, "Mono take")
+    win.audio_editor.sel = (200, 600)
+    win.audio_editor.make_stereo()
+    made_stereo = win.audio_editor.data
+    check("Audio: Downmix Mono and Make Stereo work on part of a track",
+          downmix_ok and made_stereo.shape == (1000, 2)
+          and abs(float(made_stereo[400, 1]) - 0.3) < 1e-4
+          and abs(float(made_stereo[100, 1]) - 0.3) < 1e-4,
+          (mono_take.shape, made_stereo.shape))
+
+    wave_editor = win.audio_editor
+    stereo_wave = np.stack([np.full(1000, 0.4, np.float32),
+                            np.full(1000, 0.2, np.float32)], axis=1)
+    wave_editor.clear_all()
+    wave_editor.load_data(stereo_wave, 44100, None, "Stereo lanes")
+    wave_editor.wave.resize(700, 260)
+    stereo_buttons = (wave_editor.channel_buttons["both"].isEnabled()
+                      and wave_editor.channel_buttons["left"].isEnabled()
+                      and wave_editor.channel_buttons["right"].isEnabled()
+                      and wave_editor.channel_buttons["both"].isChecked())
+
+    def wave_drag(x1, y1, x2, y2):
+        wave_editor.wave.mousePressEvent(QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(x1, y1), QPointF(x1, y1),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier))
+        wave_editor.wave.mouseMoveEvent(QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(x2, y2), QPointF(x2, y2),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier))
+        wave_editor.wave.mouseReleaseEvent(QMouseEvent(
+            QEvent.Type.MouseButtonRelease, QPointF(x2, y2), QPointF(x2, y2),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier))
+
+    left_y, right_y = 86, 200
+    wave_editor.spin_gain.setValue(6.0)
+    gain_factor = 10.0 ** (6.0 / 20.0)
+    wave_drag(100, left_y, 500, left_y)
+    left_pick = (wave_editor.channel_mode == "left"
+                 and wave_editor.channel_buttons["left"].isChecked()
+                 and 100 < wave_editor.sel[0] < wave_editor.sel[1] < 800)
+    left_before = float(wave_editor.data[50, 0])
+    right_before = float(wave_editor.data[400, 1])
+    wave_editor.apply_gain()
+    left_gain_ok = (
+        abs(float(wave_editor.data[50, 0]) - left_before) < 1e-4
+        and abs(float(wave_editor.data[400, 0]) - 0.4 * gain_factor) < 1e-3
+        and abs(float(wave_editor.data[400, 1]) - right_before) < 1e-4
+        and abs(float(wave_editor.data[900, 0]) - 0.4) < 1e-4)
+    wave_editor.load_data(stereo_wave, 44100, None, "Stereo lanes")
+    wave_drag(100, right_y, 500, right_y)
+    right_pick = wave_editor.channel_mode == "right"
+    wave_editor.apply_gain()
+    right_gain_ok = (
+        abs(float(wave_editor.data[400, 1]) - 0.2 * gain_factor) < 1e-3
+        and abs(float(wave_editor.data[400, 0]) - 0.4) < 1e-4
+        and abs(float(wave_editor.data[50, 1]) - 0.2) < 1e-4)
+    wave_editor.load_data(stereo_wave, 44100, None, "Stereo lanes")
+    wave_drag(100, left_y, 500, right_y)
+    both_pick = (wave_editor.channel_mode == "both"
+                 and wave_editor.channel_buttons["both"].isChecked())
+    wave_editor.apply_gain()
+    both_gain_ok = (
+        abs(float(wave_editor.data[400, 0]) - 0.4 * gain_factor) < 1e-3
+        and abs(float(wave_editor.data[400, 1]) - 0.2 * gain_factor) < 1e-3
+        and abs(float(wave_editor.data[50, 0]) - 0.4) < 1e-4
+        and abs(float(wave_editor.data[50, 1]) - 0.2) < 1e-4)
+    wave_editor.load_data(stereo_wave, 44100, None, "Stereo lanes")
+    wave_editor.set_channel_mode("left")
+    wave_editor.set_selection(200, 600)
+    wave_editor.delete_selection()
+    delete_left_ok = (
+        len(wave_editor.data) == 1000
+        and float(np.max(np.abs(wave_editor.data[200:600, 0]))) < 1e-6
+        and abs(float(wave_editor.data[400, 1]) - 0.2) < 1e-4
+        and abs(float(wave_editor.data[50, 0]) - 0.4) < 1e-4)
+    wave_editor.clear_all()
+    wave_editor.load_data(np.full((1000, 1), 0.3, np.float32),
+                          44100, None, "Mono take")
+    mono_ok = (not wave_editor.channel_buttons["left"].isEnabled()
+               and not wave_editor.channel_buttons["right"].isEnabled()
+               and wave_editor.channel_buttons["both"].isChecked()
+               and wave_editor.channel_mode == "both")
+    check("Audio: a stereo wave picks left, right or both channels",
+          stereo_buttons and left_pick and left_gain_ok and right_pick
+          and right_gain_ok and both_pick and both_gain_ok
+          and delete_left_ok and mono_ok,
+          (stereo_buttons, left_pick, left_gain_ok, right_pick,
+           right_gain_ok, both_pick, both_gain_ok, delete_left_ok, mono_ok))
+
+    wave_editor.clear_all()
+    two_takes = np.full((1000, 2), 0.3, np.float32)
+    wave_editor.load_data(two_takes, 44100, None, "First take")
+    wave_editor.add_track(np.full((1000, 2), 0.2, np.float32), 44100, None,
+                          "Second take")
+    wave_editor.wave.resize(700, 360)
+    row_height = wave_editor.wave.row_height()
+    first_top = wave_editor.wave.RULER + row_height
+    first_wave_top = first_top + 3
+    first_lane = max(6.0, row_height - 6) / 2.0
+
+    def lane_rects_ok(rects, row_top, lanes):
+        if not rects:
+            return False
+        allowed_top = row_top + 3
+        allowed_bottom = row_top + row_height - 3 + 0.01
+        return all(allowed_top - 0.01 <= rect.top()
+                   and rect.bottom() <= allowed_bottom for rect in rects) \
+            and len(rects) == lanes
+
+    wave_editor.set_channel_mode("left")
+    wave_editor.set_selection(100, 500)
+    left_rects = wave_editor.wave._selection_rects()
+    left_row_ok = (lane_rects_ok(left_rects, first_top, 1)
+                   and left_rects[0].top() >= first_wave_top - 0.01
+                   and left_rects[0].bottom() <= first_wave_top + first_lane + 0.01)
+    wave_editor.set_channel_mode("both")
+    both_rects = wave_editor.wave._selection_rects()
+    both_row_ok = lane_rects_ok(both_rects, first_top, 2)
+    wave_drag(200, 29 + 30, 600, 29 + 30)
+    top_left_pick = (wave_editor.active == 0
+                     and wave_editor.channel_mode == "left")
+    top_left_rects = wave_editor.wave._selection_rects()
+    top_left_ok = (lane_rects_ok(top_left_rects, wave_editor.wave.RULER, 1)
+                   and all(rect.bottom() <= wave_editor.wave.RULER + row_height
+                           for rect in top_left_rects))
+    check("Audio: the highlight stays on the picked lanes of one track",
+          left_row_ok and both_row_ok and top_left_pick and top_left_ok,
+          (left_row_ok, both_row_ok, top_left_pick, top_left_ok,
+           [(round(r.top(), 1), round(r.bottom(), 1)) for r in both_rects]))
+
+    # --- highlight several tracks at once ----------------------------------
+    editor_multi = win.audio_editor
+    first_multi = np.stack([np.full(1000, 0.4, np.float32),
+                            np.full(1000, 0.2, np.float32)], axis=1)
+    second_multi = np.stack([np.full(1000, 0.3, np.float32),
+                             np.full(1000, 0.1, np.float32)], axis=1)
+
+    def load_pair():
+        editor_multi.clear_all()
+        editor_multi.load_data(first_multi, 44100, None, "First take")
+        editor_multi.add_track(second_multi, 44100, None, "Second take")
+        editor_multi.set_active(0)
+        editor_multi.wave.resize(700, 360)
+
+    def drag_multi(x1, y1, x2, y2):
+        editor_multi.wave.mousePressEvent(QMouseEvent(
+            QEvent.Type.MouseButtonPress, QPointF(x1, y1), QPointF(x1, y1),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier))
+        editor_multi.wave.mouseMoveEvent(QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(x2, y2), QPointF(x2, y2),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier))
+        editor_multi.wave.mouseReleaseEvent(QMouseEvent(
+            QEvent.Type.MouseButtonRelease, QPointF(x2, y2), QPointF(x2, y2),
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier))
+
+    load_pair()
+    wave_m = editor_multi.wave
+    row_h = wave_m.row_height()
+    lane_h = max(6.0, row_h - 6.0) / 2.0
+    y0_left = wave_m.RULER + 3 + lane_h * 0.5
+    y1_left = wave_m.RULER + row_h + 3 + lane_h * 0.5
+    y1_right = wave_m.RULER + row_h + 3 + lane_h * 1.5
+    drag_multi(300, y0_left, 600, y1_left)
+    picked_left = (editor_multi.active == 0
+                   and editor_multi.channel_mode == "left"
+                   and editor_multi.selected_track_indexes() == [0, 1])
+    rects_left = wave_m._selection_rects()
+    want_left_tops = [wave_m.RULER + 3, wave_m.RULER + row_h + 3]
+    left_lanes_ok = (len(rects_left) == 2
+                     and all(any(abs(rect.top() - want) < 0.1
+                                 for rect in rects_left)
+                             for want in want_left_tops))
+    load_pair()
+    drag_multi(300, y0_left, 600, y1_right)
+    picked_both = (editor_multi.channel_mode == "both"
+                   and editor_multi.selected_track_indexes() == [0, 1])
+    rects_both = wave_m._selection_rects()
+    both_lanes_ok = (len(rects_both) == 4
+                     and len({round(rect.top(), 1)
+                              for rect in rects_both}) == 4)
+    editor_multi.highlight_all_tracks()
+    menu_multi = wave_m._build_menu()
+    labels_multi = ([act.text() for act in all_actions(menu_multi)]
+                    if menu_multi is not None else [])
+    if menu_multi is not None:
+        menu_multi.deleteLater()
+    menu_multi_ok = all(label in labels_multi for label in
+                        ("Highlight Tracks", "This Track Only", "All Tracks"))
+
+    load_pair()
+    drag_multi(300, y0_left, 600, y1_left)
+    editor_multi.spin_gain.setValue(6.0)
+    gain_factor = 10.0 ** (6.0 / 20.0)
+    span = editor_multi.sel
+    editor_multi.apply_gain()
+    data0 = editor_multi.tracks[0]["data"]
+    data1 = editor_multi.tracks[1]["data"]
+    middle = (span[0] + span[1]) // 2
+    multi_gain_ok = (
+        abs(float(data0[middle, 0]) - 0.4 * gain_factor) < 1e-3
+        and abs(float(data0[middle, 1]) - 0.2) < 1e-4
+        and abs(float(data1[middle, 0]) - 0.3 * gain_factor) < 1e-3
+        and abs(float(data1[middle, 1]) - 0.1) < 1e-4
+        and abs(float(data0[10, 0]) - 0.4) < 1e-4
+        and abs(float(data1[10, 0]) - 0.3) < 1e-4)
+    multi_undo_ok = False
+    multi_redo_ok = False
+    if multi_gain_ok:
+        editor_multi.undo()
+        undo0 = editor_multi.tracks[0]["data"]
+        undo1 = editor_multi.tracks[1]["data"]
+        multi_undo_ok = (abs(float(undo0[middle, 0]) - 0.4) < 1e-4
+                         and abs(float(undo1[middle, 0]) - 0.3) < 1e-4
+                         and not editor_multi.tracks[0]["undo"]
+                         and not editor_multi.tracks[1]["undo"])
+        editor_multi.redo()
+        redo0 = editor_multi.tracks[0]["data"]
+        redo1 = editor_multi.tracks[1]["data"]
+        multi_redo_ok = (
+            abs(float(redo0[middle, 0]) - 0.4 * gain_factor) < 1e-3
+            and abs(float(redo1[middle, 0]) - 0.3 * gain_factor) < 1e-3
+            and len(editor_multi.tracks[0]["undo"]) == 1
+            and len(editor_multi.tracks[1]["undo"]) == 1)
+
+    load_pair()
+    drag_multi(300, y0_left, 600, y1_right)
+    del_span = editor_multi.sel[1] - editor_multi.sel[0]
+    editor_multi.delete_selection()
+    deleted0 = editor_multi.tracks[0]["data"]
+    deleted1 = editor_multi.tracks[1]["data"]
+    multi_delete_ok = (
+        del_span > 0
+        and len(deleted0) == len(deleted1) == 1000 - del_span
+        and abs(float(deleted0[10, 0]) - 0.4) < 1e-4
+        and abs(float(deleted1[10, 0]) - 0.3) < 1e-4
+        and len(editor_multi.tracks[0]["undo"]) == 1
+        and len(editor_multi.tracks[1]["undo"]) == 1)
+    check("Audio: drag across rows to highlight and edit several tracks",
+          picked_left and left_lanes_ok and picked_both and both_lanes_ok
+          and menu_multi_ok and multi_gain_ok and multi_undo_ok
+          and multi_redo_ok and multi_delete_ok,
+          (picked_left, left_lanes_ok, picked_both, both_lanes_ok,
+           menu_multi_ok, multi_gain_ok, multi_undo_ok, multi_redo_ok,
+           multi_delete_ok))
+
+    # --- trim, paste and insert silence on several highlighted tracks ------
+    load_pair()
+    editor_multi.set_channel_mode("both")
+    editor_multi.set_selection(200, 600)
+    editor_multi.set_track_selection([0, 1])
+    editor_multi.trim_to_selection()
+    trim0 = editor_multi.tracks[0]["data"]
+    trim1 = editor_multi.tracks[1]["data"]
+    trim_ok = (len(trim0) == len(trim1) == 400
+               and abs(float(trim0[0, 0]) - 0.4) < 1e-4
+               and abs(float(trim0[0, 1]) - 0.2) < 1e-4
+               and abs(float(trim1[0, 0]) - 0.3) < 1e-4
+               and abs(float(trim1[0, 1]) - 0.1) < 1e-4
+               and editor_multi.sel == (0, 400)
+               and editor_multi.playhead == 0
+               and len(editor_multi.tracks[0]["undo"]) == 1
+               and len(editor_multi.tracks[1]["undo"]) == 1)
+    editor_multi.undo()
+    trim_undo_ok = (
+        len(editor_multi.tracks[0]["data"]) == 1000
+        and len(editor_multi.tracks[1]["data"]) == 1000
+        and abs(float(editor_multi.tracks[1]["data"][900, 1]) - 0.1) < 1e-4
+        and not editor_multi.tracks[0]["undo"]
+        and not editor_multi.tracks[1]["undo"])
+    check("Audio: trim changes all highlighted tracks and undo restores them",
+          trim_ok and trim_undo_ok,
+          (trim_ok, trim_undo_ok, len(editor_multi.tracks[1]["data"])))
+
+    load_pair()
+    editor_multi.set_channel_mode("both")
+    editor_multi.set_selection(0, 100)
+    editor_multi.copy()
+    editor_multi.sel = (0, 0)
+    editor_multi.playhead = 400
+    editor_multi.set_track_selection([0, 1])
+    editor_multi.paste()
+    paste0 = editor_multi.tracks[0]["data"]
+    paste1 = editor_multi.tracks[1]["data"]
+    paste_ok = (len(paste0) == len(paste1) == 1100
+                and abs(float(paste0[450, 1]) - 0.2) < 1e-4
+                and abs(float(paste1[450, 1]) - 0.2) < 1e-4
+                and abs(float(paste1[100, 1]) - 0.1) < 1e-4
+                and abs(float(paste1[550, 1]) - 0.1) < 1e-4
+                and editor_multi.sel == (400, 500)
+                and editor_multi.playhead == 500
+                and len(editor_multi.tracks[0]["undo"]) == 1
+                and len(editor_multi.tracks[1]["undo"]) == 1)
+    editor_multi.undo()
+    paste_undo_ok = (
+        len(editor_multi.tracks[0]["data"]) == 1000
+        and len(editor_multi.tracks[1]["data"]) == 1000
+        and abs(float(editor_multi.tracks[1]["data"][450, 1]) - 0.1) < 1e-4
+        and not editor_multi.tracks[0]["undo"]
+        and not editor_multi.tracks[1]["undo"])
+    check("Audio: paste changes all highlighted tracks and undo restores them",
+          paste_ok and paste_undo_ok,
+          (paste_ok, paste_undo_ok, len(editor_multi.tracks[1]["data"])))
+
+    load_pair()
+    editor_multi.set_channel_mode("both")
+    editor_multi.set_track_selection([0, 1])
+    editor_multi.sel = (0, 0)
+    editor_multi.playhead = 400
+    gap = max(1, int(editor_multi.rate))
+    editor_multi.insert_silence()
+    sil0 = editor_multi.tracks[0]["data"]
+    sil1 = editor_multi.tracks[1]["data"]
+    silence_ok = (gap == 44100
+                  and len(sil0) == len(sil1) == 1000 + gap
+                  and abs(float(sil0[400, 0])) < 1e-7
+                  and abs(float(sil1[400, 1])) < 1e-7
+                  and abs(float(sil1[399, 1]) - 0.1) < 1e-4
+                  and abs(float(sil1[400 + gap, 1]) - 0.1) < 1e-4
+                  and abs(float(sil0[400 + gap, 0]) - 0.4) < 1e-4
+                  and editor_multi.sel == (400, 400 + gap)
+                  and editor_multi.playhead == 400 + gap
+                  and len(editor_multi.tracks[0]["undo"]) == 1
+                  and len(editor_multi.tracks[1]["undo"]) == 1)
+    editor_multi.undo()
+    silence_undo_ok = (
+        len(editor_multi.tracks[0]["data"]) == 1000
+        and len(editor_multi.tracks[1]["data"]) == 1000
+        and abs(float(editor_multi.tracks[1]["data"][400, 1]) - 0.1) < 1e-4
+        and abs(float(editor_multi.tracks[0]["data"][400, 0]) - 0.4) < 1e-4
+        and not editor_multi.tracks[0]["undo"]
+        and not editor_multi.tracks[1]["undo"])
+    check("Audio: insert silence changes all highlighted tracks and undo restores them",
+          silence_ok and silence_undo_ok,
+          (silence_ok, silence_undo_ok, len(editor_multi.tracks[1]["data"])))
+
     # --- several tracks and stems in the audio editor ----------------------
     editor = win.audio_editor
     editor.clear_all()
@@ -3064,6 +3586,26 @@ def main():
     check("Audio: one track fills the wave like before",
           editor.wave.header_width() == 0, editor.wave.header_width())
     editor.clear_all()
+    opened_dialog = []
+    saved_open_dialog = QFileDialog.getOpenFileName
+    QFileDialog.getOpenFileName = staticmethod(
+        lambda *a, **k: (opened_dialog.append(a[1] if len(a) > 1 else "")
+                         or ("", "")))
+    editor.wave.mousePressEvent(QMouseEvent(
+        QEvent.Type.MouseButtonPress, QPointF(200, 120),
+        QPointF(200, 120), Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier))
+    wave_clicks = len(opened_dialog)
+    editor.wave.mousePressEvent(QMouseEvent(
+        QEvent.Type.MouseButtonPress, QPointF(200, 8), QPointF(200, 8),
+        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier))
+    ruler_clicks = len(opened_dialog) - wave_clicks
+    QFileDialog.getOpenFileName = saved_open_dialog
+    check("Audio: a click on the empty wave opens the Open Sound dialog",
+          wave_clicks == 1 and ruler_clicks == 0
+          and bool(opened_dialog) and opened_dialog[0] == "Open a Sound",
+          (wave_clicks, ruler_clicks, opened_dialog))
 
     bar_menus = {a.text(): a.menu() for a in win.menuBar().actions()
                  if a.menu() is not None}
@@ -5277,7 +5819,8 @@ def main():
                     "Comic and Storyboard...", "Pixel Art Studio...",
                     "Sprite Sheet from Layers...", "Tile Set from Picture...",
                     "Pattern Maker (Stitch Chart)...", "Pattern Lab...",
-                    "Font Maker...", "Export Pen Paths as SVG..."]
+                    "Font Maker...", "QR Code and Barcode Maker...",
+                    "Export Pen Paths as SVG..."]
     file_labels = [a.text() for a in all_actions(bar_menus["&File"])]
     check("Create menu: every studio is in the File menu",
           all(name in file_labels for name in studio_names), file_labels[-14:])
@@ -5300,6 +5843,29 @@ def main():
           and bool(publish_at)
           and studio_at[0] < session_at[0] < publish_at[0] < play_at[0],
           (studio_at, session_at, publish_at, play_at))
+    row_editor = omp.AudioEditor()
+    row_editor.resize(1400, 620)
+    row_editor.show()
+    app.processEvents()
+    track_boxes = []
+    for button in row_editor._track_buttons:
+        corner = button.mapTo(row_editor, QPoint(0, 0))
+        track_boxes.append((button.text(),
+                            QRect(corner.x(), corner.y(),
+                                  button.width(), button.height())))
+    track_overlaps = [(one[0], two[0])
+                      for index, (one, one_box) in enumerate(track_boxes)
+                      for two, two_box in track_boxes[index + 1:]
+                      if one_box.intersects(two_box)]
+    check("Audio: the TRACKS buttons fill one row when the panel is wide",
+          len(row_editor._track_buttons) == 8
+          and len({box.y() for _name, box in track_boxes}) == 1
+          and not track_overlaps
+          and all(button.isVisible()
+                  for button in row_editor._track_buttons),
+          [(name, box.x(), box.y(), box.width())
+           for name, box in track_boxes])
+    row_editor.close()
     part_labels = [a.text() for a in all_actions(
         bar_menus["&Part Design"])] if "&Part Design" in bar_menus else []
     check("Menu: Part Design offers the three 3D studios",
@@ -5799,6 +6365,87 @@ def main():
                       (vib_rms.mean() + 1e-9))
     check("Music studio: a vibraphone note has its tremolo",
           vib_depth > 0.15, round(vib_depth, 3))
+
+    def velocity_attenuation(velocity):
+        mods = audio_formats._sf2_zone_modulators([], [])
+        return audio_formats._sf2_mod_offsets(mods, velocity, 60).get(48, 0.0)
+
+    check("Music studio: the velocity curve follows the SoundFont rule",
+          velocity_attenuation(127) == 0.0
+          and abs(velocity_attenuation(111) - 23.4) < 0.2
+          and abs(velocity_attenuation(64) - 119.0) < 1.0,
+          (round(velocity_attenuation(111), 1),
+           round(velocity_attenuation(64), 1)))
+    plain_play, _ = create_audio.render_song(dict(piano_spec, humanize=0.0))
+    human_play, _ = create_audio.render_song(dict(piano_spec, humanize=0.4))
+    plain_level = float(np.sqrt(np.mean(plain_play[:44100] ** 2)))
+    human_level = float(np.sqrt(np.mean(human_play[:44100] ** 2)))
+    check("Music studio: Human keeps the notes close to full level",
+          plain_level > 0.01 and plain_level * 0.55 < human_level
+          and human_level < plain_level * 1.6,
+          (round(plain_level, 4), round(human_level, 4)))
+
+    kit_problems = []
+    for kit_name in create_audio.DRUM_KITS:
+        kit_bank = create_audio.soundfont_preset(kit_name)
+        for piece in range(len(create_audio.DRUM_NAMES)):
+            key = create_audio.drum_note(kit_name, piece)
+            if not any(zone["low"] <= key <= zone["high"]
+                       for zone in kit_bank.zones):
+                kit_problems.append((kit_name, piece, key))
+    check("Music studio: every drum kit piece plays a real drum sample",
+          not kit_problems
+          and create_audio.drum_note("Orchestral kit", 2) == 27
+          and create_audio.drum_note("Orchestral kit", 7) == 59
+          and create_audio.drum_note("SFX kit", 0) == 60
+          and create_audio.drum_note("SFX kit", 3) == 58,
+          kit_problems)
+
+    missing_recipes = [name for name in create_audio.INSTRUMENTS
+                       if not create_audio.is_drum_sound(name)
+                       and name not in create_audio.SOUNDS]
+    missing_kits = [name for name in create_audio.DRUM_KITS
+                    if name not in create_audio.KIT_SOUNDS]
+    fallback_peaks = {}
+    soundfont_was2 = create_audio.SOUNDFONT_ON["on"]
+    create_audio.SOUNDFONT_ON["on"] = False
+    try:
+        for fallback_name in ("Triangle lead", "Clarinet", "Flute",
+                              "Violin", "Grand Piano", "808 kit"):
+            if create_audio.is_drum_sound(fallback_name):
+                fb_spec = {"bpm": 120, "bars": 1, "tracks": [
+                    {"instrument": fallback_name, "octave": 2,
+                     "gain": 0.8, "pan": 0.0, "notes": [],
+                     "drums": [(0, 0, 1), (4, 1, 1)]}]}
+            else:
+                fb_spec = {"bpm": 120, "bars": 1, "tracks": [
+                    {"instrument": fallback_name, "octave": 4,
+                     "gain": 0.8, "pan": 0.0,
+                     "notes": [(0, 60, 2)]}], "drums": []}
+            fb_data, _ = create_audio.render_song(fb_spec)
+            fallback_peaks[fallback_name] = round(
+                float(np.max(np.abs(fb_data))), 3)
+    finally:
+        create_audio.SOUNDFONT_ON["on"] = soundfont_was2
+    check("Music studio: the built-in synth has a studied recipe for each sound",
+          not missing_recipes and not missing_kits
+          and all(level > 0.02 for level in fallback_peaks.values())
+          and bool(create_audio.SOUNDS["Clarinet"].get("partials"))
+          and create_audio.SOUNDS["Flute"].get("breath", 0) > 0
+          and create_audio.SOUNDS["Vibraphone"].get("tremolo", 0) > 0,
+          (missing_recipes, missing_kits, fallback_peaks))
+    loudness_levels = []
+    for name in create_audio.INSTRUMENTS:
+        if create_audio.is_drum_sound(name):
+            continue
+        probe_voice = create_audio.soundfont_preset(name).note(
+            60, 22050, 44100, 1.0, 15435, False)
+        loudness_levels.append(float(np.sqrt(np.mean(
+            probe_voice.astype(np.float64) ** 2))))
+    check("Music studio: the sampled instruments have a close loudness",
+          min(loudness_levels) > 0.03 and max(loudness_levels) < 0.11
+          and max(loudness_levels) / min(loudness_levels) < 2.5,
+          (round(min(loudness_levels), 3), round(max(loudness_levels), 3)))
     audition_window = create_audio.MusicStudioDialog()
     audition_window.tracks[0]["combo"].setCurrentText("Violin")
     audition_buffer = audition_window._preview_buffer
@@ -5971,6 +6618,54 @@ def main():
           procedural_ui["kind"] == "Truchet tiles"
           and procedural_ui["seed"] == 7
           and len(procedural_ui["colours"]) == 3, procedural_ui)
+    code_window = create_codes.CodeMakerDialog()
+    code_qr_ui = code_window.values()
+    code_window.combo_kind.setCurrentText("EAN-13")
+    code_window.edit_data.setText("590123412345")
+    code_ean_ui = code_window.values()
+    code_window.close()
+    check("Code maker window: a QR code starts at 512 px, black on white",
+          code_qr_ui["kind"] == "QR code" and code_qr_ui["size"] == 512
+          and code_qr_ui["error"] == "m" and code_qr_ui["fg"] == (0, 0, 0)
+          and code_qr_ui["bg"] == (255, 255, 255), code_qr_ui)
+    check("Code maker window: EAN-13 shows the bar size, not the QR size",
+          code_ean_ui["kind"] == "EAN-13"
+          and not code_window.combo_size.isVisibleTo(code_window)
+          and code_window.spin_width.isVisibleTo(code_window),
+          code_ean_ui)
+    code_qr = create_codes.render_qr("https://example.com", 256,
+                                     (0, 0, 0), (255, 255, 255), "m")
+    corner_white = bool(np.all(code_qr[:12, :12, :3] > 0.99))
+    has_dark = bool(np.any(code_qr[:, :, :3] < 0.01))
+    check("Code maker: a QR code is the chosen size with a clear edge",
+          code_qr.shape == (256, 256, 4) and corner_white and has_dark,
+          (code_qr.shape, corner_white, has_dark))
+    ean_bits, ean_text = create_codes.barcode_bits("EAN-13",
+                                                   "590123412345")
+    check("Code maker: EAN-13 adds the check digit and the guard bars",
+          ean_text == "5901234123457" and len(ean_bits) == 95
+          and ean_bits.startswith("101") and ean_bits.endswith("101")
+          and ean_bits[45:50] == "01010", ean_text)
+    bad_check = ""
+    try:
+        create_codes.barcode_bits("EAN-13", "5901234123459")
+    except ValueError as exc:
+        bad_check = str(exc)
+    check("Code maker: a wrong EAN-13 check digit is refused",
+          "should be 7" in bad_check, bad_check)
+    c128_bits, c128_text = create_codes.barcode_bits("Code 128",
+                                                     "ORDER-2026-001")
+    c39_bits, c39_text = create_codes.barcode_bits("Code 39", "hello 123")
+    check("Code maker: Code 128 and Code 39 keep the text visible",
+          c128_text == "ORDER-2026-001" and c39_text == "HELLO 123"
+          and c128_bits.startswith("11010010000")
+          and c128_bits.endswith("1100011101011")
+          and (len(c39_bits) - 15) % 16 == 0,
+          (c128_text, c39_text, len(c39_bits)))
+    code_pic = create_codes.render_barcode("UPC-A", "03600029145", 600, 90)
+    check("Code maker: a UPC-A barcode picture is wide and has white edges",
+          code_pic.shape[0] > 90 and code_pic.shape[1] == 600
+          and bool(np.all(code_pic[0:4, 0:4, :3] > 0.99)), code_pic.shape)
     music_window = create_audio.MusicStudioDialog()
     music_window.resize(1200, 800)
     music_window.show()
@@ -6039,7 +6734,9 @@ def main():
     added_spec = music_window.spec()
     check("Music window: Add Track adds a track to the mix",
           len(music_window.tracks) == before_tracks + 1
-          and music_window.tabs.count() == len(music_window.tracks)
+          and music_window.tabs.count() == len(music_window.tracks) + 1
+          and music_window.tabs.tabText(
+              music_window.tabs.count() - 1) == "Music Score"
           and added_spec["tracks"][-1]["instrument"] == "Bell"
           and bool(added_spec["tracks"][-1]["notes"]),
           (before_tracks, len(added_spec["tracks"])))
@@ -6066,6 +6763,18 @@ def main():
           "LUFS" in music_window.label_meter.text()
           and "Peak" in music_window.label_meter.text(),
           music_window.label_meter.text())
+    to_editor_at = music_window.btn_tracks_to_editor.mapTo(
+        music_window, QPoint(0, 0))
+    loop_at = music_window.check_loop.mapTo(music_window, QPoint(0, 0))
+    check("Music window: the Tracks to Audio Editor button is at the bottom right",
+          music_window.btn_tracks_to_editor.isVisible()
+          and "own track" in music_window.btn_tracks_to_editor.toolTip().lower()
+          and music_window.btn_tracks_to_editor.isEnabled()
+          and to_editor_at.x() > max(music_window.width() // 2,
+                                     loop_at.x())
+          and to_editor_at.y() > music_window.height() * 0.75,
+          (to_editor_at.x(), to_editor_at.y(),
+           music_window.width(), music_window.height()))
     music_window.spin_width.setValue(0)
     music_window.check_loop.setChecked(True)
     master_spec = music_window.spec()
@@ -6329,8 +7038,18 @@ def main():
           and layout_window.height() >= 660,
           (clipped[:4], overlaps[:4], cut_off[:4],
            layout_window.width(), layout_window.height()))
+    box_titles = [box.title() for box in
+                  layout_window.findChildren(create_audio.QGroupBox)
+                  if box.isVisible()]
+    tab_top = layout_window.tabs.mapTo(layout_window, QPoint(0, 0)).y()
+    check("Music studio: the controls sit in four boxes above a tall grid",
+          all(title in box_titles for title in
+              ("SONG", "MIX && MASTER", "SAMPLE && FILES",
+               "CHORDS && TOOLS"))
+          and tab_top < layout_window.height() * 0.45,
+          (box_titles, tab_top, layout_window.height()))
     rolls = []
-    for index in range(layout_window.tabs.count()):
+    for index in range(len(layout_window.tracks)):
         layout_window.tabs.setCurrentIndex(index)
         app.processEvents()
         track = layout_window.tracks[index]
@@ -6415,12 +7134,220 @@ def main():
           os.path.isfile(song_path) and len(loaded_song["tracks"]) == 4
           and loaded_song["tracks"][0]["notes"][0][:3] == (0, 72, 1),
           loaded_song["tracks"][0]["notes"][:2])
+    score_window = create_audio.MusicStudioDialog()
+    score_window._apply_spec(create_audio.demo_song())
+    app.processEvents()
+    score_spec_out = score_window.spec()
+    score_names = [track["name"] for track in score_window.tracks]
+    score_parts = create_audio.score_parts(score_spec_out, score_names)
+    score_page = create_audio.score_layout(score_spec_out, 1200, score_names)
+    score_picture = create_audio.score_image(score_spec_out, 1200, score_names)
+    ink_pixels = 0
+    for sample_y in range(0, score_picture.height(), 12):
+        for sample_x in range(0, score_picture.width(), 12):
+            colour = score_picture.pixelColor(sample_x, sample_y)
+            if (abs(colour.red() - 251) > 20
+                    or abs(colour.green() - 250) > 20
+                    or abs(colour.blue() - 245) > 20):
+                ink_pixels += 1
+    check("Music score: every track is on a staff with its notes",
+          len(score_parts) == 4
+          and [part["clef"] for part in score_parts] ==
+          ["treble", "bass", "treble", "percussion"]
+          and len(score_page["systems"]) == 4
+          and all(len(system["notes"]) > 0
+                  for system in score_page["systems"])
+          and score_picture.width() == 1200
+          and score_picture.height() > 250 and ink_pixels > 80,
+          (len(score_parts), [part["clef"] for part in score_parts],
+           len(score_page["systems"]), score_picture.height(), ink_pixels))
+    score_xml_path = os.path.join(TMP, "score.musicxml")
+    audio_formats.write_musicxml(score_xml_path, score_spec_out)
+    score_read = audio_formats.read_musicxml_spec(score_xml_path)
+    check("Music score: the MusicXML keeps the tempo and the notes",
+          os.path.getsize(score_xml_path) > 400
+          and abs(score_read["bpm"] - 112) < 1
+          and len(score_read["tracks"]) == 3
+          and any(note[:3] == (0, 72, 1)
+                  for note in score_read["tracks"][0]["notes"])
+          and any(note[:3] == (0, 36, 2)
+                  for note in score_read["tracks"][1]["notes"]),
+          (score_read["bpm"],
+           [len(track["notes"]) for track in score_read["tracks"]]))
+    score_window.show()
+    app.processEvents()
+    score_tabs_before = [score_window.tabs.tabText(index)
+                         for index in range(score_window.tabs.count())]
+    score_window.tabs.setCurrentIndex(score_window.tabs.count() - 1)
+    app.processEvents()
+    score_page = score_window.score_page
+    score_window.spin_bpm.setValue(90)
+    score_window.spin_bars.setValue(8)
+    app.processEvents()
+    score_png_path = os.path.join(TMP, "score.png")
+    score_page.save_png(score_png_path)
+    score_after_edit = score_page.view._layout
+    extra_track = score_window._add_track({})
+    app.processEvents()
+    score_tabs_after = [score_window.tabs.tabText(index)
+                        for index in range(score_window.tabs.count())]
+    check("Music studio: Music Score is one of the window tabs",
+          score_tabs_before == ["Lead", "Bass", "Chords", "Drums",
+                                "Music Score"]
+          and score_tabs_after == ["Lead", "Bass", "Chords", "Drums",
+                                   "Track 5", "Music Score"]
+          and extra_track is not None
+          and score_window.tabs.currentWidget() is score_page
+          and score_page.save_png_button.isVisible()
+          and score_page.save_xml_button.isVisible()
+          and not hasattr(score_window, "btn_score")
+          and score_after_edit is not None
+          and score_after_edit["bars"] == 8
+          and "90 BPM" in score_after_edit["info"]
+          and len(score_after_edit["systems"]) == 8
+          and score_page.view._layout is not None
+          and score_page.view._layout["bars"] == 8
+          and os.path.isfile(score_png_path)
+          and os.path.getsize(score_png_path) > 2000,
+          (score_tabs_before, score_tabs_after,
+           score_after_edit["info"] if score_after_edit else None))
+    score_window.close()
+
+    # --- Music Score options: time signature, clef, title and more ---------
+    option_spec = create_audio.demo_song()
+    option_spec["key"] = "G"
+    option_spec["scale"] = "Major"
+    option_names = ["Lead", "Bass", "Chords", "Drums"]
+    waltz = {"time": "3/4", "title": "Waltz in G",
+             "composer": "Ada Lovelace", "clef": "bass", "transpose": 2,
+             "per_row": 2, "note_names": True, "bar_numbers": True,
+             "key_sig": True}
+    plain_layout = create_audio.score_layout(create_audio.demo_song(), 1200,
+                                             option_names)
+    waltz_layout = create_audio.score_layout(option_spec, 1200,
+                                             option_names, options=waltz)
+    base_parts = create_audio.score_parts(option_spec, option_names)
+    transposed_ok = all(
+        [midi for _step, midi, _length in part["notes"]] ==
+        [min(127, midi + 2) for _step, midi, _length in base["notes"]]
+        for part, base in zip(
+            [part for part in waltz_layout["parts"]
+             if part["kind"] == "pitched"], base_parts))
+    check("Music score: time signature, title, composer, clef and transpose work",
+          plain_layout["bars"] == 2 and waltz_layout["bars"] == 3
+          and "4/4 time" in plain_layout["info"]
+          and "3/4 time" in waltz_layout["info"]
+          and waltz_layout["title"] == "Waltz in G"
+          and waltz_layout["composer"] == "Ada Lovelace"
+          and waltz_layout["steps"] == 6
+          and waltz_layout["options"]["fifths"] == 1
+          and [part["clef"] for part in waltz_layout["parts"]] ==
+          ["bass", "bass", "bass", "percussion"]
+          and transposed_ok
+          and len(waltz_layout["systems"]) == 8
+          and waltz_layout["key_span"] > 0
+          and plain_layout["key_span"] == 0,
+          (plain_layout["bars"], waltz_layout["bars"], waltz_layout["info"],
+           [part["clef"] for part in waltz_layout["parts"]],
+           len(waltz_layout["systems"])))
+    waltz_png = os.path.join(TMP, "score_waltz.png")
+    waltz_picture = create_audio.score_image(option_spec, 1200,
+                                             option_names, options=waltz)
+    waltz_picture.save(waltz_png)
+    waltz_xml_path = os.path.join(TMP, "waltz.musicxml")
+    audio_formats.write_musicxml(waltz_xml_path, option_spec, options=waltz)
+    with open(waltz_xml_path, encoding="utf-8") as handle:
+        waltz_xml = handle.read()
+    waltz_read = audio_formats.read_musicxml_spec(waltz_xml_path)
+    check("Music score: options reach the picture and the MusicXML file",
+          waltz_picture.width() == 1200 and waltz_picture.height() > 300
+          and os.path.getsize(waltz_png) > 2000
+          and "<work-title>Waltz in G</work-title>" in waltz_xml
+          and '<creator type="composer">Ada Lovelace</creator>' in waltz_xml
+          and "<beats>3</beats><beat-type>4</beat-type>" in waltz_xml
+          and "<fifths>1</fifths>" in waltz_xml
+          and "<sign>F</sign>" in waltz_xml
+          and abs(waltz_read["bpm"] - 112) < 1
+          and len(waltz_read["tracks"]) == 3,
+          (waltz_picture.size(), os.path.getsize(waltz_png),
+           len(waltz_read["tracks"])))
+    score_pdf_path = os.path.join(TMP, "score.pdf")
+    option_window = create_audio.MusicStudioDialog()
+    option_window._apply_spec(create_audio.demo_song())
+    option_window.show()
+    app.processEvents()
+    option_window.tabs.setCurrentIndex(option_window.tabs.count() - 1)
+    app.processEvents()
+    option_page = option_window.score_page
+    option_page.combo_time.setCurrentText("3/4")
+    option_page.combo_bars_row.setCurrentIndex(
+        option_page.combo_bars_row.findText("2 bars"))
+    option_page.edit_title.setText("Bells and Whistles")
+    option_page.edit_composer.setText("A. Tester")
+    option_page.combo_clef.setCurrentIndex(
+        option_page.combo_clef.findData("bass"))
+    option_page.spin_transpose.setValue(1)
+    option_page.check_note_names.setChecked(True)
+    app.processEvents()
+    option_layout = option_page.view._layout
+    option_page.save_pdf(score_pdf_path)
+    with open(score_pdf_path, "rb") as handle:
+        score_pdf_bytes = handle.read()
+    check("Music score: the page options redraw the score and save a PDF",
+          option_layout["title"] == "Bells and Whistles"
+          and option_layout["composer"] == "A. Tester"
+          and option_layout["bars"] == 3
+          and "3/4 time" in option_layout["info"]
+          and option_layout["steps"] == 6
+          and option_layout["parts"][0]["clef"] == "bass"
+          and option_layout["per_row"] == 2
+          and option_layout["options"]["note_names"]
+          and option_layout["options"]["transpose"] == 1
+          and option_page.save_pdf_button.isVisible()
+          and score_pdf_bytes[:5] == b"%PDF-"
+          and len(score_pdf_bytes) > 5000,
+          (option_layout["title"], option_layout["bars"],
+           option_layout["info"], len(score_pdf_bytes)))
+    tall_bars = 8
+    tall_notes = ([(step, 36, 2) for step in range(0, tall_bars * 8, 8)]
+                  + [(step, 96, 2) for step in range(0, tall_bars * 8, 8)])
+    tall_spec = {"bpm": 120, "bars": tall_bars,
+                 "tracks": [{"name": "Wide", "instrument": "Square lead",
+                             "notes": list(tall_notes), "drums": []}
+                            for _index in range(3)]}
+    tall_pdf = os.path.join(TMP, "score_tall.pdf")
+    create_audio.write_score_pdf(tall_pdf, tall_spec,
+                                 ["One", "Two", "Three"],
+                                 options={"per_row": 2})
+    with open(tall_pdf, "rb") as handle:
+        tall_bytes = handle.read()
+    page_count = (tall_bytes.count(b"/Type /Page")
+                  - tall_bytes.count(b"/Type /Pages"))
+    check("Music score: a long score makes a PDF with more than one page",
+          tall_bytes[:5] == b"%PDF-" and page_count >= 2, page_count)
+    option_window.close()
+
     stem_paths = create_audio.render_stems(
         create_audio.demo_song(), os.path.join(TMP, "music_stems"))
     check("Music window: Export Stems writes one file for each track",
           len(stem_paths) == 4
           and all(os.path.getsize(path) > 44 for path in stem_paths),
           [os.path.basename(path) for path in stem_paths])
+    stem_labels = ["Lead (Square lead)", "Bass (Saw bass)",
+                   "Chords (Warm pad)", "Drums (Noise drums)"]
+    track_audio = create_audio.render_track_audio(
+        create_audio.demo_song(), 44100, stem_labels)
+    track_peaks = [round(float(np.max(np.abs(data))), 3)
+                   for _label, data, _rate in track_audio]
+    check("Music window: each track makes its own dry sound",
+          len(track_audio) == 4
+          and [label for label, _data, _rate in track_audio] == stem_labels
+          and all(data.ndim == 2 and data.shape[1] == 2
+                  and rate == 44100 and 0.01 < peak <= 1.0
+                  for (_label, data, rate), peak
+                  in zip(track_audio, track_peaks))
+          and not np.array_equal(track_audio[0][1], track_audio[1][1]),
+          track_peaks)
 
     # --- the track and clip session ---------------------------------------
     clip_path = os.path.join(TMP, "clip.wav")
@@ -6708,6 +7635,40 @@ def main():
           if win.audio_editor.data is not None else None)
     check("Music studio: opening the studio stops the old sound tab",
           was_playing and stop_seen == [True], (was_playing, stop_seen))
+
+    class StemMusicDialog(create_audio.MusicStudioDialog):
+        def exec(self):
+            self._load_demo()
+            self._tracks_to_editor()
+            return self.result()
+
+    real_music = omp.create_audio.MusicStudioDialog
+    omp.create_audio.MusicStudioDialog = StemMusicDialog
+    try:
+        win.open_music_studio()
+    finally:
+        omp.create_audio.MusicStudioDialog = real_music
+    stem_editor = win.audio_editor
+    stem_names = [track["name"] for track in stem_editor.tracks]
+    stem_data = [track["data"] for track in stem_editor.tracks]
+    stem_peaks = [round(float(np.max(np.abs(data))), 3)
+                  for data in stem_data if data is not None]
+    check("Music studio: each track opens as its own track in the audio editor",
+          getattr(win, "_doc_kind", "") == "audio"
+          and stem_names == stem_labels
+          and len(stem_data) == 4
+          and all(data is not None and data.ndim == 2
+                  and data.shape[1] == 2 and len(data) > 44100
+                  and len(data) <= len(tune) + 44100
+                  for data in stem_data)
+          and all(peak > 0.01 for peak in stem_peaks)
+          and not np.array_equal(stem_data[0], stem_data[1])
+          and stem_editor.active == 0
+          and getattr(win, "_doc_name", "") == "Music Studio tracks"
+          and win.docs[win.current_doc].doc_name == "Music Studio tracks",
+          (getattr(win, "_doc_kind", ""), stem_names, stem_peaks,
+           [len(data) if data is not None else None for data in stem_data],
+           getattr(win, "_doc_name", "")))
 
     # --- Play starts the player for a sample -------------------------------
     house_sound, house_rate = create_audio.render_song(

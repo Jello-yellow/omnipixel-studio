@@ -425,7 +425,7 @@ from omp_core.widgets import (
     FREECAD_GRID_LINE, FREECAD_PANEL_BG, FREECAD_PANEL_DIM,
     FREECAD_PANEL_SELECT, FREECAD_PANEL_SELECT_ALPHA, FREECAD_PANEL_TEXT,
     FREECAD_PROP_NAME, FREECAD_PROP_VALUE, FREECAD_SECTION_BG,
-    FREECAD_TABLE_STYLE, FREECAD_TREE_STYLE, HELP_SECTIONS,
+    FREECAD_TABLE_STYLE, FREECAD_TREE_STYLE, HELP_SECTIONS, FlowLayout,
     FreeCadPropertyDelegate, FreeCadTreeDelegate, HelpGuideDialog,
     ShortcutEditorDialog, StartCard, StartTile, ToolSearchDialog, WheelGuard,
     start_icon,
@@ -444,7 +444,8 @@ try:
     # still catches a source copy that is missing a module.
     _REQUIRED_MODULES = (
         "omp_create_image", "omp_create_font", "omp_create_3d",
-        "omp_create_audio", "omp_audio_formats", "omp_audio_dialogs",
+        "omp_create_codes", "omp_create_audio", "omp_audio_formats",
+        "omp_audio_dialogs",
         "omp_card", "omp_engine", "omp_tab_3d", "omp_tab_audio",
         "omp_tab_video", "omp_app", "omp_creator", "omp_core.runtime",
     )
@@ -455,6 +456,7 @@ try:
     create_image = LazyModule("omp_create_image")
     create_font = LazyModule("omp_create_font")
     create_3d = LazyModule("omp_create_3d")
+    create_codes = LazyModule("omp_create_codes")
     create_audio = LazyModule("omp_create_audio")
     audio_formats = LazyModule("omp_audio_formats")
     audio_dialogs = LazyModule("omp_audio_dialogs")
@@ -467,7 +469,8 @@ try:
 except Exception as _create_error:  # a source copy must carry the modules
     print(f"The creation tools are missing: {_create_error}")
     print("Keep omp_create_image.py, omp_create_font.py, omp_create_3d.py, "
-          "omp_create_audio.py, omp_audio_formats.py, omp_audio_dialogs.py, "
+          "omp_create_codes.py, omp_create_audio.py, omp_audio_formats.py, "
+          "omp_audio_dialogs.py, "
           "omp_card.py, omp_blend.py, omp_preview_cache.py, omp_support.py, "
           "omp_engine.py, omp_tab_3d.py, omp_tab_audio.py, omp_creator.py, "
           "omp_tab_video.py, omp_app.py and the omp_core folder beside "
@@ -557,11 +560,37 @@ def setup_gpu_backend():
 
 
 GPU_INFO = LazyDict(setup_gpu_backend, "GPU_INFO")
-GPU_MIN_PIXELS = 2_000_000     # small pictures are quicker on the CPU
+GPU_MIN_PIXELS = 120_000       # tiny previews are quicker on the CPU
 GPU_COLOUR_ON = {"on": True}
-# auto: the card only for big pictures. gpu: the card for every picture.
+# auto: the card when it is faster. gpu: the card for every picture.
 # cpu: the CPU does the tone and colour steps.
 GPU_RENDER_MODE = {"mode": "auto"}
+
+# The card costs seconds per million pixels of a picture. The compact graphs
+# and the picture copy set these numbers. The CPU costs below come from the
+# same test PC. Automatic mode sends the work to the card only when the CPU
+# steps it saves cost more than the card path. The app measures the CPU and
+# card once on this computer and scales these numbers, so a faster or slower
+# computer gets the routing that fits it.
+GPU_BASE_COST = 0.042
+GPU_HUE_COST = 0.018
+GPU_DETAIL_COST = 0.012
+GPU_CPU_COST = {
+    "exposure": 0.0012, "contrast": 0.0022, "highlights": 0.0174,
+    "shadows": 0.0184, "blacks": 0.0016, "whites": 0.0011,
+    "gamma": 0.0196, "temperature": 0.0024, "tint": 0.0016,
+    "saturation": 0.0379, "vibrance": 0.1011, "lightness": 0.0013,
+    "hue": 0.0280, "clarity": 0.0195, "sharpness": 0.0163,
+    "deblur_strength": 0.0076,
+}
+# Reference times on the test PC, in seconds per million pixels. The speed
+# check uses these to turn a short test on another computer into a scale.
+GPU_CPU_REF = {"tone": 0.0066, "colour": 0.0432, "blur": 0.0062}
+GPU_SPEED = {"cpu": 1.0, "base": 1.0, "hue": 1.0, "detail": 1.0,
+             "checked": False, "busy": False}
+_GPU_SPEED_LOCK = threading.Lock()
+_CARD_TONE_RUN_LOCK = threading.Lock()
+_GPU_SPEED_THREAD = {"thread": None}
 TONE_COLOUR_NEUTRAL = {
     "exposure": 0.0, "contrast": 1.0, "highlights": 0.0, "shadows": 0.0,
     "blacks": 0.0, "whites": 0.0, "gamma": 1.0, "temperature": 0.0,
@@ -726,6 +755,249 @@ def _torch_detail(torch, t, p):
     return t
 
 
+def gpu_planned_steps(p):
+    """The steps a compact card graph will do, and what the CPU saves.
+
+    Returns (use_hue, use_detail, handled_keys, cpu_cost, card_cost). The
+    costs are seconds per million pixels.
+    """
+    dehaze = float(p.get("dehaze", 0.0) or 0.0)
+    hue = float(p.get("hue", 0.0) or 0.0)
+    use_hue = hue != 0.0
+    clarity = float(p.get("clarity", 0.0) or 0.0)
+    sharpness = float(p.get("sharpness", 0.0) or 0.0)
+    deblur = float(p.get("deblur_strength", 0.0) or 0.0)
+    use_detail = (clarity > 0.0 or
+                  (dehaze <= 0.0 and (sharpness > 0.0 or deblur > 0.0)))
+    handled = list(card_backend.BASE_KEYS)
+    if use_hue:
+        handled.append("hue")
+    if use_detail:
+        handled.append("clarity")
+        if dehaze <= 0.0:
+            handled.extend(("sharpness", "deblur_strength"))
+    cpu_scale = float(GPU_SPEED.get("cpu", 1.0) or 1.0)
+    cpu_cost = 0.0
+    for key, cost in GPU_CPU_COST.items():
+        if key not in handled:
+            continue
+        neutral = TONE_COLOUR_NEUTRAL.get(key, 0.0)
+        if abs(float(p.get(key, neutral) or 0.0) - neutral) > 1e-6:
+            cpu_cost += cost * cpu_scale
+    card_cost = GPU_BASE_COST * float(GPU_SPEED.get("base", 1.0) or 1.0)
+    if use_hue:
+        card_cost += GPU_HUE_COST * float(GPU_SPEED.get("hue", 1.0) or 1.0)
+    if use_detail:
+        card_cost += GPU_DETAIL_COST * float(GPU_SPEED.get("detail", 1.0) or 1.0)
+    return use_hue, use_detail, tuple(handled), cpu_cost, card_cost
+
+
+def gpu_work_is_faster(p):
+    """True when the card path should cost less time than the CPU steps."""
+    _hue, _detail, _handled, cpu_cost, card_cost = gpu_planned_steps(p)
+    return cpu_cost > card_cost
+
+
+def _fastest_seconds(work, runs=2):
+    """The quickest of a few runs of work, in seconds."""
+    best = None
+    for _ in range(max(1, int(runs))):
+        start = time.perf_counter()
+        work()
+        spent = time.perf_counter() - start
+        best = spent if best is None else min(best, spent)
+    return max(float(best or 0.0), 1e-6)
+
+
+def _median_seconds(work, runs=3):
+    """The middle time of a few runs of work, in seconds."""
+    times = []
+    for _ in range(max(1, int(runs))):
+        start = time.perf_counter()
+        work()
+        times.append(time.perf_counter() - start)
+    times.sort()
+    middle = len(times) // 2
+    if len(times) % 2:
+        value = times[middle]
+    else:
+        value = (times[middle - 1] + times[middle]) / 2.0
+    return max(float(value), 1e-6)
+
+
+def _measure_gpu_speed_unlocked():
+    """Run the speed test. The caller holds _GPU_SPEED_LOCK."""
+    GPU_SPEED["busy"] = True
+    try:
+        # CPU test: 512 x 512 (0.262 million pixels) of the same maths as
+        # the tone, colour and detail steps.
+        side = 512
+        rng = np.random.default_rng(0)
+        base = rng.random((side, side, 3), dtype=np.float32)
+        million = (side * side) / 1_000_000.0
+
+        def tone_work():
+            img = base.copy()
+            img *= np.float32(1.05)
+            img -= np.float32(0.5)
+            img *= np.float32(1.2)
+            img += np.float32(0.5)
+
+        def colour_work():
+            img = base.copy()
+            gray = np.dot(img, [0.299, 0.587, 0.114])[..., None]
+            img -= gray
+            img *= np.float32(1.3)
+            img += gray
+
+        def blur_work():
+            cv2.GaussianBlur(base, (0, 0), sigmaX=5.0)
+
+        tone_work()
+        colour_work()
+        blur_work()
+        measured = {
+            "tone": _fastest_seconds(tone_work) / million,
+            "colour": _fastest_seconds(colour_work) / million,
+            "blur": _fastest_seconds(blur_work) / million,
+        }
+        ratios = []
+        for key, reference in GPU_CPU_REF.items():
+            if reference > 0:
+                ratios.append(measured[key] / reference)
+        if ratios:
+            cpu_scale = sum(ratios) / len(ratios)
+            GPU_SPEED["cpu"] = max(0.15, min(8.0, cpu_scale))
+        # Card test: time the light, hue and detail graphs at two picture
+        # sizes. The difference between them removes the fixed start and
+        # copy cost, so a fast card is not judged slow on large pictures.
+        try:
+            state = card_backend.status()
+        except Exception:
+            state = {}
+        if state.get("session") is not None:
+            sizes = (384, 768)
+            shots = {}
+            for side in sizes:
+                shot = rng.random((side, side, 4), dtype=np.float32)
+                shot[:, :, 3] = 1.0
+                shots[side] = (np.ascontiguousarray(shot),
+                               (side * side) / 1_000_000.0)
+            cases = (
+                ("light", {"exposure": 0.3, "saturation": 1.3}),
+                ("hue", {"exposure": 0.3, "hue": 20.0}),
+                ("detail", {"exposure": 0.3, "clarity": 0.3}),
+            )
+            times = {}
+            # The lock keeps the card test away from a live picture render.
+            # A preview that finds the lock busy stays on the CPU for that
+            # frame, so the first preview never waits for the speed test.
+            with _CARD_TONE_RUN_LOCK:
+                for name, values in cases:
+                    params = dict(TONE_COLOUR_NEUTRAL)
+                    params.update(values)
+                    points = []
+                    for side in sizes:
+                        shot, shot_million = shots[side]
+                        out, _done = card_backend.tone_colour_with_keys(
+                            shot, params)
+                        if out is None:
+                            points = []
+                            break
+                        spent = _median_seconds(
+                            lambda: card_backend.tone_colour_with_keys(
+                                shot, params),
+                            runs=3)
+                        points.append((shot_million, spent))
+                    if len(points) != 2:
+                        continue
+                    (mp_small, t_small), (mp_big, t_big) = points
+                    slope = ((t_big - t_small)
+                             / max(mp_big - mp_small, 1e-6))
+                    # Noise can make the slope small or negative.
+                    times[name] = max(0.002, slope)
+                if "light" in times:
+                    light = times["light"]
+                    GPU_SPEED["base"] = max(
+                        0.05, min(20.0, light / max(GPU_BASE_COST, 1e-6)))
+                    if "hue" in times:
+                        extra = max(0.0, times["hue"] - light)
+                        GPU_SPEED["hue"] = max(
+                            0.05, min(20.0, extra / max(GPU_HUE_COST, 1e-6)))
+                    if "detail" in times:
+                        extra = max(0.0, times["detail"] - light)
+                        GPU_SPEED["detail"] = max(
+                            0.05, min(20.0, extra / max(GPU_DETAIL_COST, 1e-6)))
+        return dict(GPU_SPEED)
+    except Exception:
+        return dict(GPU_SPEED)
+    finally:
+        GPU_SPEED["checked"] = True
+        GPU_SPEED["busy"] = False
+
+
+def measure_gpu_speed():
+    """Measure this computer's CPU and card once for automatic routing.
+
+    The cost tables fit the test PC. A short test on this PC gives a scale
+    for the CPU steps and for each card graph, so a slower or faster computer
+    does not get the test PC's limits. This call waits for the answer.
+    """
+    if GPU_SPEED.get("checked"):
+        return dict(GPU_SPEED)
+    with _GPU_SPEED_LOCK:
+        if GPU_SPEED.get("checked"):
+            return dict(GPU_SPEED)
+        return _measure_gpu_speed_unlocked()
+
+
+def start_gpu_speed_test():
+    """Start the speed test on a worker thread. Return the thread or None.
+
+    The first preview calls this and goes on at once with the cost numbers
+    it has. The worker updates the scales when it finishes.
+    """
+    if GPU_SPEED.get("checked") or GPU_SPEED.get("busy"):
+        return None
+    old = _GPU_SPEED_THREAD.get("thread")
+    if old is not None and old.is_alive():
+        return None
+    if not _GPU_SPEED_LOCK.acquire(False):
+        return None
+    GPU_SPEED["busy"] = True
+
+    def run_test():
+        try:
+            _measure_gpu_speed_unlocked()
+        finally:
+            try:
+                _GPU_SPEED_LOCK.release()
+            except RuntimeError:
+                pass
+
+    try:
+        worker = threading.Thread(target=run_test, name="omp-speed-test",
+                                  daemon=True)
+        _GPU_SPEED_THREAD["thread"] = worker
+        worker.start()
+        return worker
+    except Exception:
+        GPU_SPEED["busy"] = False
+        try:
+            _GPU_SPEED_LOCK.release()
+        except RuntimeError:
+            pass
+        return None
+
+
+def gpu_min_pixels():
+    """The smallest picture where automatic mode will try the card."""
+    card_scale = float(GPU_SPEED.get("base", 1.0) or 1.0)
+    cpu_scale = float(GPU_SPEED.get("cpu", 1.0) or 1.0)
+    ratio = (card_scale / max(cpu_scale, 0.05)) ** 0.5
+    return int(max(16_000, min(2_000_000, GPU_MIN_PIXELS * ratio)))
+
+
 def gpu_tone_colour(img, p, min_pixels=None):
     """Do the tone, colour and detail steps on a graphics card.
 
@@ -741,13 +1013,30 @@ def gpu_tone_colour(img, p, min_pixels=None):
     for key in ("noise_reduction", "style_dna_strength", "relight_intensity"):
         if float(p.get(key, 0.0) or 0.0) > 0.0:
             return None, ()
-    limit = GPU_MIN_PIXELS if min_pixels is None else float(min_pixels)
-    if mode != "gpu" and img.shape[0] * img.shape[1] < limit:
-        return None, ()
+    if mode != "gpu":
+        pixels = img.shape[0] * img.shape[1]
+        if (min_pixels is None and not GPU_SPEED.get("checked")
+                and not GPU_SPEED.get("busy")):
+            # Tiny previews stay on the CPU and do not start the speed test.
+            if pixels < GPU_MIN_PIXELS:
+                return None, ()
+            start_gpu_speed_test()
+        limit = gpu_min_pixels() if min_pixels is None else float(min_pixels)
+        if img.shape[0] * img.shape[1] < limit:
+            return None, ()
+        _hue, _detail, _handled, saved, card_cost = gpu_planned_steps(p)
+        if saved <= card_cost:
+            return None, ()
     # ONNX Runtime reaches AMD, Intel and NVIDIA cards. PyTorch is the backup.
-    out = card_backend.tone_colour(img, p)
+    # If the speed test has the card, this frame stays on the CPU.
+    if not _CARD_TONE_RUN_LOCK.acquire(False):
+        return None, ()
+    try:
+        out, done = card_backend.tone_colour_with_keys(img, p)
+    finally:
+        _CARD_TONE_RUN_LOCK.release()
     if out is not None:
-        return out, card_backend.handled_keys(p)
+        return out, done
     out = _torch_tone_colour(img, p)
     if out is not None:
         return out, tuple(TONE_COLOUR_NEUTRAL) + tuple(GPU_DETAIL_NEUTRAL)
@@ -821,19 +1110,50 @@ def _torch_tone_colour(img, p):
         return None
 
 
-# The Speed choice: how many pixels the on-screen preview may hold.
+# The Speed choice: how many pixels the on-screen preview may hold. These
+# caps fit a 16-core, 16 GB computer. A bigger computer gets bigger caps, and
+# a smaller one keeps these caps so it never gets less than before.
 PERFORMANCE_MODES = (
     ("Fast", "fast", 1_200_000, 3_000_000),
     ("Balanced", "balanced", 2_500_000, 6_000_000),
     ("Best quality", "quality", 8_000_000, 24_000_000),
+    ("Maximum", "maximum", 32_000_000, 64_000_000),
 )
 PERFORMANCE_LABELS = {key: label for label, key, _base, _zoom in PERFORMANCE_MODES}
 
 
+def performance_multiplier(cores=None, ram_gb=None):
+    """How much larger than the base preview caps this computer can hold.
+
+    Never less than one, so a small computer keeps the old limits. More CPU
+    cores and more memory each raise the limit, up to 8 times.
+    """
+    use_cores = CPU_CORES if cores is None else max(1, int(cores))
+    use_ram = RAM_GB if ram_gb is None else float(ram_gb)
+    scale = (use_cores / 16.0) ** 0.5
+    if use_ram > 0:
+        scale *= (use_ram / 16.0) ** 0.5
+    return max(1.0, min(8.0, scale))
+
+
+def performance_caps(mode):
+    """The base and zoom preview pixel caps for one Speed choice."""
+    scale = performance_multiplier()
+    for _label, key, base_cap, zoom_cap in PERFORMANCE_MODES:
+        if key == mode:
+            return int(base_cap * scale), int(zoom_cap * scale)
+    return int(2_500_000 * scale), int(6_000_000 * scale)
+
+
 def default_performance_mode(cores, ram_gb):
-    """Fast on a small computer, Balanced on a roomy one. A saved choice wins."""
+    """Pick a preview size for the computer. A saved choice wins."""
     if cores <= 4 or (0 < ram_gb < 8):
         return "fast"
+    roomy = ((cores >= 12 and (ram_gb <= 0 or ram_gb >= 20))
+             or (cores >= 16 and ram_gb >= 16)
+             or (cores >= 8 and ram_gb >= 32))
+    if roomy:
+        return "maximum"
     return "balanced"
 
 
@@ -1279,6 +1599,18 @@ def _run_bands(work, ranges):
         return None
 
 
+def export_memory_budget():
+    """Memory the export frame buffers may use. Roomier when RAM allows.
+
+    It is one eighth of the computer's RAM, with no fixed ceiling. The worker
+    count still stops at the CPU core count, so a large machine can use more
+    frame buffers but a small one stays safe.
+    """
+    if 0 < RAM_GB:
+        return int(max(0.75, RAM_GB * 0.125) * 1024 * 1024 * 1024)
+    return 768 * 1024 * 1024
+
+
 def _export_workers(width, height, total):
     """How many frames to render at once, kept inside a memory budget."""
     if not PARALLEL_EXPORT["on"]:
@@ -1287,7 +1619,7 @@ def _export_workers(width, height, total):
     if workers <= 1 or int(total) < 4:
         return 1
     frame_bytes = max(1, int(width) * int(height) * 3)
-    budget = 768 * 1024 * 1024
+    budget = export_memory_budget()
     workers = min(workers, max(1, budget // (frame_bytes * 2)))
     return max(1, workers)
 
@@ -7733,7 +8065,7 @@ class ToolOrderDialog(QDialog):
 
 
 # ---------------------------------------------------------------- updater ----
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 GITHUB_REPO = "Jello-yellow/omnipixel-studio"
 GITHUB_LATEST = "https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest"
 GITHUB_RELEASES = "https://github.com/" + GITHUB_REPO + "/releases"
@@ -13587,7 +13919,8 @@ class PerformanceDialog(QDialog):
         column = QVBoxLayout(box)
         self.buttons = []
         group = QButtonGroup(self)
-        for label, key, base_cap, zoom_cap in PERFORMANCE_MODES:
+        for label, key, _base_cap, _zoom_cap in PERFORMANCE_MODES:
+            base_cap, zoom_cap = performance_caps(key)
             radio = QRadioButton(
                 f"{label}  \u2014  up to {base_cap // 1_000_000} million pixels, "
                 f"{zoom_cap // 1_000_000} million when you zoom in")
@@ -13611,9 +13944,10 @@ class PerformanceDialog(QDialog):
         hint.setStyleSheet("color: #a1a1aa;")
         card_column.addWidget(hint)
         layout.addWidget(card_box)
-        note = QLabel("Fast uses less memory and is best on a big picture or a small "
-                      "computer. Best quality uses more memory and shows a sharper "
-                      "picture. The app keeps your choice.")
+        note = QLabel("Fast uses less memory and is best on a small computer. "
+                      "Best quality and Maximum use more memory and show a "
+                      "sharper picture, especially when you zoom in. The app "
+                      "keeps your choice.")
         note.setWordWrap(True)
         note.setStyleSheet("color: #a1a1aa;")
         layout.addWidget(note)
@@ -13674,7 +14008,7 @@ class HardwareDialog(QDialog):
         self.render_buttons = []
         group = QButtonGroup(self)
         for label, key in (
-                ("Automatic - the card for big pictures, the CPU for small ones",
+                ("Automatic - the card when it is faster, the CPU for simple or small edits",
                  "auto"),
                 ("Graphics card for every picture (uses more memory)", "gpu"),
                 ("CPU only", "cpu")):
@@ -15208,12 +15542,19 @@ class AudioWaveform(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.CrossCursor)
         self.setToolTip("Drag to select part of the sound. Click to move the playhead. "
+                        "On a stereo row, drag on L to edit only the left "
+                        "channel, on R for only the right channel, or from one "
+                        "lane across the other for both channels. "
+                        "Drag up or down across rows to highlight several tracks "
+                        "at once, then right click one to remove them all. "
                         "Drag the knob at the top of the red line to move the "
                         "playhead and keep the highlight. "
                         "Right click a track for its menu: rename, level, "
                         "mute, solo, and the edits on the highlighted part. "
                         "Use the wheel to zoom, and the middle button to move the view.")
         self._anchor = None
+        self._anchor_channel = None
+        self._anchor_row = None
         self._pan_x = None
         self._pan_start = 0
         self._drag_playhead = False
@@ -15241,6 +15582,42 @@ class AudioWaveform(QWidget):
                                  (y - self.RULER) / self.row_height())))
         return ed.tracks[index]
 
+    def _lane_at(self, point):
+        """The row index and stereo lane under a point: (index, lane).
+        lane is 0 for left, 1 for right, or None on a mono row."""
+        ed = self.editor
+        if not ed.tracks or point.y() <= self.RULER:
+            return None, None
+        row_h = self.row_height()
+        index = int(max(0.0, min(len(ed.tracks) - 1.0,
+                                 (point.y() - self.RULER) / row_h)))
+        track = ed.tracks[index]
+        data = track.get("data")
+        if (data is None or len(data) == 0 or data.ndim < 2
+                or data.shape[1] < 2):
+            return index, None
+        top = self.RULER + index * row_h
+        wave_top = top + 3
+        wave_h = max(6.0, row_h - 6)
+        lanes = int(data.shape[1])
+        lane_h = wave_h / float(lanes)
+        lane = int(max(0, min(lanes - 1,
+                             (point.y() - wave_top) / lane_h)))
+        if lane == 0:
+            return index, 0
+        if lane == 1:
+            return index, 1
+        return index, None
+
+    def _channel_at(self, point):
+        """The stereo lane under a point on the active row: 0 left, 1 right."""
+        index, lane = self._lane_at(point)
+        ed = self.editor
+        if (index is None or not ed.tracks or index >= len(ed.tracks)
+                or ed.tracks[index] is not ed._track()):
+            return None
+        return lane
+
     def _sample_at(self, x):
         header = self.header_width()
         width = self.wave_width()
@@ -15252,6 +15629,40 @@ class AudioWaveform(QWidget):
         header = self.header_width()
         return (header + (sample - self.editor.view_start) /
                 max(1, self.editor.view_span) * self.wave_width())
+
+    def _selection_rects(self):
+        """The boxes for the highlighted part: the picked lanes of every
+        highlighted track. Other tracks get no box."""
+        ed = self.editor
+        if ed.sel[1] <= ed.sel[0] or not ed.timeline_frames():
+            return []
+        x1, x2 = self._x_of(ed.sel[0]), self._x_of(ed.sel[1])
+        x1 = max(x1, float(self.header_width()))
+        x2 = max(x1, x2)
+        width = max(1.0, x2 - x1)
+        row_h = self.row_height()
+        mode = getattr(ed, "channel_mode", "both")
+        rects = []
+        for index in ed.selected_track_indexes():
+            if not 0 <= index < len(ed.tracks):
+                continue
+            data = ed.tracks[index].get("data")
+            wave_top = self.RULER + index * row_h + 3
+            wave_h = max(6.0, row_h - 6)
+            if (data is None or len(data) == 0 or data.ndim < 2
+                    or data.shape[1] < 1):
+                rects.append(QRectF(x1, wave_top, width, wave_h))
+                continue
+            channels = int(data.shape[1])
+            if channels < 2 or mode not in ("left", "right"):
+                chosen = list(range(channels))
+            else:
+                chosen = [0 if mode == "left" else 1]
+            lane_h = wave_h / float(channels)
+            for channel in chosen:
+                rects.append(QRectF(x1, wave_top + channel * lane_h,
+                                    width, lane_h))
+        return rects
 
     # --- painting -------------------------------------------------------
     def paintEvent(self, _event):
@@ -15296,21 +15707,21 @@ class AudioWaveform(QWidget):
             painter.drawText(int(x) + 4, self.RULER - 7,
                              fmt_clock(mark, 3 if step < 1 else 0))
 
-        # Selection, behind the waves.
-        begin, end = ed.sel
-        if end > begin:
-            x1, x2 = self._x_of(begin), self._x_of(end)
-            x1 = max(x1, float(header))
-            x2 = max(x1, x2)
-            painter.fillRect(QRectF(x1, self.RULER, max(1.0, x2 - x1),
-                                    height - self.RULER),
-                             QColor(34, 211, 238, 42))
-            painter.setPen(QPen(QColor("#22d3ee"), 1))
-            painter.drawLine(QPointF(x1, self.RULER), QPointF(x1, height))
-            painter.drawLine(QPointF(x2, self.RULER), QPointF(x2, height))
+        # Selection, behind the waves: only the picked lane(s) of each
+        # highlighted track get the highlight, never the other tracks.
+        has_sound = bool(ed.timeline_frames())
+        if has_sound:
+            for rect in self._selection_rects():
+                painter.fillRect(rect, QColor(34, 211, 238, 42))
+                painter.setPen(QPen(QColor("#22d3ee"), 1))
+                painter.drawRect(rect)
 
         # One row for each track, one above the other.
-        has_sound = bool(ed.timeline_frames())
+        # The empty wave is a click target: show that it opens a file.
+        wanted_cursor = (Qt.CursorShape.CrossCursor if has_sound
+                         else Qt.CursorShape.PointingHandCursor)
+        if self.cursor().shape() != wanted_cursor:
+            self.setCursor(wanted_cursor)
         if has_sound:
             row_h = self.row_height()
             for index, track in enumerate(ed.tracks):
@@ -15322,7 +15733,8 @@ class AudioWaveform(QWidget):
             painter.drawText(QRectF(header + 1, self.RULER, wave_w - 2,
                                     height - self.RULER),
                              Qt.AlignmentFlag.AlignCenter,
-                             "No sound open.\nClick Open Sound to choose a file.")
+                             "No sound open.\nClick here or Open Sound to "
+                             "choose a file.")
 
         # Playhead, with its time at the top of the wave.
         x = self._x_of(ed.playhead)
@@ -15364,10 +15776,13 @@ class AudioWaveform(QWidget):
         """One track as a full waveform row, with its name at the left."""
         ed = self.editor
         active = track is ed._track()
+        picked = any(track is item for item in ed.selected_tracks())
         painter.fillRect(QRectF(0, top, header, row_h),
-                         QColor("#1b1b20") if active else QColor("#16161a"))
-        if active and header:
-            painter.fillRect(QRectF(0, top, 3, row_h), QColor("#22d3ee"))
+                         QColor("#1b1b20") if active else
+                         (QColor("#191920") if picked else QColor("#16161a")))
+        if picked and header:
+            painter.fillRect(QRectF(0, top, 3, row_h),
+                             QColor("#22d3ee" if active else "#0e7490"))
         painter.setPen(QColor("#232327"))
         painter.drawLine(0, int(top + row_h - 1), self.width(),
                          int(top + row_h - 1))
@@ -15424,9 +15839,18 @@ class AudioWaveform(QWidget):
         columns = max(1, min(int(wave_w), 2400))
         solo_on = any(other["solo"] for other in ed.tracks)
         dim = bool(track["mute"]) or (solo_on and not track["solo"])
-        if dim:
-            painter.setOpacity(0.38)
+        mode = getattr(ed, "channel_mode", "both")
+        picked_lane = None
+        picked_elsewhere = any(track is item and item is not track
+                               for item in ed.selected_tracks())
+        if (picked or (active and not picked_elsewhere)) and channels >= 2 \
+                and mode in ("left", "right"):
+            picked_lane = 0 if mode == "left" else 1
         for channel in range(channels):
+            opacity = 0.38 if dim else 1.0
+            if picked_lane is not None and channel != picked_lane:
+                opacity *= 0.40
+            painter.setOpacity(opacity)
             lane_top = wave_top + channel * lane_h
             middle = lane_top + lane_h / 2.0
             painter.setPen(QColor("#27272a"))
@@ -15447,7 +15871,12 @@ class AudioWaveform(QWidget):
             if lane_h >= 22 and channel < 3:
                 label = "L" if channel == 0 else (
                     "R" if channel == 1 else "C%d" % (channel + 1))
-                painter.setPen(QColor("#52525b"))
+                if picked_lane is not None and channel == picked_lane:
+                    painter.fillRect(QRectF(header + 3, lane_top + 2, 18, 14),
+                                     QColor("#0e7490"))
+                    painter.setPen(QColor("#ffffff"))
+                else:
+                    painter.setPen(QColor("#52525b"))
                 painter.drawText(int(header + 6), int(lane_top) + 12, label)
         painter.setOpacity(1.0)
 
@@ -15480,6 +15909,11 @@ class AudioWaveform(QWidget):
     def mousePressEvent(self, event):
         ed = self.editor
         if not ed.timeline_frames():
+            # A click on the empty wave opens the Open Sound file box.
+            if (event.button() == Qt.MouseButton.LeftButton
+                    and event.position().y() > self.RULER):
+                self.setFocus()
+                ed.open_file()
             return
         point = event.position()
         position = point.x()
@@ -15488,28 +15922,52 @@ class AudioWaveform(QWidget):
             self._pan_x = position
             self._pan_start = ed.view_start
             return
+        row_index = None
         if (event.button() in (Qt.MouseButton.LeftButton,
                                Qt.MouseButton.RightButton)
                 and point.y() > self.RULER):
             row = self._row_at(point.y())
-            if row is not None and row is not ed._track():
-                ed.set_active(ed.tracks.index(row))
-                self.update()
+            if row is not None:
+                row_index = ed.tracks.index(row)
+                if row is not ed._track():
+                    keep = (event.button() == Qt.MouseButton.RightButton
+                            and row_index in ed.selected_track_indexes())
+                    if not keep:
+                        ed.set_active(row_index)
+                        self.update()
         if event.button() == Qt.MouseButton.RightButton:
             self._menu(event)
             return
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
+            self._anchor_row = None
             if self._on_knob(point):
                 self._drag_playhead = True
                 self._anchor = None
+                self._anchor_channel = None
                 ed.set_playhead(sample, select=False)
                 self.update()
                 return
             if point.y() > self.RULER and position < self.header_width():
                 # The name strip picks the track and nothing else.
+                self._anchor = None
+                self._anchor_channel = None
+                if row_index is not None:
+                    ed.set_track_selection([row_index])
+                ed.set_channel_mode("both")
                 self.update()
                 return
+            lane = None
+            if point.y() > self.RULER:
+                row_index, lane = self._lane_at(point)
+                self._anchor_row = row_index
+                if row_index is not None:
+                    ed.set_track_selection([row_index])
+            self._anchor_channel = lane
+            if lane is not None:
+                ed.set_channel_mode("left" if lane == 0 else "right")
+            elif point.y() > self.RULER:
+                ed.set_channel_mode("both")
             if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier
                     and ed.sel[1] > ed.sel[0]):
                 self._anchor = ed.sel[0]
@@ -15540,8 +15998,21 @@ class AudioWaveform(QWidget):
                            if self._on_knob(event.position())
                            else Qt.CursorShape.CrossCursor)
         if self._anchor is not None:
-            sample = self._sample_at(event.position().x())
+            point = event.position()
+            sample = self._sample_at(point.x())
             ed.set_selection(min(self._anchor, sample), max(self._anchor, sample))
+            if (self._anchor_row is not None and point.y() > self.RULER
+                    and point.x() >= self.header_width()):
+                row_now, lane_now = self._lane_at(point)
+                if row_now is not None:
+                    first, last = sorted((self._anchor_row, row_now))
+                    if len(ed.tracks) > 1:
+                        ed.set_track_selection(list(range(first, last + 1)))
+                    if (self._anchor_channel is not None
+                            and lane_now is not None):
+                        wanted = ("both" if lane_now != self._anchor_channel
+                                  else ("left" if lane_now == 0 else "right"))
+                        ed.set_channel_mode(wanted)
             self.update()
             return
         if self._pan_x is not None:
@@ -15554,10 +16025,14 @@ class AudioWaveform(QWidget):
 
     def mouseReleaseEvent(self, _event):
         self._anchor = None
+        self._anchor_channel = None
+        self._anchor_row = None
         self._pan_x = None
         self._drag_playhead = False
 
     def mouseDoubleClickEvent(self, _event):
+        if not self.editor.timeline_frames():
+            return
         self.editor.select_all()
 
     def wheelEvent(self, event):
@@ -15576,14 +16051,46 @@ class AudioWaveform(QWidget):
         begin, end = ed.sel
         highlighted = end > begin
         menu = QMenu(self)
+        track = ed._track()
+        track_data = track.get("data")
+        stereo = (track_data is not None and track_data.ndim == 2
+                  and track_data.shape[1] >= 2)
+        mode_now = getattr(ed, "channel_mode", "both") if stereo else "both"
+        picked_now = ed.selected_track_indexes()
+        many = len(picked_now) > 1
         if highlighted:
+            lane = ""
+            if stereo:
+                lane = {"left": " - left channel",
+                        "right": " - right channel",
+                        "both": " - both channels"}.get(mode_now, "")
+            if many:
+                lane += " - %d tracks" % len(picked_now)
             title = menu.addAction(
-                "Highlight: %s to %s" % (fmt_clock(begin / ed.rate),
-                                         fmt_clock(end / ed.rate)))
+                "Highlight: %s to %s%s" % (fmt_clock(begin / ed.rate),
+                                          fmt_clock(end / ed.rate), lane))
         else:
             title = menu.addAction("No highlight. Drag on the wave to pick part.")
         title.setEnabled(False)
-        track = ed._track()
+        channel_menu = menu.addMenu("Edit Channel")
+        for label, wanted in (("Both Channels", "both"),
+                              ("Left Channel", "left"),
+                              ("Right Channel", "right")):
+            action = channel_menu.addAction(
+                label, lambda _checked=False, wanted=wanted:
+                ed.set_channel_mode(wanted))
+            action.setCheckable(True)
+            action.setChecked(mode_now == wanted)
+        channel_menu.setEnabled(stereo)
+        tracks_menu = menu.addMenu("Highlight Tracks")
+        only = tracks_menu.addAction("This Track Only",
+                                     lambda: ed.set_track_selection([ed.active]))
+        only.setEnabled(many)
+        tracks_menu.addAction("All Tracks", ed.highlight_all_tracks)
+        tracks_menu.setEnabled(len(ed.tracks) > 1)
+        if many:
+            menu.addAction("Remove Selected Tracks (%d)" % len(picked_now),
+                           lambda: ed.remove_selected_tracks())
         track_menu = menu.addMenu("Track: %s" % track["name"])
         track_menu.addAction("Rename Track...",
                              lambda: ed.rename_track(ed.active))
@@ -15602,8 +16109,14 @@ class AudioWaveform(QWidget):
         track_menu.addAction("Add Files...", ed.add_tracks_from_files)
         track_menu.addAction("Duplicate Track",
                              lambda: ed.duplicate_track())
-        track_menu.addAction("Remove Track",
-                             lambda: ed.remove_track(ed.active))
+        if many:
+            remove = track_menu.addAction(
+                "Remove Selected Tracks (%d)" % len(picked_now),
+                lambda: ed.remove_selected_tracks())
+        else:
+            remove = track_menu.addAction("Remove Track",
+                                          lambda: ed.remove_track(ed.active))
+            remove.setEnabled(len(ed.tracks) > 1)
         track_menu.addAction("Move Track Up",
                              lambda: ed.move_track(-1))
         track_menu.addAction("Move Track Down",
@@ -19087,10 +19600,17 @@ EXPORT_PROCESSES = {"on": True}
 # frames at 4K. Small or short exports stay on the thread pool. Projects with
 # video clips also stay on threads: video decode already runs on many threads
 # and each child would decode the same clip again.
+# The work limit is per CPU core, so a faster PC with more cores starts the
+# process pool at a matching size and a small PC stays on threads longer.
 PROCESS_EXPORT_MIN_FRAMES = 30
 PROCESS_EXPORT_MIN_PIXELS = 1280 * 720
 PROCESS_EXPORT_MIN_WORK = 480_000_000
-PROCESS_EXPORT_MAX_WORKERS = 6
+PROCESS_EXPORT_MAX_WORKERS = max(6, int(CPU_CORES))
+
+
+def process_export_min_work():
+    """The pixel-frame work at which worker processes start to win."""
+    return PROCESS_EXPORT_MIN_WORK * max(1, int(CPU_CORES)) / 16.0
 
 
 class VideoProject:
@@ -19764,7 +20284,7 @@ class VideoProject:
             return False
         if int(width) * int(height) < PROCESS_EXPORT_MIN_PIXELS:
             return False
-        if (int(total) * int(width) * int(height)) < PROCESS_EXPORT_MIN_WORK:
+        if (int(total) * int(width) * int(height)) < process_export_min_work():
             return False
         for clip in list(getattr(self, "clips", []) or []) + list(
                 getattr(self, "overlays", []) or []):

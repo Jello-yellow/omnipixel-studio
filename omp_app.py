@@ -947,6 +947,8 @@ class OmniPixelApp(QMainWindow):
                      self.open_pattern_maker)
         self._action(m_create, "Pattern Lab...", self.open_pattern_lab)
         self._action(m_create, "Font Maker...", self.open_font_maker)
+        self._action(m_create, "QR Code and Barcode Maker...",
+                     self.open_code_maker)
         m_create.addSeparator()
         self._action(m_create, "Export Pen Paths as SVG...",
                      self.export_paths_svg)
@@ -7357,6 +7359,33 @@ class OmniPixelApp(QMainWindow):
             self._remember_media(dialog.path)
             self.status_label.setText(f"Font saved to {dialog.path}")
 
+    def open_code_maker(self):
+        """Make a QR code or a barcode and open it in a new picture tab."""
+        dialog = create_codes.CodeMakerDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        spec = dialog.values()
+        try:
+            if spec["kind"] == "QR code":
+                rgba = create_codes.render_qr(
+                    spec["data"], spec["size"], spec["fg"], spec["bg"],
+                    spec["error"])
+                name = "QR Code"
+            else:
+                rgba = create_codes.render_barcode(
+                    spec["kind"], spec["data"], spec["width"],
+                    spec["bar_height"], spec["fg"], spec["bg"],
+                    spec["show_text"])
+                name = spec["kind"] + " Barcode"
+        except Exception as exc:
+            QMessageBox.critical(self, "QR Code and Barcode Maker",
+                                 f"The code was not made:\n{exc}")
+            return
+        self._new_picture_tab(rgba, name)
+        self.status_label.setText(
+            f"{name} made: {rgba.shape[1]} x {rgba.shape[0]} px. "
+            "Save it with File > Export As.")
+
     def export_paths_svg(self):
         """Write the Pen tool paths as real SVG curves."""
         paths = [path for path in getattr(self.canvas, "pen_paths", [])
@@ -7600,6 +7629,28 @@ class OmniPixelApp(QMainWindow):
             audio_editor.stop()
         dialog = create_audio.MusicStudioDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        stems = getattr(dialog, "stem_result", None)
+        if stems:
+            # One dry track for each Music Studio track, in a new sound tab.
+            editor = self._open_audio_editor(label="Music Studio tracks")
+            if editor is None:
+                return
+            first_label, first_data, first_rate = stems[0]
+            editor.load_data(first_data, first_rate, None, first_label)
+            for label, data, rate in stems[1:]:
+                editor.add_track(data, rate, None, label, select=False)
+            editor.set_active(0)
+            editor.name = "Music Studio tracks"
+            editor.mark_dirty(False)
+            editor.refresh("%d track(s) from Music Studio, one per instrument."
+                           % len(stems))
+            self._doc_name = "Music Studio tracks"
+            self.docs[self.current_doc].doc_name = self._doc_name
+            self._sync_tab_name()
+            self.status_label.setText(
+                "Music Studio tracks in a sound tab: %d separate track(s). "
+                "Edit each one, or mix them down." % len(stems))
             return
         sound = getattr(dialog, "sound", None)
         if sound is None:
@@ -8753,12 +8804,9 @@ class OmniPixelApp(QMainWindow):
                 view_w = max(view_w, cw * c.view_scale)
         scale = max(0.1, min(1.0, view_w / float(cw)))
         pixels = float(cw) * float(ch)
-        base_cap, zoom_cap = 2_500_000.0, 6_000_000.0
-        for _label, key, mode_base, mode_zoom in PERFORMANCE_MODES:
-            if key == getattr(self, "performance", DEFAULT_PERFORMANCE):
-                base_cap, zoom_cap = float(mode_base), float(mode_zoom)
-                break
-        cap = zoom_cap if zoomed else base_cap
+        base_cap, zoom_cap = performance_caps(
+            getattr(self, "performance", DEFAULT_PERFORMANCE))
+        cap = float(zoom_cap if zoomed else base_cap)
         if pixels * scale * scale > cap:
             scale = max(0.1, (cap / pixels) ** 0.5)
         return scale

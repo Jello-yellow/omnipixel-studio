@@ -7,6 +7,10 @@ opencv-python
 pillow
 imageio-ffmpeg
 
+# QR codes and barcodes for the Code Maker. Both are pure Python.
+segno
+python-barcode
+
 # The audio editor takes sound from the microphone with sounddevice.
 # It brings PortAudio with it, so no other install is needed.
 sounddevice

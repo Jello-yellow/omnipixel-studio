@@ -14,7 +14,7 @@ sound. The editors share one window, and each open project has its own tab.
   and an exact solid from FreeCAD.
 - **Audio editor:** a wave view, edits, effects and export.
 
-This is version **1.5.1**, for 64-bit Windows.
+This is version **1.5.2**, for 64-bit Windows.
 
 ![The image editor with a photo open](docs/screenshot.png)
 
@@ -23,7 +23,7 @@ them, and the layers and colour controls are on the right.*
 
 ## Contents
 
-1. [What is new in 1.5.1](#what-is-new-in-151)
+1. [What is new in 1.5.2](#what-is-new-in-152)
 2. [Download for Windows](#download-for-windows)
 3. [Create: the studios](#create-the-studios)
 4. [The image editor](#the-image-editor)
@@ -46,32 +46,78 @@ them, and the layers and colour controls are on the right.*
 21. [Tests](#tests)
 22. [Where the app keeps its files](#where-the-app-keeps-its-files)
 
-## What is new in 1.5.1
+## What is new in 1.5.2
+
+- **QR Code and Barcode Maker.** **File > Create > QR Code and Barcode
+  Maker...** makes a QR code from a link or from text, from 256 x 256 to
+  2048 x 2048 px, with the error correction level and the colour of the code
+  and the background. It also makes EAN-13, EAN-8, UPC-A, Code 128 and
+  Code 39 barcodes, with a width, a bar height, colours and the number or
+  text under the bars. EAN and UPC numbers may go in without the check digit,
+  and the maker adds it. The code opens in a new picture tab.
+- **Music Score.** The Music Studio has a **Music Score** tab at the right of
+  the track tabs. It shows the notes on a staff, with one row for each track,
+  bar lines, note lengths, sharps, ledger lines and a percussion line for the
+  drums. The **SCORE SETUP** box sets the title, composer, time signature,
+  bars per row, clef, transpose, key signature, bar numbers and note names.
+  **Save PNG...** writes a picture, **Save PDF...** writes an A4 PDF with as
+  many pages as the score needs, and **Save MusicXML...** writes a MusicXML
+  file that **Import Notes...** reads back. See [Music
+  studio](#music-studio) below.
+- **Song maps and markers.** The Music Studio controls now sit in four boxes:
+  **SONG**, **MIX & MASTER**, **SAMPLE & FILES** and **CHORDS & TOOLS**. A
+  strip above the grid shows the bars and the tempo, meter, key and markers.
+  **Tempo Map...**, **Meter Map...** and **Key Map...** change the tempo (with
+  an optional ramp), the time signature and the key at any step or bar.
+  **Markers...** names parts such as Intro, Verse or Chorus. Click the strip
+  to jump to a step, drag a mark to move it, double-click to add or edit a
+  mark, and use **Copy...**, **Undo** and **Reset**. **Metronome** plays a
+  click on each beat during Play. The maps and markers are saved in the
+  sample and in the MIDI file.
+- **Tracks to Audio Editor.** The **Tracks to Audio Editor** button, at the
+  bottom right of the Music Studio window, opens each Music Studio track as
+  its own track in a new audio editor tab, named after the track and its
+  sound. Edit each track, mix them down and save the mix.
+- **Sound bank.** Each of the 106 pitched sounds and 13 drum kits maps to a
+  real preset of the GeneralUser GS bank, with the level set close. The
+  Orchestral and SFX kits use their own GM2 drum keys, the velocity curve
+  follows the SoundFont 2 rule, and the built-in fallback synth has a recipe
+  for every sound.
+- **Channel edits.** In the audio editor, drag on the upper **L** lane or the
+  lower **R** lane of a stereo track to select and edit only one channel.
+  **Both**, **Left** and **Right** pick the channel. Delete on one channel
+  clears only that channel and keeps the other channel and the timing.
+- **Several tracks at once.** Drag up or down across track rows to highlight
+  several tracks, then apply edits, trim, paste or insert silence over all of
+  them at once. One **Undo** step restores all of them. The right-click menu
+  has **Highlight Tracks** with **This Track Only** and **All Tracks**.
+- **Speed.** **View > Speed and Memory** has a new **Maximum** preview size,
+  and the preview caps grow with the CPU core count and RAM. Four compact
+  card graphs skip the hue turn and the detail blurs when a picture does not
+  use them, and automatic mode picks the card only when it costs less than
+  the CPU steps. Video exports use up to one worker per CPU core.
+- **Docs and source copy.** The `source` folder now includes
+  `omp_create_codes.py` and the card graphs. The Read me and
+  `docs/card-support.md` cover the new tools, the maps and the compact card
+  graphs.
+
+The full notes are in [docs/release-1.5.2.md](docs/release-1.5.2.md).
+
+### What was new in 1.5.1
 
 - **Keys for each tab.** The image, sound, video and 3D tabs each have their
-  own keyboard shortcuts. The same job keeps the same key on every tab where
-  the tab has that job: Ctrl+N new, Ctrl+O open, Ctrl+Shift+O import, Ctrl+S
-  save, Ctrl+Shift+S save as, Ctrl+Shift+E export, Ctrl+R record, Space play
-  or pause, Shift+Space stop, Ctrl+0 fit, Ctrl+Z undo, Ctrl+Shift+Z or Ctrl+Y
-  redo, and F11 fullscreen. **Help > Shortcuts & Tool Guide** lists the keys
-  of every tab. **Workstation > Keyboard Shortcuts...** (Ctrl+Alt+K) changes
-  any key, saves the changes in `shortcuts.json` in the config folder, and
-  puts the defaults back with Reset This Key, Reset Tab or Reset All.
-  **Help > Search Tools...** and the guide show the keys in use now.
+  own keyboard shortcuts, with the same key for the same job on every tab.
+  **Workstation > Keyboard Shortcuts...** (Ctrl+Alt+K) changes any key, saves
+  the changes in `shortcuts.json` in the config folder, and puts the defaults
+  back with Reset This Key, Reset Tab or Reset All.
 - **Workstation menu on every tab.** The **Workstation** menu shows on the
   image, sound, video and 3D tabs and holds controls for the editor in use.
-  Image and video tabs keep **Arrange Tools...**, **Put the Tool Panel** and
-  **Reset Tool Layout**. A sound tab has **Listen Through**, **Show Tool
-  Panel** and **Show Effects Panel**. A 3D tab has **Workbench**, **CAD
-  Units** and **Decimals**. **Keyboard Shortcuts...** is at the bottom of the
-  menu on every tab.
-- **Creator Studio.** **Brand Kit > Channel Profiles...** keeps one profile
-  for each channel, and **Switch Channel** makes one active. **File > Create
-  > Creator Starters** makes a Short, a Reel, a long-form video, a podcast
-  clip, a thumbnail or a carousel. The video tab has a **Safe zones** tick,
-  a **Caption Styles** menu and a **Talking-Head Helpers** menu. The audio
-  editor has **Clean Up Voice** and **Sound Effects...**. See [Creator
-  studio](#creator-studio) below.
+- **Creator Studio.** **Brand Kit > Channel Profiles...** keeps one profile for
+  each channel, and **Switch Channel** makes one active. **File > Create >
+  Creator Starters** makes a Short, a Reel, a long-form video, a podcast clip,
+  a thumbnail or a carousel. The video tab has a **Safe zones** tick, a
+  **Caption Styles** menu and a **Talking-Head Helpers** menu. The audio
+  editor has **Clean Up Voice** and **Sound Effects...**.
 - **Resume workspace.** Closing the app with tabs open keeps a snapshot. The
   next start opens those tabs again. **File > Reopen Tabs at Start** turns
   this on or off, and **File > Resume Last Workspace** opens them at any time.
@@ -79,14 +125,8 @@ them, and the layers and colour controls are on the right.*
   platform's size, aspect, length limit and bit rate, and warns when the
   video is too long or has the wrong shape. **Video > Publish Checklist...**
   checks the title, clips, captions, sound and length.
-- **Brand Kit menu.** The export commands show only when the shown tab has
-  something to export. **Export Social Pack** stays in the Brand Kit menu on
-  every tab, but shows only on an image tab with a picture.
-- **Docs and source copy.** **Download for Windows** now sits right below
-  this section, the **Tests** section explains the test command, and the
-  `source` folder in the installer and the zip matches the repo.
 
-The full notes are in [docs/release-1.5.1.md](docs/release-1.5.1.md).
+The 1.5.1 notes are in [docs/release-1.5.1.md](docs/release-1.5.1.md).
 
 ### What was new in 1.5.0
 
@@ -112,22 +152,22 @@ The 1.5.0 notes are in [docs/release-1.5.0.md](docs/release-1.5.0.md).
 
 ## Download for Windows
 
-Get a file from the latest build, v1.5.1.
+Get a file from the latest build, v1.5.2.
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.5.1
+https://github.com/Jello-yellow/omnipixel-studio/releases/tag/v1.5.2
 
 The builds carry the FreeCAD engine, so the files are large. The folder build
-is about 3.1 GB on disk.
+is about 3.2 GB on disk.
 
 | File | Size | Use it for |
 | --- | --- | --- |
-| `OmniPixelStudio-Setup-1.5.1.exe` | 755 MB | The installer. It holds the FreeCAD engine. |
-| `OmniPixelStudio-v1.5.1-win64.zip` | 1158 MB | The folder build, as a zip. |
+| `OmniPixelStudio-Setup-1.5.2.exe` | 755 MB | The installer. It holds the FreeCAD engine. |
+| `OmniPixelStudio-v1.5.2-win64.zip` | 1159 MB | The folder build, as a zip. |
 | `OmniPixelStudio.exe` | 476 MB | One file, no install. |
 
 ### Easiest: the installer
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.1/OmniPixelStudio-Setup-1.5.1.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.2/OmniPixelStudio-Setup-1.5.2.exe
 
 1. Download the Setup file.
 2. Run it. It installs for your user account, so it needs no admin rights.
@@ -139,7 +179,7 @@ Keep about 3 GB free.
 
 ### One file, no install
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.1/OmniPixelStudio.exe
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.2/OmniPixelStudio.exe
 
 1. Download the single exe.
 2. Double-click it.
@@ -149,7 +189,7 @@ Solid** in this file needs FreeCAD installed on the PC.
 
 ### Folder build
 
-https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.1/OmniPixelStudio-v1.5.1-win64.zip
+https://github.com/Jello-yellow/omnipixel-studio/releases/download/v1.5.2/OmniPixelStudio-v1.5.2-win64.zip
 
 1. Unpack the zip.
 2. Run `OmniPixelStudio.exe` from the `OmniPixelStudio` folder.
@@ -196,6 +236,13 @@ own window, and its result opens in a normal tab that you can save or edit.
 - **Font Maker.** Draws a 5 x 7 letter shape for each character, with a letter
   width, and saves a real TrueType font (`.ttf`). Windows, Word, Photoshop and
   browsers read it. The lowercase letters use the capital shape.
+- **QR Code and Barcode Maker.** Makes a QR code from a link or text.
+  Pick the size from 256 x 256 to 2048 x 2048 px, the error correction
+  level, and the colour of the code and the background. It also makes
+  EAN-13, EAN-8, UPC-A, Code 128 and Code 39 barcodes, with a width, a bar
+  height, colours and the number or text under the bars. The result opens
+  in a new picture tab. EAN and UPC numbers may go in without the check
+  digit, and the maker adds it.
 - **Export Pen Paths as SVG.** The Pen tool made paths but saved only pixels.
   This writes every path as a cubic curve in an SVG file.
 
@@ -534,7 +581,8 @@ left, effects on the right, and the wave in the middle.*
   **Move Track Down**, **Mix Down** and **Export Stems...**. **Remove Track**
   asks before it takes a track away. The track keeps its level, mute and solo
   state in the name strip at the left of its row. The **TRACKS** buttons above
-  the wave give the same track commands.
+the wave give the same track commands. They fill one row when the panel is
+wide, and move to the next row only when the row is full.
   Effects change only the active track. **Play** plays the tracks that are on.
   The **Listen through** box picks the speakers or headphones for playback.
   The list is read again each time an audio tab opens, and the app keeps the
@@ -547,6 +595,26 @@ left, effects on the right, and the wave in the middle.*
   a clip warning. A scroll bar under the wave moves the view along the sound.
 - **Transport:** play, pause, stop, loop the selection, volume, and a **Speed**
   slider from 0.25x to 2x. The label beside it shows the speed.
+- **Left and right channels:** on a stereo track, drag on the upper **L**
+  lane of the wave to select and edit only the left channel, or on the lower
+  **R** lane for only the right channel. Drag from one lane across the other,
+  or press **Both** in the **EDIT** box, to edit both channels. The **Left**
+  and **Right** buttons pick a channel without a drag. The picked lane is
+  bright with a marked **L** or **R**, the other lane is dim, and only the
+  picked   lanes of the active track get the highlight. Effects, gain, fades, silence, normalize,
+  reverse, invert and delete change only the picked channel, and the status
+  line says which channel changed. Delete on one channel clears that part of
+  the channel and keeps the other channel and the timing. Edits that change
+  the length or the channel count (trim, paste, insert silence, change speed,
+  Downmix to Mono, Make Stereo) change the whole track.
+- **Several tracks at once:** drag up or down across track rows to highlight
+  more than one track. Each highlighted track shows the highlight on its
+  picked lanes. Effects, gain, fades, silence, normalize, reverse, invert,
+  delete, trim, paste and insert silence then change every highlighted track
+  over the same time range. One **Undo** step restores all of them. The
+  right-click menu has **Highlight Tracks** with **This Track Only** and
+  **All Tracks**, and **Select All** highlights every track. A click on a
+  track row highlights that track alone again.
 - **Edit:** cut, copy, paste, delete, trim to selection, silence, normalize,
   reverse and invert phase. **Select the time** picks a length in seconds.
 - **Right click the wave:** a menu that changes only the highlighted part. Drag
@@ -564,8 +632,10 @@ left, effects on the right, and the wave in the middle.*
   of MP4, MOV, MKV and WebM files with ffmpeg. **Open Sound** also reads the
   tracker modules MOD, XM and IT. **Save As** writes 16-bit, 24-bit or
   32-bit float WAV, MP3, FLAC, OGG, Opus, M4A (AAC or ALAC), AIFF, WMA, AC3,
-  CAF and WavPack. **Export Selection** writes only the selected part. The
-  **Export quality** box sets the bit rate for the types that use one.
+  CAF and WavPack.   **Export Selection** writes only the selected part. The
+  **Export quality** box sets the bit rate for the types that use one. When
+  the tab has no sound, a click on the empty wave opens the **Open Sound**
+  file box too.
 - **Loudness:** **Measure Loudness** shows the level in LUFS, with the same
   meter as the Music Studio. **Normalize** brings the sound to about -14 LUFS
   and stops the peak from clipping.
@@ -592,7 +662,11 @@ Music Studio**, opens a step sequencer. It starts with four tracks, and
 1400 x 940 pixels, and smaller on a small screen. The note grid is a full
 piano roll: every MIDI note from 0 to 127 has a row, the octave control
 scrolls to the octave you want, and the black keys are darker. The roll
-widens to fill the window, so a wider window shows wider steps.
+widens to fill the window, so a wider window shows wider steps. Above the
+track tabs, the controls sit in four boxes: **SONG** (tempo, bars, swing,
+human feel, key and snap), **MIX & MASTER**, **SAMPLE & FILES**, and
+**CHORDS & TOOLS**. Each box fills its row before it wraps, so the boxes
+stay short and the grid gets most of the window.
 
 Each track has a sound, an octave, a level, a stereo pan, a tone control,
 a compressor, a reverb send, a delay send, a note length and a chord. The
@@ -612,21 +686,43 @@ Glockenspiel, Xylophone, Dulcimer and Tinker Bell). There are 13 drum kits:
 Noise drums, Acoustic kit, Electro kit, Hip hop kit, 808 kit, Room kit,
 Power kit, Jazz kit, Brush kit, Orchestral kit, SFX kit, Standard 3 kit and
 CM-64 kit. Each kit has eight pieces: kick, snare, closed hat, clap, open
-hat, tom, rim and crash.
+hat, tom, rim and crash. The Orchestral and SFX kits use their own bank
+keys for these pieces (see below).
 
 Each sound plays real sampled notes from the GeneralUser GS sound bank that
 comes with OmniPixel Studio, in `assets/soundfonts/GeneralUser-GS.sf2`. The
-106 pitched sounds and the 13 drum kits each use their own instrument of
-that bank, so when you pick a different sound, you hear a different
-instrument. Each note follows the volume envelope of the bank: a piano,
-guitar or harp dies away as it rings, while a string or pad holds its
-sound. Each sound also uses the layers, filters, modulation envelopes,
-vibrato and tremolo of the bank, so a layered lead, a filter sweep or a
-vibraphone tremolo sounds as it should. When you pick a sound in the Sound list, the studio plays a short
-riff of it at once, so you hear the change. The bank is by S. Christian
-Collins and is free to use under the GeneralUser GS License v2.0 (see
+106 pitched sounds and the 13 drum kits each use a real preset of that bank
+(a few related sounds share one, such as the sine lead and sub bass), so
+when you pick a different sound, you hear a different instrument. Each note
+follows the volume envelope of the bank: a piano, guitar or harp dies away
+as it rings, while a string or pad holds its sound. Each sound also uses
+the layers, filters, modulation envelopes, vibrato and tremolo of the bank,
+so a layered lead, a filter sweep or a vibraphone tremolo sounds as it
+should. The velocity curve follows the SoundFont 2 rule, so a softer note is
+a little quieter and darker but never drops away. Each preset is set to a
+close loudness, so no sound is far quieter or louder than the next one.
+The **Organ pad** is the drawbar organ with a slow swell.
+
+The drum kits use the General MIDI drum keys, except the two GM2 kits whose
+notes mean something else. In the **Orchestral kit** the hi-hats are at keys
+27 and 29 and the concert cymbal at 59. The **SFX kit** has no drum sounds,
+so its eight pieces use the closest effects: door slam, slap, sticks,
+applause, windchime, punch, square click and explosion. Some quiet GM2 kit
+pieces get a level trim so they sit well next to the rest of the kit.
+
+When you pick a sound in the Sound list, the studio plays a short riff of it
+at once, so you hear the change. To find a sound, double-click the Sound list
+and type part of the name. The bank is by S. Christian Collins and is
+free to use under the GeneralUser GS License v2.0 (see
 `assets/soundfonts/LICENSE.txt`). If the file is missing, the studio falls
-back to its own small synthesiser.
+back to its own synthesiser with a recipe for every one of the 106 sounds
+and 13 kits, written after how the real instrument sounds: its strong
+harmonics (odd harmonics for a clarinet, a bright buzz for brass, a strong
+4th partial and tremolo for a vibraphone), its start and ring (a plucked
+guitar dies away, a bowed string holds and has a slight vibrato, a piano has
+a hammer click), and the breath or air of wind instruments. Each kit changes
+the same eight drum parts, the way an 808, a brush kit and an orchestral
+kit really differ.
 
 Click or drag in the grid to draw notes, hold Shift to rub them out, and
 change the tempo or the bar count. **Length** makes a new note last more
@@ -680,6 +776,20 @@ and **Clear All** empty the grids. A new sample, or a file from **Import
 Notes...** or **Open Sample...**, clears the tracks it does not use, so two
 samples never play together.
 
+**Song map strip.** The strip above the grid shows the bars and the tempo,
+meter, key and markers of the song. **Tempo Map...** sets a new tempo at any
+step or bar, and **Ramp** glides smoothly from the previous tempo to the new
+one. **Meter Map...** changes the time signature and **Key Map...** changes the
+key and scale at any step. **Markers...** names the parts of the song, such as
+Intro, Verse or Chorus. Click the strip to jump to a step, drag a mark to move
+it, and double-click a mark to edit it or a clear spot to add a tempo change.
+**Copy...** copies the changes from one range of steps to another, **Undo**
+takes back the last change, and **Reset** clears the changes and the markers.
+**Metronome** plays a click on each beat during preview, with a stronger click
+on beat 1. The maps and markers are saved in the `.omms` sample, and **Save
+MIDI** writes the tempo map, time signatures, key signatures and markers in
+its conductor track.
+
 **Play** plays the sample at once, and the button changes to **Stop**. You can
 hear the mix before you make a sound tab. The **Listen through** box picks the
 speakers or headphones for the preview. The list is read again each time Music
@@ -704,9 +814,24 @@ together. **Master aim** picks the loudness: Streaming (-14 LUFS), Apple
 Music (-16), Loud (-11), Club (-8) or Off, which only holds the peak. A
 limiter keeps the peak under -1 dB, so the sound does not clip. A streaming
 service plays every tune at about -14 LUFS, so a louder master is turned down
-again: more loudness is not better. **Save WAV** writes the sound, and **Save
-MIDI** writes a Standard MIDI File with a conductor track for the tempo and
+again: more loudness is not better. **Save WAV** writes the sound, and **Save MIDI** writes a Standard MIDI File with a conductor track for the tempo and
 one MIDI track for each studio track. The drums go to MIDI channel 10.
+**Music Score** is the last tab of the Music Studio, at the right of the track
+tabs. It shows the notes on a staff: one row for each track, with bar lines,
+note lengths, sharps, ledger lines and a percussion line for the drums. The
+score follows the notes and the tempo. The **SCORE SETUP** box changes the
+page: **Title** and **Composer** name the score, **Time** sets the time
+signature (4/4, 3/4, 2/4, 5/4, 6/4, 2/2, 3/2, 6/8, 9/8, 12/8 or 7/8) and
+changes how many steps fill a bar, and **Bars per row** sets the number of
+bars in each row. **Clef** picks Auto, Treble or Bass for the pitched
+tracks. **Transpose** moves the score by up to 24 semitones without
+changing the tune. **Key signature** shows the sharps or flats of the Key
+and scale, **Bar numbers** writes the bar number above each row, and **Note
+names** writes the letter of each note in its head. **Save PNG...** writes
+the page as a picture, **Save PDF...** writes an A4 PDF with as many pages
+as the score needs, and **Save MusicXML...** writes a MusicXML file with the
+same title, composer, time signature, key signature, clef and transpose,
+which **Import Notes...** reads back.
 
 **Import Notes...** reads a MIDI or MusicXML file into the grid: the tempo,
 the bars, the notes, the note lengths and the programs. The studio keeps
@@ -719,7 +844,13 @@ instruments as well as its own sounds.
 level, pan, effects and notes. **Open Sample...** reads it back, and a loaded
 SoundFont or SFZ file is loaded again by its path. **Export Stems...** writes
 one 24-bit WAV file for each track, named `01_Lead.wav`, `02_Bass.wav` and so
-on, for another program or a mixing engineer.
+on, for another program or a mixing engineer. **Tracks to Audio Editor**, at
+the bottom right of the Music Studio window, opens the same stems as separate
+tracks in a new audio editor tab, one track for each Music Studio track that
+has notes or drum hits. Each track is named
+after the Music Studio track and its sound, such as `Lead (Square lead)`. In
+the audio editor you can edit each track, set its level, mute or solo it, mix
+the tracks down, and save the mix.
 
 ## Sessions and publishing
 
@@ -1026,8 +1157,11 @@ colour and detail steps of the preview.
   Apple Silicon on macOS. Install it with `pip install torch`; the line is in
   `requirements-gpu.txt`. The build only carries it when you run
   `build_exe.ps1 -Torch`.
-- The card works only on pictures of 2 million pixels or more. Smaller
-  pictures are quicker on the CPU.
+- Automatic mode sends a picture to the card only when the card path is
+  faster. It uses compact graphs that skip the hue and detail steps when they
+  are off, and keeps simple exposure or contrast changes on the CPU. Small
+  previews stay on the CPU: under 120 thousand pixels, or less when the speed
+  test finds a fast card.
 - **View > Encoding and Rendering** has the switches for the card, in the
   picture work group.
 
@@ -1060,7 +1194,7 @@ and lets you change both choices.
   test file, and keeps the answer. The next start uses the saved answer.
 - **Test Again** asks the cards again, for example after a driver update.
 - The video file choice is Automatic, one card by name, or CPU only.
-- The picture work choice is Automatic (the card for big pictures), the card
+- The picture work choice is Automatic (the card when it is faster), the card
   for every picture, or CPU only.
 - The app keeps your choices in its settings file.
 
@@ -1100,12 +1234,12 @@ PyInstaller writes new `.spec` files on each build. The script puts the hidden
 imports of the split modules back into `OmniPixelStudio.spec` and
 `OmniPixelStudioOneFile.spec` when a build leaves any of them out.
 
-With FreeCAD on Windows 11, the 1.5.1 build made:
+With FreeCAD on Windows 11, the 1.5.2 build made:
 
 | File | Size |
 | --- | --- |
-| `dist\OmniPixelStudio-Setup-1.5.1.exe` | 755 MB |
-| `dist\OmniPixelStudio\` (folder build with source and engine) | 3.1 GB |
+| `dist\OmniPixelStudio-Setup-1.5.2.exe` | 755 MB |
+| `dist\OmniPixelStudio\` (folder build with source and engine) | 3.2 GB |
 | `dist\OmniPixelStudioOneFile.exe` | 476 MB |
 
 The one-file exe has no folder for the engine. **Exact Solid** in that file
@@ -1158,17 +1292,21 @@ https://www.freecad.org.
 
 ## Speed
 
-**View > Speed and Memory** has three preview sizes: Fast, Balanced and Best
-quality.
+**View > Speed and Memory** has four preview sizes: Fast, Balanced, Best
+quality and Maximum.
 
 | Size | Use it for |
 | --- | --- |
 | Fast | A big picture or a small computer. It uses less memory. |
 | Balanced | The normal choice. |
 | Best quality | A sharper preview on a roomy computer. It uses more memory. |
+| Maximum | The sharpest preview, up to 32 million pixels, and 64 million when you zoom in on a 16-core, 16 GB computer. A faster or roomier computer gets larger caps. It uses the most memory. |
 
 The app picks a size for the computer on first start: Fast on a small
-computer, Balanced otherwise. Your choice is kept.
+computer, Maximum on a strong one, Balanced otherwise. The preview caps grow
+with the CPU core count and RAM, up to 8 times the base caps for a very fast
+computer, so a faster PC is not held to a slower one's limits. Your choice is
+kept.
 
 Big pictures get a smaller preview and a full-resolution export. The picture
 maths runs on every CPU core.
@@ -1186,6 +1324,14 @@ More speed comes from these parts:
   a preview at a common size or a brush dab patch is cheap.
 - **One pass for tone and colour.** The tone, colour and detail steps write in
   place, and curve lookups are built once and kept.
+- **Faster card graphs.** Four compact graphs in `assets/` skip the hue turn
+  and the detail blurs when a picture does not use them. On the test PC a
+  tone and saturation drag runs about 3 times faster on the card, and the
+  full tone, colour and detail set about 2 times faster. Automatic mode
+  compares the cost of the active steps and keeps quick edits on the CPU.
+  On first use the app measures this computer's CPU and card once in the
+  background, then scales the cost numbers, so a faster or slower computer
+  gets the right path. The first preview does not wait for the test.
 - **Card layer blend.** `assets/omp_blend.onnx` lays a layer over the picture on
   a graphics card for the costly blend modes (Hue, Color Burn, Soft Light and
   others) on pictures over 1.5 million pixels. Simple modes stay on the CPU.
@@ -1198,8 +1344,11 @@ More speed comes from these parts:
 - **Video.** Preview uses a low-size proxy copy of each big video clip, made
   once with ffmpeg. Save As pipes the frames straight into the final encoder in
   one pass. Long image-based exports render frames in worker processes when
-  the work is large enough to win. This works in source runs and in the built
-  exe: the built exe starts itself again with a small worker flag.
+  the work is large enough to win, up to one worker per CPU core. The frame
+  memory budget grows with the computer's RAM, and the work limit scales with
+  the CPU core count. This works in
+  source runs and in the built exe: the built exe starts itself again with a
+  small worker flag.
 - **Sound.** SoundFont notes are cached, tracks render in parallel, the
   compressor and limiter loops are vectorized, and resampled clips are kept.
 - **3D.** The slicer, texture baker and world renderer use NumPy vector math,
@@ -1220,8 +1369,11 @@ engines, the audio editor, the new creation studios, their files (SVG, HTML,
 TTF, JSON, MIDI and G-code), the MIDI, MusicXML, SFZ and tracker readers, the
 track-and-clip session, the publisher and its feed, the recorder options, the
 Add Video button, the preview sound, the command search, the Listen through
-picker and the menu wiring. The last run passed **626 of 628 checks**, with
-2 skipped. The tests use a
+picker, the menu wiring, the Music Score and its options, the TRACKS button
+row, the Music Studio boxes, the instrument sounds and drum kits, the
+per-track export to the audio editor, the channel effects, channel picking and
+the per-track and multi-track highlight, and the empty-wave click. The last
+run passed **666 of 668 checks**, with 2 skipped. The tests use a
 1920 x 1080 offscreen screen, so window and dialog sizes match a full HD
 monitor. One check confirms that the app window opens in fullscreen on it.
 

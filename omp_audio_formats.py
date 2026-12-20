@@ -98,7 +98,8 @@ def parse_midi(data):
     """Read a Standard MIDI File.
 
     Returns {"bpm": float, "notes": {channel: [(start, note, length)]},
-    "programs": {channel: program}, "ticks": int}.
+    "programs": {channel: program}, "ticks": int, "tempos": [(tick, bpm)],
+    "markers": [(tick, text)], "channel_names": {channel: name}}.
     Start and length are in ticks. The caller turns them into steps.
     """
     if len(data) < 14 or data[:4] != b"MThd":
@@ -110,6 +111,16 @@ def parse_midi(data):
     notes = {}
     programs = {}
     bpm = 120.0
+    tempo_seen = False
+    tempos = []
+    markers = []
+    channel_names = {}
+    time_signature = "4/4"
+    time_seen = False
+    time_signatures = []
+    key_signature = None
+    key_seen = False
+    key_signatures = []
     end_tick = 0
     for _index in range(count):
         if pos + 8 > len(data) or data[pos:pos + 4] != b"MTrk":
@@ -121,6 +132,8 @@ def parse_midi(data):
         cursor = 0
         running = 0
         open_notes = {}
+        track_name = ""
+        track_channels = set()
         while cursor < len(track):
             delta, cursor = _varint(track, cursor)
             tick += delta
@@ -144,10 +157,38 @@ def parse_midi(data):
                 length, cursor = _varint(track, cursor)
                 body = track[cursor:cursor + length]
                 cursor += length
-                if kind == 0x51 and len(body) >= 3 and bpm == 120.0:
+                if kind == 0x51 and len(body) >= 3:
                     micros = int.from_bytes(body[:3], "big")
                     if micros:
-                        bpm = 60_000_000.0 / micros
+                        value = 60_000_000.0 / micros
+                        tempos.append((tick, value))
+                        if not tempo_seen:
+                            bpm = value
+                            tempo_seen = True
+                elif kind == 0x06:
+                    text = body.decode("utf-8", "replace").strip()
+                    if text:
+                        markers.append((tick, text))
+                elif kind == 0x03 and not track_name:
+                    track_name = body.decode("utf-8", "replace").strip()
+                elif kind == 0x58 and len(body) >= 2:
+                    numerator = max(1, int(body[0]))
+                    denominator = 1 << min(6, int(body[1]))
+                    text = "%d/%d" % (numerator, denominator)
+                    time_signatures.append((tick, text))
+                    if not time_seen:
+                        time_signature = text
+                        time_seen = True
+                elif kind == 0x59 and len(body) >= 2:
+                    fifths = int(body[0])
+                    if fifths > 127:
+                        fifths -= 256
+                    entry = {"fifths": max(-7, min(7, fifths)),
+                             "minor": bool(body[1] & 1)}
+                    key_signatures.append((tick, entry))
+                    if not key_seen:
+                        key_signature = entry
+                        key_seen = True
                 continue
             if byte in (0xF0, 0xF7):
                 length, cursor = _varint(track, cursor)
@@ -165,17 +206,27 @@ def parse_midi(data):
             second = track[cursor + 1] if cursor + 1 < len(track) else 0
             cursor += 2
             if status == 0x90 and second > 0:
+                track_channels.add(channel)
                 open_notes[(channel, first)] = tick
             elif status == 0x80 or (status == 0x90 and second == 0):
                 start = open_notes.pop((channel, first), None)
                 if start is not None:
                     notes.setdefault(channel, []).append(
                         (start, first, max(1, tick - start)))
+        if track_name:
+            for channel in track_channels:
+                channel_names.setdefault(channel, track_name)
         end_tick = max(end_tick, tick)
     notes = {channel: sorted(items)
              for channel, items in notes.items() if items}
     return {"bpm": bpm, "notes": notes, "programs": programs,
-            "ticks": end_tick, "division": division}
+            "ticks": end_tick, "division": division,
+            "tempos": sorted(tempos), "markers": sorted(markers),
+            "channel_names": channel_names,
+            "time_signature": time_signature,
+            "key_signature": key_signature,
+            "time_signatures": sorted(time_signatures),
+            "key_signatures": sorted(key_signatures)}
 
 
 GM_DRUMS = {35: 0, 36: 0, 38: 1, 40: 1, 42: 2, 44: 2, 39: 3, 46: 4, 41: 5,
@@ -183,12 +234,71 @@ GM_DRUMS = {35: 0, 36: 0, 38: 1, 40: 1, 42: 2, 44: 2, 39: 3, 46: 4, 41: 5,
             57: 7, 59: 7}
 
 
+def _midi_key_scale(fifths, minor):
+    """The Music Studio key and scale for a MIDI key signature."""
+    tonic = (int(fifths or 0) * 7) % 12
+    if minor:
+        tonic = (tonic + 9) % 12
+    return _SCORE_TONICS[tonic % 12], ("Minor" if minor else "Major")
+
+
 def _midi_to_spec(parsed, max_tracks=8):
     """Turn parsed MIDI into the spec that the Music Studio renders."""
-    bpm = max(40.0, min(240.0, float(parsed["bpm"] or 120.0)))
+    bpm = round(max(40.0, min(240.0, float(parsed["bpm"] or 120.0))), 2)
     divisions = max(1, int(parsed["division"]))
     step_ticks = divisions / 2.0  # an eighth note
+    changes = {}
+    for tick, value in parsed.get("tempos") or []:
+        change_bpm = round(max(40.0, min(240.0, float(value or 120.0))), 2)
+        step = int(round(float(tick) / step_ticks))
+        if step <= 0:
+            bpm = change_bpm
+        else:
+            changes[step] = change_bpm
     step_seconds = 60.0 / bpm / 2.0
+    # Read every time signature event, not only the first one.
+    meter_changes = {}
+    base_time = "4/4"
+    time_events = parsed.get("time_signatures") or []
+    if not time_events and parsed.get("time_signature"):
+        time_events = [(0, parsed["time_signature"])]
+    for tick, text in time_events:
+        beats, beat_type, _steps = time_signature_steps(text)
+        clean = "%d/%d" % (beats, beat_type)
+        step = int(round(float(tick) / step_ticks))
+        if step <= 0:
+            base_time = clean
+        else:
+            meter_changes[step] = clean
+    meter_map = [{"step": step, "time": meter_changes[step]}
+                 for step in sorted(meter_changes)]
+    # Read every key signature event, not only the first one.
+    key_changes = {}
+    base_key, base_scale = "C", "Major"
+    have_key = False
+    key_events = parsed.get("key_signatures") or []
+    if not key_events and parsed.get("key_signature"):
+        key_events = [(0, parsed["key_signature"])]
+    for tick, info in key_events:
+        key, scale = _midi_key_scale(info.get("fifths", 0),
+                                      info.get("minor", False))
+        step = int(round(float(tick) / step_ticks))
+        if step <= 0:
+            if not have_key:
+                base_key, base_scale = key, scale
+                have_key = True
+            else:
+                base_key, base_scale = key, scale
+        else:
+            key_changes[step] = {"step": step, "key": key, "scale": scale}
+    key_map = [key_changes[step] for step in sorted(key_changes)]
+    raw_markers = []
+    for tick, text in parsed.get("markers") or []:
+        text = str(text or "").strip()
+        if not text:
+            continue
+        step = int(round(float(tick) / step_ticks))
+        raw_markers.append((step, text))
     channels = sorted(parsed["notes"])
     chosen = channels[:max_tracks]
     dropped = sum(len(parsed["notes"][ch]) for ch in channels[max_tracks:])
@@ -208,21 +318,56 @@ def _midi_to_spec(parsed, max_tracks=8):
                 notes.append((step, max(0, min(127, int(midi))), length, 0.85))
         if not notes and not drums:
             continue
-        name = "Noise drums" if channel == 9 else instrument_for_program(
-            parsed["programs"].get(channel, 0))
+        default_name = ("Noise drums" if channel == 9
+                        else instrument_for_program(
+                            parsed["programs"].get(channel, 0)))
+        name = (str(parsed.get("channel_names", {}).get(channel) or "").strip()
+                or default_name)
         tracks.append({
-            "instrument": name, "octave": 5, "gain": 0.55 if channel == 9 else 0.42,
+            "name": name,
+            "instrument": default_name, "octave": 5, "gain": 0.55 if channel == 9 else 0.42,
             "pan": 0.0 if channel == 9 else (0.15 if len(tracks) % 2 else -0.15),
             "tone": 1.0, "reverb": 0.12, "delay": 0.0,
             "notes": notes, "drums": drums,
         })
         if channel == 9:
             tracks[-1]["kit"] = "Noise drums"
-    bars = max(1, min(8, int(math.ceil(highest_step / float(STEPS_PER_BAR)))))
-    return {"bpm": bpm, "bars": bars, "swing": 0.0, "humanize": 0.0,
+    max_step = max([0, highest_step,
+                    int(round(float(parsed.get("ticks") or 0) / step_ticks))]
+                   + [step + 1 for step, _text in raw_markers]
+                   + [step + 1 for step in changes]
+                   + [step + 1 for step in meter_changes]
+                   + [step + 1 for step in key_changes])
+    spans_all = meter_bar_spans(8, base_time, meter_map)
+    bars = 1
+    for span in spans_all:
+        if span["start"] < max_step:
+            bars = max(bars, span["bar"])
+    bars = max(1, min(8, bars))
+
+    def bar_for_step(step):
+        for span in spans_all:
+            end = span["start"] + span["steps"]
+            if span["start"] <= step < end:
+                return span["bar"]
+        return max((span["bar"] for span in spans_all
+                    if span["start"] <= step), default=8)
+
+    markers = [{"bar": bar_for_step(step), "name": text}
+               for step, text in raw_markers]
+    markers.sort(key=lambda item: (item["bar"], item["name"]))
+    tempo_map = [{"step": step, "bpm": changes[step]}
+                 for step in sorted(changes)]
+    spec = {"bpm": bpm, "bars": bars, "swing": 0.0, "humanize": 0.0,
             "master": 0.9, "reverb": 0.18, "delay": 0.0,
             "kit": "Noise drums", "tracks": tracks, "dropped": dropped,
-            "step_seconds": step_seconds}
+            "step_seconds": step_seconds, "tempo_map": tempo_map,
+            "markers": markers, "time": base_time,
+            "meter_map": meter_map, "key_map": key_map}
+    if have_key:
+        spec["key"] = base_key
+        spec["scale"] = base_scale
+    return spec
 
 
 def read_midi_spec(path):
@@ -255,31 +400,85 @@ def read_musicxml_spec(path):
                 break
             except ValueError:
                 pass
-        if node.tag == "metronome":
-            for beat in node.iter("beat-unit"):
-                pass
         if node.tag == "per-minute" and bpm == 120.0:
             try:
                 bpm = float(node.text or 120)
             except ValueError:
                 pass
-    bpm = max(40.0, min(240.0, bpm))
     parts = []
     highest_step = 0
+    measure_end_step = 0
+    time_changes = {}
+    key_changes = {}
+    xml_tempos = {}
     for part in root.iter("part"):
         divisions = 1
         cursor = 0
         notes = []
         for measure in part.iter("measure"):
+            measure_start = cursor
             for node in measure:
                 tag = node.tag
                 if tag == "attributes":
                     value = node.find("divisions")
                     if value is not None and value.text:
                         try:
-                            divisions = max(1, int(value.text))
+                            divisions = max(1, int(float(value.text)))
                         except ValueError:
                             divisions = 1
+                    attr_step = max(0, int(round(
+                        cursor / float(divisions) * 2.0)))
+                    time_node = node.find("time")
+                    if time_node is not None:
+                        beats_text = time_node.findtext("beats")
+                        type_text = time_node.findtext("beat-type")
+                        try:
+                            raw = "%d/%d" % (int(beats_text),
+                                             int(type_text))
+                            clean = meter_info(raw)["time"]
+                            time_changes.setdefault(attr_step, clean)
+                        except (TypeError, ValueError):
+                            pass
+                    key_node = node.find("key")
+                    if key_node is not None:
+                        fifths_text = key_node.findtext("fifths")
+                        if fifths_text is not None:
+                            try:
+                                fifths = max(-7, min(7, int(fifths_text)))
+                                mode = (key_node.findtext("mode") or "")
+                                minor = mode.strip().lower().startswith("min")
+                                key_changes.setdefault(attr_step,
+                                                       (fifths, minor))
+                            except (TypeError, ValueError):
+                                pass
+                elif tag == "direction":
+                    tempo_value = None
+                    sound = node.find("sound")
+                    if sound is not None and sound.get("tempo"):
+                        try:
+                            tempo_value = float(sound.get("tempo"))
+                        except ValueError:
+                            tempo_value = None
+                    if tempo_value is None:
+                        for minute in node.iter("per-minute"):
+                            try:
+                                tempo_value = float(minute.text or 120)
+                                break
+                            except (TypeError, ValueError):
+                                continue
+                    if tempo_value is not None:
+                        offset = 0.0
+                        offset_node = node.find("offset")
+                        if offset_node is not None and offset_node.text:
+                            try:
+                                offset = float(offset_node.text)
+                            except ValueError:
+                                offset = 0.0
+                        dir_step = int(round(
+                            (measure_start + offset) / float(divisions) * 2.0))
+                        dir_step = max(0, dir_step)
+                        xml_tempos.setdefault(dir_step, max(
+                            40.0, min(240.0, tempo_value)))
                 elif tag == "backup":
                     value = node.find("duration")
                     if value is not None and value.text:
@@ -315,6 +514,8 @@ def read_musicxml_spec(path):
                     step_index = int(round(start / float(divisions) * 2.0))
                     highest_step = max(highest_step, step_index + steps)
                     notes.append((step_index, max(0, min(127, midi)), steps, 0.85))
+            measure_end_step = max(measure_end_step, int(round(
+                cursor / float(divisions) * 2.0)))
         if notes:
             parts.append(notes)
     if not parts:
@@ -336,10 +537,631 @@ def read_musicxml_spec(path):
             "pan": -0.15 if index % 2 else 0.15, "tone": 0.95,
             "reverb": 0.15, "delay": 0.0, "notes": notes, "drums": [],
         })
-    bars = max(1, min(8, int(math.ceil(highest_step / float(STEPS_PER_BAR)))))
-    return {"bpm": bpm, "bars": bars, "swing": 0.0, "humanize": 0.0,
-            "master": 0.9, "reverb": 0.2, "delay": 0.0,
-            "kit": "Noise drums", "tracks": tracks, "dropped": 0}
+    base_time = "4/4"
+    meter_map = []
+    prev_time = "4/4"
+    for step in sorted(time_changes):
+        text = time_changes[step]
+        if step <= 0:
+            base_time = text
+            prev_time = text
+        elif text != prev_time:
+            meter_map.append({"step": step, "time": text})
+            prev_time = text
+    base_key, base_scale = "C", "Major"
+    key_map = []
+    have_key = False
+    prev_key_pair = None
+    for step in sorted(key_changes):
+        fifths, minor = key_changes[step]
+        key_name, scale_name = _midi_key_scale(fifths, minor)
+        if step <= 0:
+            base_key, base_scale = key_name, scale_name
+            have_key = True
+            prev_key_pair = (key_name, scale_name)
+        else:
+            if prev_key_pair is None:
+                prev_key_pair = (base_key, base_scale)
+            if (key_name, scale_name) != prev_key_pair:
+                key_map.append({"step": step, "key": key_name,
+                                "scale": scale_name})
+                prev_key_pair = (key_name, scale_name)
+    base_bpm = max(40.0, min(240.0, bpm))
+    tempo_map = []
+    for step in sorted(xml_tempos):
+        value = xml_tempos[step]
+        if step <= 0:
+            base_bpm = value
+        else:
+            tempo_map.append({"step": step, "bpm": value})
+    max_step = max(
+        [highest_step, measure_end_step]
+        + [step + 1 for step in time_changes]
+        + [step + 1 for step in key_changes]
+        + [step + 1 for step in xml_tempos])
+    bars = 1
+    spans = meter_bar_spans(bars, base_time, meter_map)
+    while (bars < 512 and spans
+           and spans[-1]["start"] + spans[-1]["steps"] < max_step):
+        bars += 1
+        spans = meter_bar_spans(bars, base_time, meter_map)
+    bars = max(1, min(8, bars))
+    result = {"bpm": base_bpm, "bars": bars, "swing": 0.0, "humanize": 0.0,
+              "master": 0.9, "reverb": 0.2, "delay": 0.0,
+              "kit": "Noise drums", "tracks": tracks, "dropped": 0,
+              "time": base_time, "meter_map": meter_map,
+              "tempo_map": tempo_map,
+              "key": base_key, "scale": base_scale, "key_map": key_map}
+    return result
+
+
+_XML_STEP_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#",
+                   "A", "A#", "B")
+
+
+def _musicxml_step(midi):
+    """The MusicXML step letter, alter and octave of a MIDI note."""
+    midi = max(0, min(127, int(midi)))
+    name = _XML_STEP_NAMES[midi % 12]
+    return name[0], (1 if "#" in name else 0), midi // 12 - 1
+
+
+def _musicxml_type(duration):
+    """The note type and dot flag for a length in steps (one step is an
+    eighth note), or None when one note shape does not fit."""
+    return {1: ("eighth", False), 2: ("quarter", False),
+            3: ("quarter", True), 4: ("half", False),
+            6: ("half", True), 8: ("whole", False),
+            12: ("whole", True)}.get(int(duration))
+
+
+def _musicxml_note(midi, duration, voice, chord=False, drum=False,
+                   instrument="", tie_stop=False, tie_start=False):
+    """One MusicXML <note> element."""
+    bits = ["<note>"]
+    if chord:
+        bits.append("<chord/>")
+    if drum:
+        bits.append("<unpitched><display-step>E</display-step>"
+                    "<display-octave>4</display-octave></unpitched>")
+    else:
+        step, alter, octave = _musicxml_step(midi)
+        bits.append("<pitch><step>%s</step>%s<octave>%d</octave></pitch>" % (
+            step, "<alter>%d</alter>" % alter if alter else "", octave))
+    bits.append("<duration>%d</duration>" % int(duration))
+    if tie_stop:
+        bits.append('<tie type="stop"/>')
+    if tie_start:
+        bits.append('<tie type="start"/>')
+    if instrument:
+        bits.append("<instrument id=\"%s\"/>" % instrument)
+    if voice > 1:
+        bits.append("<voice>%d</voice>" % int(voice))
+    shape = _musicxml_type(duration)
+    if shape is not None:
+        bits.append("<type>%s</type>" % shape[0])
+        if shape[1]:
+            bits.append("<dot/>")
+    if drum:
+        bits.append("<notehead>x</notehead>")
+    if tie_stop or tie_start:
+        tied = ("<tied type=\"stop\"/>" if tie_stop else "") + (
+            "<tied type=\"start\"/>" if tie_start else "")
+        bits.append("<notations>%s</notations>" % tied)
+    bits.append("</note>")
+    return "".join(bits)
+
+
+def _musicxml_voices(events):
+    """Group the events of one bar into voices.
+
+    An event is (start, key, length). Notes with the same start and length
+    make a chord. A voice has no notes that sound at the same time, so every
+    score program reads the bar.
+    """
+    chords = {}
+    for start, key, length in events:
+        chords.setdefault((int(start), int(length)), []).append(int(key))
+    groups = sorted(((start, length, sorted(keys))
+                     for (start, length), keys in chords.items()),
+                    key=lambda item: (item[0], -item[1], item[2]))
+    voices = []
+    for start, length, keys in groups:
+        placed = False
+        for voice in voices:
+            if all(not (start < other[0] + other[1]
+                        and other[0] < start + length)
+                   for other in voice):
+                voice.append((start, length, keys))
+                placed = True
+                break
+        if not placed:
+            voices.append([(start, length, keys)])
+    return voices
+
+
+SCORE_TITLE = "Music Studio score"
+SCORE_TIME_SIGNATURES = ["4/4", "3/4", "2/4", "5/4", "6/4", "2/2", "3/2",
+                         "6/8", "9/8", "12/8", "7/8"]
+_SCORE_TONICS = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A",
+                 "A#", "B")
+_SCORE_MAJOR_FIFTHS = (0, 7, 2, -3, 4, -1, 6, 1, -4, 3, -2, 5)
+_SCORE_MODE_SHIFT = {"Major": 0, "Minor": 3, "Dorian": -2, "Phrygian": -4,
+                     "Lydian": 7, "Mixolydian": 5, "Pentatonic major": 0,
+                     "Pentatonic minor": 3, "Blues": 3}
+
+
+def time_signature_steps(text):
+    """Read a time signature like '3/4': beats, beat type and steps per bar.
+
+    One step is an eighth note, so a 4/4 bar holds 8 steps and a 3/4 bar 6.
+    """
+    beats, beat_type = 4, 4
+    try:
+        left, right = str(text or "").split("/", 1)
+        beats, beat_type = int(left), int(right)
+    except (ValueError, AttributeError):
+        beats, beat_type = 4, 4
+    beats = max(1, min(16, beats))
+    beat_type = max(1, min(16, beat_type))
+    steps = max(1, beats * STEPS_PER_BAR // beat_type)
+    return beats, beat_type, steps
+
+
+def key_signature_fifths(key_name, scale_name):
+    """How many sharps (more than 0) or flats (less than 0) the key needs."""
+    name = str(key_name or "C")
+    if name not in _SCORE_TONICS:
+        name = "C"
+    tonic = _SCORE_TONICS.index(name)
+    shift = _SCORE_MODE_SHIFT.get(str(scale_name or "Major"), 0)
+    return _SCORE_MAJOR_FIFTHS[(tonic + shift) % 12]
+
+
+def meter_info(raw):
+    """Read a meter as its time text, beats, beat type and steps."""
+    if isinstance(raw, (tuple, list)) and len(raw) >= 2:
+        raw = "%d/%d" % (int(raw[0]), int(raw[1]))
+    beats, beat_type, steps = time_signature_steps(raw)
+    return {"time": "%d/%d" % (beats, beat_type), "beats": beats,
+            "beat_type": beat_type, "steps": max(1, int(steps)),
+            "beat_steps": max(1, STEPS_PER_BAR // beat_type)}
+
+
+def meter_bar_spans(bars, base_time="4/4", meter_map=None):
+    """Bar spans with their start step, length and time signature.
+
+    A meter_map entry may use "step" for any step, or "bar" for the
+    first step of that bar. A change inside a bar ends that bar early.
+    """
+    bars = max(1, min(512, int(bars or 2)))
+    base = meter_info(base_time)
+    step_changes = {0: base}
+    bar_changes = {}
+    for item in meter_map or []:
+        try:
+            if isinstance(item, dict):
+                raw = (item.get("time") or item.get("time_signature")
+                       or item.get("meter") or item.get("value"))
+                if raw is None:
+                    continue
+                info = meter_info(raw)
+                if "step" in item:
+                    step_changes[max(0, int(item["step"]))] = info
+                elif "bar" in item:
+                    bar_changes[max(1, int(item["bar"]))] = info
+            elif isinstance(item, (tuple, list)) and len(item) >= 2:
+                bar_changes[max(1, int(item[0]))] = meter_info(item[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+    spans = []
+    active = step_changes[0]
+    step = 0
+    bar_number = 1
+    keys = sorted(key for key in step_changes if key > 0)
+    key_index = 0
+    while len(spans) < bars:
+        if bar_number in bar_changes:
+            active = bar_changes[bar_number]
+        while key_index < len(keys) and keys[key_index] <= step:
+            active = step_changes[keys[key_index]]
+            key_index += 1
+        natural_end = step + active["steps"]
+        next_change = keys[key_index] if key_index < len(keys) else None
+        if next_change is not None and next_change < natural_end:
+            length = max(1, next_change - step)
+            partial = True
+        else:
+            length = active["steps"]
+            partial = False
+        spans.append({"bar": bar_number, "start": step, "steps": length,
+                      "time": active["time"], "beats": active["beats"],
+                      "beat_type": active["beat_type"],
+                      "meter_steps": active["steps"],
+                      "beat_steps": active["beat_steps"],
+                      "partial": partial})
+        step += length
+        bar_number += 1
+    return spans
+
+
+def score_options(spec, options=None):
+    """Read the Music Score options and fill the missing ones with defaults."""
+    opts = dict(options or {})
+    spec = spec or {}
+    time_raw = (opts.get("time") or spec.get("time")
+                or spec.get("time_signature") or spec.get("meter") or "4/4")
+    beats, beat_type, steps = time_signature_steps(time_raw)
+    title = opts.get("title")
+    title = SCORE_TITLE if title is None else str(title).strip()
+    if not title:
+        title = SCORE_TITLE
+    clef = str(opts.get("clef") or "auto")
+    if clef not in ("auto", "treble", "bass"):
+        clef = "auto"
+    try:
+        per_row = int(opts.get("per_row") or 0)
+    except (TypeError, ValueError):
+        per_row = 0
+    if not 2 <= per_row <= 12:
+        per_row = 0
+    try:
+        transpose = int(opts.get("transpose") or 0)
+    except (TypeError, ValueError):
+        transpose = 0
+    transpose = max(-24, min(24, transpose))
+    key_name = str(spec.get("key") or "C")
+    scale_name = str(spec.get("scale") or "Major")
+    fifths = 0 if scale_name == "Off" else key_signature_fifths(
+        key_name, scale_name)
+    spans = meter_bar_spans(1, "%d/%d" % (beats, beat_type),
+                            spec.get("meter_map") or [])
+    return {"time": "%d/%d" % (beats, beat_type), "beats": beats,
+            "beat_type": beat_type, "steps": steps,
+            "meter_map": list(spec.get("meter_map") or []),
+            "bar_steps": spans[0]["steps"],
+            "title": title,
+            "composer": str(opts.get("composer") or "").strip(),
+            "clef": clef, "per_row": per_row, "transpose": transpose,
+            "key_sig": bool(opts.get("key_sig", True)),
+            "bar_numbers": bool(opts.get("bar_numbers", True)),
+            "note_names": bool(opts.get("note_names", False)),
+            "key": key_name, "scale": scale_name, "fifths": fifths}
+
+
+def _xml_item_step(item, spans):
+    """Step of a map entry that uses a step or a 1-based bar."""
+    try:
+        if isinstance(item, dict):
+            if "step" in item:
+                return max(0, int(item["step"]))
+            if "bar" in item:
+                bar = max(1, int(item["bar"]))
+                for span in spans:
+                    if span["bar"] == bar:
+                        return span["start"]
+                if spans:
+                    return spans[-1]["start"] + spans[-1]["steps"]
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _musicxml_tempo_events(spec, spans):
+    """Sorted (step, bpm) tempo events, with ramps expanded per step."""
+    try:
+        base = max(30.0, min(320.0, float(spec.get("bpm") or 120)))
+    except (TypeError, ValueError):
+        base = 120.0
+    points = {0: [base, False]}
+    for item in spec.get("tempo_map") or []:
+        step = _xml_item_step(item, spans)
+        try:
+            if isinstance(item, dict):
+                bpm = float(item.get("bpm", base))
+                ramp = bool(item.get("ramp"))
+            else:
+                bpm = float(item[1])
+                ramp = False
+        except (TypeError, ValueError, IndexError):
+            continue
+        if step is None:
+            continue
+        points[step] = [max(30.0, min(320.0, bpm)), ramp]
+    out = [(0, points[0][0])]
+    prev_step, prev_bpm = 0, points[0][0]
+    for step in sorted(points):
+        if step <= 0:
+            continue
+        bpm, ramp = points[step]
+        if ramp and step > prev_step:
+            for index in range(prev_step + 1, step + 1):
+                frac = float(index - prev_step) / float(step - prev_step)
+                out.append((index, prev_bpm + (bpm - prev_bpm) * frac))
+        else:
+            out.append((step, bpm))
+        prev_step, prev_bpm = step, bpm
+    return out
+
+
+def _musicxml_key_map(spec, opts, spans):
+    """Step -> fifths key signatures, including the base key at step 0."""
+    base = opts["fifths"] if opts.get("key_sig", True) else 0
+    changes = {0: base}
+    for item in spec.get("key_map") or []:
+        step = _xml_item_step(item, spans)
+        if step is None:
+            continue
+        try:
+            if isinstance(item, dict):
+                key_name = str(item.get("key") or opts.get("key") or "C")
+                scale_name = str(item.get("scale") or item.get("mode")
+                                 or opts.get("scale") or "Major")
+            elif isinstance(item, (tuple, list)) and len(item) >= 3:
+                key_name = str(item[1] or "C")
+                scale_name = str(item[2] or "Major")
+            else:
+                continue
+        except (TypeError, ValueError, IndexError):
+            continue
+        fifths = (0 if scale_name == "Off"
+                  or not opts.get("key_sig", True)
+                  else key_signature_fifths(key_name, scale_name))
+        changes[step] = fifths
+    return changes
+
+
+def musicxml_text(spec, title=None, options=None):
+    """The notes of a Music Studio spec as a MusicXML partwise score.
+
+    The options (time signature, key signature, title, composer, clef and
+    transpose) are the same ones the Music Score page uses. Meter, key and
+    tempo changes in the song are written as score events too.
+    """
+    opts = score_options(spec, options)
+    if title is not None and not (options or {}).get("title"):
+        wanted = str(title).strip()
+        if wanted:
+            opts["title"] = wanted
+    shift = opts["transpose"]
+    parts = []
+    last_step = 0
+    for entry in spec.get("tracks") or []:
+        name = str(entry.get("name") or entry.get("instrument") or "Track")
+        notes = []
+        for item in entry.get("notes") or []:
+            try:
+                notes.append((max(0, int(item[0])),
+                              max(0, min(127, int(item[1]))),
+                              max(1, int(item[2]))))
+            except (TypeError, ValueError, IndexError):
+                continue
+        hits = []
+        for item in entry.get("drums") or []:
+            try:
+                hits.append((max(0, int(item[0])), int(item[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if notes:
+            if shift:
+                notes = [(step, max(0, min(127, midi + shift)), length)
+                         for step, midi, length in notes]
+            for step, _midi, length in notes:
+                last_step = max(last_step, step + length)
+            parts.append({"name": name, "notes": notes, "hits": [],
+                          "drum": False})
+        elif hits:
+            for step, _piece in hits:
+                last_step = max(last_step, step + 1)
+            parts.append({"name": name, "notes": [], "hits": hits,
+                          "drum": True})
+    bars = max(1, int(spec.get("bars") or 1))
+    spans = meter_bar_spans(bars, opts["time"],
+                            spec.get("meter_map") or [])
+    while (bars < 512 and spans
+           and spans[-1]["start"] + spans[-1]["steps"] < last_step):
+        bars += 1
+        spans = meter_bar_spans(bars, opts["time"],
+                                spec.get("meter_map") or [])
+    bars = len(spans)
+    key_steps = _musicxml_key_map(spec, opts, spans)
+    tempo_events = _musicxml_tempo_events(spec, spans)
+    out = ['<?xml version="1.0" encoding="UTF-8"?>',
+           '<!DOCTYPE score-partwise PUBLIC "-//Recordare//DTD MusicXML 3.1 '
+           'Partwise//EN" "http://www.musicxml.org/dtds/partwise.dtd">',
+           '<score-partwise version="3.1">',
+           '<work><work-title>%s</work-title></work>' % escape(opts["title"]),
+           '<identification>'
+           + ('<creator type="composer">%s</creator>' %
+              escape(opts["composer"]) if opts["composer"] else "")
+           + '<encoding><software>OmniPixel Studio</software>'
+           '</encoding></identification>',
+           '<part-list>']
+    for index, part in enumerate(parts, 1):
+        pid = "P%d" % index
+        bits = ['<score-part id="%s"><part-name>%s</part-name>' % (
+            pid, escape(part["name"]))]
+        if part["drum"]:
+            bits.append(
+                '<score-instrument id="%s-I1"><instrument-name>%s'
+                '</instrument-name></score-instrument>'
+                '<midi-instrument id="%s-I1"><midi-channel>10</midi-channel>'
+                '<midi-program>1</midi-program></midi-instrument>' % (
+                    pid, escape(part["name"]), pid))
+        bits.append("</score-part>")
+        out.append("".join(bits))
+    out.append("</part-list>")
+    for index, part in enumerate(parts, 1):
+        pid = "P%d" % index
+        out.append('<part id="%s">' % pid)
+        if part["drum"]:
+            clef = "<clef><sign>percussion</sign><line>2</line></clef>"
+        elif opts["clef"] == "bass":
+            clef = "<clef><sign>F</sign><line>4</line></clef>"
+        elif opts["clef"] == "treble":
+            clef = "<clef><sign>G</sign><line>2</line></clef>"
+        else:
+            pitches = [midi for _step, midi, _length in part["notes"]]
+            average = sum(pitches) / float(len(pitches))
+            if average < 60:
+                clef = "<clef><sign>F</sign><line>4</line></clef>"
+            else:
+                clef = "<clef><sign>G</sign><line>2</line></clef>"
+        prev_key = key_steps.get(0, 0)
+        for bar in range(bars):
+            span = spans[bar]
+            bar_start = span["start"]
+            bar_end = bar_start + span["steps"]
+            measure_len = span["steps"]
+            out.append('<measure number="%d">' % (bar + 1))
+            time_text = span["time"]
+            beats, beat_type, _unused_steps = time_signature_steps(time_text)
+            time_changed = (bar > 0
+                            and span["time"] != spans[bar - 1]["time"])
+            key_changed = (bar > 0 and bar_start in key_steps
+                           and key_steps[bar_start] != prev_key)
+            if bar == 0:
+                out.append(
+                    '<attributes><divisions>2</divisions><key><fifths>%d'
+                    '</fifths></key><time><beats>%d</beats><beat-type>%d'
+                    '</beat-type></time>%s</attributes>'
+                    % (prev_key, beats, beat_type, clef))
+            elif time_changed or key_changed:
+                bits = []
+                if key_changed:
+                    bits.append('<key><fifths>%d</fifths></key>'
+                                % key_steps[bar_start])
+                if time_changed:
+                    bits.append('<time><beats>%d</beats><beat-type>%d'
+                                '</beat-type></time>' % (beats, beat_type))
+                out.append('<attributes>%s</attributes>' % "".join(bits))
+            active_key = key_steps.get(bar_start, prev_key)
+            mid_key_changes = []
+            for key_step in sorted(key_steps):
+                if bar_start < key_step < bar_end:
+                    if key_steps[key_step] != active_key:
+                        mid_key_changes.append(
+                            (key_step, key_steps[key_step]))
+                        active_key = key_steps[key_step]
+            prev_key = active_key
+            if index == 1:
+                for tempo_step, tempo_value in tempo_events:
+                    if not bar_start <= tempo_step < bar_end:
+                        continue
+                    offset = tempo_step - bar_start
+                    pretty = ("%d" % int(round(tempo_value))
+                              if abs(tempo_value - round(tempo_value)) < 0.005
+                              else ("%.2f" % tempo_value).rstrip("0").rstrip("."))
+                    out.append(
+                        '<direction placement="above"><direction-type>'
+                        '<metronome><beat-unit>quarter</beat-unit>'
+                        '<per-minute>%d</per-minute></metronome>'
+                        '</direction-type>%s<sound tempo="%s"/></direction>'
+                        % (int(round(tempo_value)),
+                           '<offset>%d</offset>' % offset if offset > 0 else "",
+                           pretty))
+            events = []
+            if part["drum"]:
+                for step, piece in part["hits"]:
+                    if bar_start <= step < bar_end:
+                        events.append((step - bar_start, piece, 1))
+            else:
+                for step, midi, length in part["notes"]:
+                    start = max(step, bar_start)
+                    end = min(step + length, bar_end)
+                    if start < end:
+                        events.append((start - bar_start, midi, end - start))
+            voices = _musicxml_voices(events)
+            if not voices:
+                cursor = 0
+                for change_step, change_fifths in mid_key_changes:
+                    if change_step > cursor:
+                        out.append(
+                            '<note><rest/><duration>%d</duration></note>'
+                            % (change_step - cursor))
+                        cursor = change_step
+                    out.append(
+                        '<attributes><key><fifths>%d</fifths></key>'
+                        '</attributes>' % change_fifths)
+                if cursor < measure_len:
+                    out.append(
+                        '<note><rest/><duration>%d</duration></note>'
+                        % (measure_len - cursor))
+            for voice_index, voice in enumerate(voices):
+                voice_number = voice_index + 1
+                changes = mid_key_changes if voice_index == 0 else []
+                pending = [item[0] for item in changes]
+                change_at = dict(changes)
+                change_index = 0
+                cursor = 0
+                if changes:
+                    items = []
+                    for start, length, keys in voice:
+                        cuts = [item for item in pending
+                                if start < item < start + length]
+                        points = [start] + cuts + [start + length]
+                        for point_index in range(len(points) - 1):
+                            items.append((
+                                points[point_index],
+                                points[point_index + 1]
+                                - points[point_index],
+                                keys, point_index > 0,
+                                point_index < len(points) - 2))
+                else:
+                    items = [(start, length, keys, False, False)
+                             for start, length, keys in voice]
+                for start, length, keys, tie_stop, tie_start in items:
+                    while (change_index < len(pending)
+                           and pending[change_index] <= start):
+                        change_step = pending[change_index]
+                        if change_step > cursor:
+                            out.append(
+                                '<forward><duration>%d</duration></forward>'
+                                % (change_step - cursor))
+                            cursor = change_step
+                        out.append(
+                            '<attributes><key><fifths>%d</fifths></key>'
+                            '</attributes>' % change_at[change_step])
+                        change_index += 1
+                    if start > cursor:
+                        out.append('<forward><duration>%d</duration></forward>'
+                                   % (start - cursor))
+                        cursor = start
+                    for key_index, key in enumerate(keys):
+                        out.append(_musicxml_note(
+                            key, length, voice_number,
+                            chord=(key_index > 0), drum=part["drum"],
+                            instrument=(pid + "-I1") if part["drum"] else "",
+                            tie_stop=tie_stop, tie_start=tie_start))
+                    cursor = start + length
+                while change_index < len(pending):
+                    change_step = pending[change_index]
+                    if change_step > cursor:
+                        out.append(
+                            '<forward><duration>%d</duration></forward>'
+                            % (change_step - cursor))
+                        cursor = change_step
+                    out.append(
+                        '<attributes><key><fifths>%d</fifths></key>'
+                        '</attributes>' % change_at[change_step])
+                    change_index += 1
+                if cursor < measure_len:
+                    out.append('<forward><duration>%d</duration></forward>'
+                               % (measure_len - cursor))
+                if voice_index < len(voices) - 1:
+                    out.append('<backup><duration>%d</duration></backup>'
+                               % measure_len)
+            out.append("</measure>")
+        out.append("</part>")
+    out.append("</score-partwise>")
+    return "\n".join(out) + "\n"
+
+
+def write_musicxml(path, spec, title=None, options=None):
+    """Write a MusicXML file that other score programs can open."""
+    text = musicxml_text(spec, title, options)
+    _atomic_write_text(path, text, encoding="utf-8")
+    return len(text.encode("utf-8"))
 
 
 # ---------------------------------------------------------------------------
@@ -423,14 +1245,28 @@ def _sf2_mod_value(source, velocity, key):
     else:
         return None
     x = max(0.0, min(1.0, value / span))
-    if curve == 1:
-        x = x * x
-    elif curve == 2:
-        x = x * (2.0 - x)
-    elif curve == 3:
-        x = 0.0 if x < 0.5 else 1.0
+    # The direction bit comes before the curve. The default velocity to
+    # attenuation modulator (0x0502: concave, negative) then gives 2.34 dB
+    # less at velocity 111 than at 127, as the SoundFont 2 test asks.
     if direction:
         x = 1.0 - x
+    if curve == 1:
+        # Concave: 0 dB at 0 and 96 dB (the SoundFont peak attenuation)
+        # at 1. A plain square curve made notes at velocity 110 too quiet.
+        if x >= 1.0:
+            x = 1.0
+        else:
+            x = max(0.0, min(1.0, -(40.0 / 96.0) * math.log10(1.0 - x)))
+    elif curve == 2:
+        # Convex: the concave curve with the start and end reversed.
+        if x <= 0.0:
+            x = 0.0
+        elif x >= 1.0:
+            x = 1.0
+        else:
+            x = 1.0 - max(0.0, min(1.0, -(40.0 / 96.0) * math.log10(x)))
+    elif curve == 3:
+        x = 0.0 if x < 0.5 else 1.0
     if polarity:
         return 2.0 * x - 1.0
     return x
@@ -572,15 +1408,20 @@ class SampleBank:
     def zones_for(self, midi, velocity=None):
         """All zones that sound for this key and velocity."""
         midi = int(midi)
-        best = None
-        matches = []
-        for zone in self.zones:
-            if zone["low"] <= midi <= zone["high"]:
-                matches.append(zone)
-            elif best is None:
-                best = zone
+        if not self.zones:
+            return []
+        matches = [zone for zone in self.zones
+                   if zone["low"] <= midi <= zone["high"]]
         if not matches:
-            return [best] if best is not None else []
+            # A key outside every range gets the nearest range, not the
+            # first zone in the file (which could be any instrument).
+            def key_gap(zone):
+                if midi < zone["low"]:
+                    return zone["low"] - midi
+                if midi > zone["high"]:
+                    return midi - zone["high"]
+                return 0
+            matches = [min(self.zones, key=key_gap)]
         if velocity is not None:
             level = int(round(max(0.0, min(1.0, float(velocity))) * 127.0))
             chosen = [zone for zone in matches
@@ -588,6 +1429,17 @@ class SampleBank:
                       zone.get("vel_high", 127)]
             if chosen:
                 return chosen
+            # No layer covers this touch: use the nearest layer, not all
+            # the layers at once.
+            def vel_gap(zone):
+                low = zone.get("vel_low", 0)
+                high = zone.get("vel_high", 127)
+                if level < low:
+                    return low - level
+                if level > high:
+                    return level - high
+                return 0
+            return [min(matches, key=vel_gap)]
         return matches
 
     def zone_for(self, midi, velocity=None):

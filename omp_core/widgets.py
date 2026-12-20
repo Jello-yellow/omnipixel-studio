@@ -16,11 +16,93 @@ from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QIcon,
                          QPolygonF)
 from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                              QComboBox, QDialog, QFileDialog, QFrame,
-                             QHBoxLayout, QKeySequenceEdit, QLabel, QLineEdit,
-                             QMessageBox, QPushButton, QStyle,
+                             QHBoxLayout, QKeySequenceEdit, QLabel, QLayout,
+                             QLineEdit, QMessageBox, QPushButton, QStyle,
                              QStyledItemDelegate, QStyleOptionViewItem,
                              QTextBrowser, QTreeWidget, QTreeWidgetItem,
                              QVBoxLayout, QWidget)
+
+
+class FlowLayout(QLayout):
+    """Lay widgets out left to right, and wrap when a row is full.
+
+    A widget moves to the next row only when the row has no room for it. A
+    wide panel keeps every widget in one row; a narrow panel uses more rows.
+    """
+
+    def __init__(self, parent=None, h_spacing=4, v_spacing=4):
+        super().__init__(parent)
+        self._items = []
+        self._h_spacing = int(h_spacing)
+        self._v_spacing = int(v_spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRectF(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(QRectF(rect), False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._items:
+            widget = item.widget()
+            if widget is not None and widget.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return QSize(size.width() + margins.left() + margins.right(),
+                     size.height() + margins.top() + margins.bottom())
+
+    def _do_layout(self, rect, test_only):
+        margins = self.contentsMargins()
+        area = rect.adjusted(margins.left(), margins.top(),
+                             -margins.right(), -margins.bottom())
+        x = area.x()
+        y = area.y()
+        line_height = 0
+        for item in self._items:
+            widget = item.widget()
+            if widget is not None and widget.isHidden():
+                continue
+            hint = item.sizeHint()
+            width, height = hint.width(), hint.height()
+            if x > area.x() and x + width > area.right() + 0.5:
+                x = area.x()
+                y += line_height + self._v_spacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QRect(int(x), int(y), int(width),
+                                       int(height)))
+            x += width + self._h_spacing
+            line_height = max(line_height, height)
+        return int(y + line_height - rect.y() + margins.bottom())
 
 
 class WheelGuard(QObject):
@@ -587,8 +669,8 @@ HELP_SECTIONS = [
          ("Reset Tool Layout", "Goes back to the default tools."),
          ("New Project Tab", "A second picture in the same window. Copy and paste works between tabs."),
          ("Ctrl+Alt+I / Ctrl+Alt+C", "Image Size and Canvas Size."),
-         ("Speed and Memory", "View > Speed and Memory picks Fast, Balanced or Best quality for the preview. On first start the app picks a fit for the computer: Fast on a small one. Fast uses less memory, Best quality uses more. Image maths gets every CPU core. The optional ONNX Runtime package lets a graphics card do the tone, colour and detail steps: it reaches AMD, Intel and NVIDIA cards on Windows 10 and 11. Install it with: pip install onnxruntime-directml. PyTorch is a second card path for NVIDIA and Apple cards."),
-        ("Encoding and Rendering", "View > Encoding and Rendering shows what makes the video files and what does the picture work on this computer, and lets you change both. A new install asks every graphics card encoder once, with a very short test file, and keeps the answer. Automatic picks the best card that answered: NVIDIA first, then AMD, then Intel, then Apple. When no card answers, the CPU makes the files. Test Again asks the cards again, for example after a driver update. The picture work choice is the graphics card for big pictures, the graphics card for every picture, or the CPU only. The box named Turn off hardware acceleration sends both the video files and the picture work to the CPU at once, and greys the two choices. Tick it when a graphics card driver causes a fault. The app keeps your choices."),
+         ("Speed and Memory", "View > Speed and Memory picks Fast, Balanced, Best quality or Maximum for the preview. On first start the app picks a fit for the computer: Maximum on a strong one, Fast on a small one, Balanced otherwise. Fast uses less memory, Maximum uses more. The preview caps and the export memory grow with the computer's CPU cores and memory, so a faster PC gets larger previews and more export workers. Image maths gets every CPU core and export frames use memory for more workers. The optional ONNX Runtime package lets a graphics card do the tone, colour and detail steps: it reaches AMD, Intel and NVIDIA cards on Windows 10 and 11. Install it with: pip install onnxruntime-directml. PyTorch is a second card path for NVIDIA and Apple cards."),
+        ("Encoding and Rendering", "View > Encoding and Rendering shows what makes the video files and what does the picture work on this computer, and lets you change both. A new install asks every graphics card encoder once, with a very short test file, and keeps the answer. Automatic picks the best card that answered: NVIDIA first, then AMD, then Intel, then Apple. When no card answers, the CPU makes the files. Test Again asks the cards again, for example after a driver update. The picture work choice is the graphics card when it is faster, the graphics card for every picture, or the CPU only. The box named Turn off hardware acceleration sends both the video files and the picture work to the CPU at once, and greys the two choices. Tick it when a graphics card driver causes a fault. The app keeps your choices."),
          ("Mode menu", "Animation, Video Mode and the 3D Object Editor live in the Mode menu."),
          ("3D Object Editor", "Mode menu. A new tab for 3D shapes, holes and STL or OBJ export."),
          ("3D Assemblies", "Ctrl+click the shapes in OBJECTS, press Group and type a name. The group row moves every shape with X, Y and Z. Show Group hides or shows the body. Groups save in the project."),

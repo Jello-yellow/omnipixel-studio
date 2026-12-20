@@ -4,6 +4,9 @@ from omp_core.runtime import bind_live_globals, use_live_globals
 
 bind_live_globals(globals())
 
+from omp_core.widgets import FlowLayout  # noqa: E402
+
+
 class AudioEditor(QWidget):
     """A whole sound studio in one tab: wave view, transport, tools and effects."""
 
@@ -16,6 +19,9 @@ class AudioEditor(QWidget):
         self.name = "Audio"
         self.linked_video = ""
         self.sel = (0, 0)
+        self.channel_mode = "both"
+        self.sel_tracks = []
+        self._group_serial = 0
         self.playhead = 0
         self.view_start = 0
         self.view_span = 44100 * 5
@@ -296,7 +302,8 @@ class AudioEditor(QWidget):
         outer.setSpacing(3)
         box.setToolTip(
             "Click a track in the wave to work on its sound. Right-click a "
-            "track to rename it, set its level, mute it or solo it.")
+            "track to rename it, set its level, mute it or solo it. "
+            "Highlight several tracks and right click to remove them together.")
 
         row = QHBoxLayout()
         row.setSpacing(4)
@@ -331,14 +338,10 @@ class AudioEditor(QWidget):
                                self.btn_track_copy, self.btn_track_del,
                                self.btn_track_up, self.btn_track_down,
                                self.btn_track_mix, self.btn_track_stems]
-        rows = (QHBoxLayout(), QHBoxLayout())
-        for line in rows:
-            line.setSpacing(4)
-        for index, widget in enumerate(self._track_buttons):
-            rows[0 if index < 4 else 1].addWidget(widget)
-        for line in rows:
-            line.addStretch(1)
-            outer.addLayout(line)
+        rows = FlowLayout()
+        outer.addLayout(rows)
+        for widget in self._track_buttons:
+            rows.addWidget(widget)
         return box
 
     def _build_tool_panel(self):
@@ -388,6 +391,25 @@ class AudioEditor(QWidget):
         self.btn_stereo.clicked.connect(self.make_stereo)
         for widget in (self.btn_insert, self.btn_mono, self.btn_stereo):
             edit_box.addWidget(widget)
+        edit_box.addWidget(QLabel("Edit channel:"))
+        self.channel_buttons = {}
+        chan_row = QHBoxLayout()
+        chan_row.setSpacing(3)
+        for label, mode in (("Both", "both"), ("Left", "left"),
+                            ("Right", "right")):
+            button = QPushButton(label)
+            button.setCheckable(True)
+            button.setToolTip({
+                "both": "Edit the left and right channels together",
+                "left": "Edit only the left channel",
+                "right": "Edit only the right channel",
+            }[mode])
+            button.clicked.connect(
+                lambda _checked=False, wanted=mode:
+                self.set_channel_mode(wanted))
+            chan_row.addWidget(button)
+            self.channel_buttons[mode] = button
+        edit_box.addLayout(chan_row)
         column.addWidget(edit)
 
         view = QGroupBox("VIEW")
@@ -777,6 +799,9 @@ class AudioEditor(QWidget):
             self.stop()
         self.active = index
         self.sel = (0, 0)
+        if changed:
+            self.channel_mode = "both"
+            self.sel_tracks = []
         self.clamp_sel()
         self.clamp_view()
         self._fill_tracks()
@@ -856,12 +881,78 @@ class AudioEditor(QWidget):
         self.stop()
         gone = self.tracks.pop(index)
         self.active = max(0, min(index, len(self.tracks) - 1))
+        self.sel_tracks = []
         self.sel = (0, 0)
         self.clamp_sel()
         self.clamp_view()
         self.mark_dirty(True)
         self._fill_tracks()
         self.refresh(f"Removed the track {gone['name']}.")
+        return True
+
+    def remove_selected_tracks(self, confirm=True):
+        """Take every highlighted track out of the tab."""
+        return self.remove_tracks(self.selected_track_indexes(), confirm=confirm)
+
+    def remove_tracks(self, indexes=None, confirm=True):
+        """Take several tracks out of the tab as one step."""
+        if len(self.tracks) <= 1:
+            self._say("A tab keeps at least one track. Use Cut or Delete "
+                      "to take the sound away.")
+            return False
+        chosen = []
+        for index in indexes or []:
+            try:
+                number = int(index)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= number < len(self.tracks) and number not in chosen:
+                chosen.append(number)
+        chosen.sort()
+        if not chosen:
+            return False
+        all_gone = len(chosen) >= len(self.tracks)
+        if confirm:
+            if len(chosen) == 1:
+                message = ("Remove the track %s and its sound from this tab?"
+                           % self.tracks[chosen[0]]["name"])
+            elif all_gone:
+                message = ("Remove all %d tracks and their sound from this "
+                           "tab? The tab keeps one empty track." % len(chosen))
+            else:
+                names = "\n".join(str(self.tracks[index]["name"])
+                                  for index in chosen)
+                message = ("Remove these %d tracks and their sound from this "
+                           "tab?\n\n%s" % (len(chosen), names))
+            answer = QMessageBox.question(
+                self, "Remove the selected tracks", message,
+                QMessageBox.StandardButton.Yes |
+                QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        self.stop()
+        names = [self.tracks[index]["name"] for index in chosen]
+        for index in reversed(chosen):
+            self.tracks.pop(index)
+        if not self.tracks:
+            self.tracks = [self._blank_track("Track 1")]
+            self.active = 0
+        else:
+            self.active = max(0, min(chosen[0], len(self.tracks) - 1))
+        self.sel_tracks = []
+        self.sel = (0, 0)
+        self.clamp_sel()
+        self.clamp_view()
+        self.mark_dirty(True)
+        self._fill_tracks()
+        if all_gone:
+            self.refresh("Removed all %d tracks. The tab keeps one empty track."
+                         % len(names))
+        elif len(names) == 1:
+            self.refresh(f"Removed the track {names[0]}.")
+        else:
+            self.refresh(f"Removed {len(names)} tracks.")
         return True
 
     def move_track(self, delta):
@@ -873,6 +964,7 @@ class AudioEditor(QWidget):
         track = self.tracks.pop(index)
         self.tracks.insert(target, track)
         self.active = target
+        self.sel_tracks = []
         self.mark_dirty(True)
         self._fill_tracks()
         if hasattr(self, "wave"):
@@ -1048,6 +1140,21 @@ class AudioEditor(QWidget):
             self.btn_undo.setEnabled(bool(self.undo_stack))
             self.btn_redo.setEnabled(bool(self.redo_stack))
         self._sync_track_buttons()
+        self._sync_channel_buttons()
+
+    def _sync_channel_buttons(self):
+        """The channel buttons work only on a stereo sound."""
+        buttons = getattr(self, "channel_buttons", None)
+        if not buttons:
+            return
+        data = self.data
+        stereo = data is not None and data.ndim == 2 and data.shape[1] >= 2
+        if not stereo:
+            self.channel_mode = "both"
+        mode = getattr(self, "channel_mode", "both") if stereo else "both"
+        for name, button in buttons.items():
+            button.setEnabled(stereo)
+            button.setChecked(name == mode)
 
     def clamp_view(self):
         total = self.timeline_frames()
@@ -1072,17 +1179,43 @@ class AudioEditor(QWidget):
         timeline = self.timeline_frames() / float(self.rate) if self.rate else 0.0
         position = self.playhead / float(self.rate) if self.rate else 0.0
         self.lbl_clock.setText(f"{fmt_clock(position)} / {fmt_clock(timeline)}")
+        data = self.data
+        channels = (data.shape[1] if data is not None and data.ndim == 2
+                    else (1 if data is not None else 0))
+        if channels < 2:
+            self.channel_mode = "both"
+        mode = getattr(self, "channel_mode", "both")
         begin, end = self.sel
+        channel_text = ("the sound" if channels < 2 else
+                        {"left": "the left channel",
+                         "right": "the right channel"}.get(mode, "both channels"))
+        picked_count = len(self.selected_track_indexes())
+        many = picked_count > 1
         if end > begin:
             part = f"{fmt_clock(begin / self.rate)} to {fmt_clock(end / self.rate)}"
-            self.lbl_hint.setText(f"Selected {fmt_clock((end - begin) / self.rate)} "
-                                  f"({part}). Effects use the selection.")
+            if many:
+                self.lbl_hint.setText(
+                    f"Selected {fmt_clock((end - begin) / self.rate)} ({part}) "
+                    f"on {picked_count} tracks. Edits use {channel_text}.")
+            else:
+                self.lbl_hint.setText(
+                    f"Selected {fmt_clock((end - begin) / self.rate)} "
+                    f"({part}) on {channel_text}. Effects use the selection.")
         else:
-            self.lbl_hint.setText("No selection: effects use the whole sound. "
-                                  "Drag on the wave to select part of it.")
+            if many:
+                whole = "%d highlighted tracks on %s" % (picked_count,
+                                                           channel_text)
+            elif channels < 2:
+                whole = "the whole sound"
+            elif mode in ("left", "right"):
+                whole = "the whole %s channel" % mode
+            else:
+                whole = "the whole track on both channels"
+            self.lbl_hint.setText(f"No selection: effects use {whole}. "
+                                  "Drag down across rows to highlight several "
+                                  "tracks.")
         self.info["file"].setText(os.path.basename(self.path) if self.path else "Not saved")
         self.info["rate"].setText(f"{self.rate:,} Hz" if total else "—")
-        channels = self.data.shape[1] if self.data is not None else 0
         self.info["channels"].setText("Mono" if channels == 1 else
                                       (f"Stereo ({channels} channels)" if channels else "—"))
         self.info["length"].setText(fmt_clock(seconds) if total else "—")
@@ -1189,11 +1322,20 @@ class AudioEditor(QWidget):
         if not self.timeline_frames():
             return
         self.sel = (0, self.timeline_frames())
+        if len(self.tracks) > 1:
+            self.sel_tracks = list(range(len(self.tracks)))
+        else:
+            self.sel_tracks = []
         self.sync_info()
-        self._say("The whole sound is selected.")
+        if len(self.tracks) > 1:
+            self._say("The whole sound is selected on all %d tracks."
+                      % len(self.tracks))
+        else:
+            self._say("The whole sound is selected.")
 
     def clear_selection(self):
         self.sel = (0, 0)
+        self.sel_tracks = []
         self.sync_info()
         self._say("Selection cleared. Effects now change the whole sound.")
 
@@ -1392,6 +1534,8 @@ class AudioEditor(QWidget):
             self.name = name or (os.path.basename(path) if path else "Audio")
         self.linked_video = str(linked_video or "")
         self.sel = (0, 0)
+        self.channel_mode = "both"
+        self.sel_tracks = []
         self.playhead = 0
         self.view_start = 0
         self.view_span = max(64, min(self._frames(), self.rate * 10))
@@ -1409,6 +1553,8 @@ class AudioEditor(QWidget):
         self.name = "Audio"
         self.linked_video = ""
         self.sel = (0, 0)
+        self.channel_mode = "both"
+        self.sel_tracks = []
         self.playhead = 0
         self.view_start = 0
         self.view_span = self.rate * 5
@@ -1773,6 +1919,90 @@ class AudioEditor(QWidget):
         point = int(max(0, min(self._frames(), self.playhead)))
         return point, point
 
+    def selected_channels_for(self, data):
+        """The channel numbers that edits change in one sound."""
+        if data is None or data.ndim < 2 or data.shape[1] < 1:
+            return []
+        channels = int(data.shape[1])
+        if channels < 2:
+            return [0]
+        mode = getattr(self, "channel_mode", "both")
+        if mode == "left":
+            return [0]
+        if mode == "right":
+            return [1]
+        return list(range(channels))
+
+    def selected_channels(self):
+        return self.selected_channels_for(self.data)
+
+    def selected_track_indexes(self):
+        """The highlighted tracks, in row order."""
+        valid = []
+        for index in getattr(self, "sel_tracks", []) or []:
+            try:
+                number = int(index)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= number < len(self.tracks) and number not in valid:
+                valid.append(number)
+        if not valid:
+            if self.tracks and 0 <= self.active < len(self.tracks):
+                return [self.active]
+            return []
+        return sorted(valid)
+
+    def selected_tracks(self):
+        """The highlighted tracks; the active track alone when none are picked."""
+        return [self.tracks[index] for index in self.selected_track_indexes()]
+
+    def set_track_selection(self, indexes):
+        """Highlight several tracks at once. The active track is one alone."""
+        clean = []
+        for index in indexes or []:
+            try:
+                number = int(index)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= number < len(self.tracks) and number not in clean:
+                clean.append(number)
+        clean.sort()
+        if len(clean) == 1 and clean[0] == self.active:
+            self.sel_tracks = []
+        else:
+            self.sel_tracks = clean
+        self.sync_info()
+        return self.selected_track_indexes()
+
+    def highlight_all_tracks(self):
+        """Highlight every track for the same time range."""
+        if len(self.tracks) > 1:
+            self.sel_tracks = list(range(len(self.tracks)))
+        else:
+            self.sel_tracks = []
+        self.sync_info()
+        picked = self.selected_track_indexes()
+        self._say("Highlighted %d tracks." % len(picked))
+        return picked
+
+    def set_channel_mode(self, mode):
+        """Pick the channel that edits change: both, left or right."""
+        mode = str(mode or "both").lower()
+        if mode not in ("both", "left", "right"):
+            mode = "both"
+        data = self.data
+        stereo = data is not None and data.ndim == 2 and data.shape[1] >= 2
+        if not stereo:
+            mode = "both"
+        if mode == getattr(self, "channel_mode", "both"):
+            self._sync_channel_buttons()
+            return mode
+        self.channel_mode = mode
+        self.sync_info()
+        if hasattr(self, "wave"):
+            self.wave.update()
+        return mode
+
     def _begin_change(self):
         self.undo_stack.append((self.data, self.sel))
         if len(self.undo_stack) > 60:
@@ -1788,6 +2018,70 @@ class AudioEditor(QWidget):
         self._sync_buttons()
         self._push_linked()
 
+    def _commit_tracks(self, changes, message):
+        """Save new data for several tracks as one shared undo step."""
+        old = [(track, track.get("data")) for track, _data in changes]
+        new = [(track, np.ascontiguousarray(np.clip(data, -1.0, 1.0),
+                                             dtype=np.float32))
+               for track, data in changes]
+        self._group_serial = getattr(self, "_group_serial", 0) + 1
+        entry = {"group": self._group_serial, "restore": old,
+                 "redo": new, "sel": tuple(self.sel)}
+        for track, data in new:
+            track["data"] = data
+            track.pop("_peaks", None)
+            stack = track.setdefault("undo", [])
+            stack.append(entry)
+            if len(stack) > 60:
+                stack.pop(0)
+            track["redo"] = []
+        self.clamp_sel()
+        self.clamp_view()
+        self.mark_dirty(True)
+        self.refresh(message)
+        self._sync_buttons()
+        self._push_linked()
+
+    def _apply_group(self, entry, undo=True):
+        """Undo or redo one edit that changed several tracks."""
+        forward = entry.get("restore") or []
+        backward = entry.get("redo") or []
+        source_key = "undo" if undo else "redo"
+        target_key = "redo" if undo else "undo"
+        inverse = {"group": entry.get("group"), "restore": backward,
+                   "redo": forward, "sel": entry.get("sel")}
+        for track, data in forward:
+            track["data"] = (np.ascontiguousarray(data, dtype=np.float32)
+                             if data is not None else None)
+            track.pop("_peaks", None)
+            stack = track.setdefault(source_key, [])
+            position = None
+            for index in range(len(stack) - 1, -1, -1):
+                item = stack[index]
+                if (isinstance(item, dict)
+                        and item.get("group") == entry.get("group")):
+                    position = index
+                    break
+            if position is not None:
+                if undo:
+                    del stack[position:]
+                else:
+                    del stack[position]
+            if undo:
+                track[target_key] = [inverse]
+            else:
+                target = track.setdefault(target_key, [])
+                target.append(inverse)
+                if len(target) > 60:
+                    target.pop(0)
+        self.sel = tuple(entry.get("sel") or (0, 0))
+        self.clamp_sel()
+        self.clamp_view()
+        self.mark_dirty(True)
+        self.refresh("Undo." if undo else "Redo.")
+        self._sync_buttons()
+        self._push_linked()
+
     def _push_linked(self):
         """Send the edited sound to the video row that plays it."""
         sound = self.export_sound()
@@ -1800,32 +2094,120 @@ class AudioEditor(QWidget):
             return False
         return True
 
+    def _changed_part(self, data, begin, end, func):
+        """Run one effect on one track over a time range."""
+        source = data[begin:end].copy()
+        channels = data.shape[1]
+        chosen = self.selected_channels_for(data)
+        single = 0 < len(chosen) < channels
+        if single:
+            part = func(source[:, chosen].copy())
+            part = np.asarray(part, dtype=np.float32)
+            if part.ndim == 1:
+                part = part[:, None]
+            if part.shape != source[:, chosen].shape:
+                # The effect changes the length or the channel count, so
+                # the whole track must change to stay in step.
+                single = False
+                part = func(source)
+        else:
+            part = func(source)
+        new = np.asarray(part, dtype=np.float32)
+        if new.ndim == 1:
+            new = new[:, None]
+        if single:
+            merged_part = source.copy()
+            merged_part[:, chosen] = new
+            new = merged_part
+        before, after = data[:begin], data[end:]
+        if new.shape[1] != channels:
+            # A channel-changing effect (Downmix Mono or Make Stereo) also
+            # changes the rest of the track, so every part joins cleanly.
+            if new.shape[1] == 1:
+                before = before.mean(axis=1, keepdims=True)
+                after = after.mean(axis=1, keepdims=True)
+            else:
+                before = np.repeat(before, new.shape[1], axis=1)
+                after = np.repeat(after, new.shape[1], axis=1)
+        merged = np.concatenate([before, new, after], axis=0)
+        return merged, single, chosen
+
     def _effect(self, func, message):
         if self.data is None:
             self._say("Open a sound file first.")
             return
-        begin, end = self._target()
-        if end - begin < 1:
+        tracks = self.selected_tracks()
+        if len(tracks) <= 1:
+            begin, end = self._target()
+            if end - begin < 1:
+                return
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                merged, single, chosen = self._changed_part(
+                    self.data, begin, end, func)
+            except Exception as exc:
+                QApplication.restoreOverrideCursor()
+                self._say(f"The sound change did not run: {exc}")
+                return
+            QApplication.restoreOverrideCursor()
+            self._begin_change()
+            if single:
+                words = ("left channel" if chosen == [0] else
+                         "right channel" if chosen == [1] else
+                         "chosen channels")
+                message = "%s (%s only)" % (message, words)
+            self._commit(merged, message)
             return
+        # Several tracks are highlighted: change each one over the same
+        # time range, as one undo step.
+        changes = []
+        single_words = ""
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            part = func(self.data[begin:end].copy())
+            for track in tracks:
+                data = track.get("data")
+                if data is None or len(data) == 0:
+                    continue
+                if self.sel[1] > self.sel[0]:
+                    begin, end = int(self.sel[0]), int(self.sel[1])
+                else:
+                    begin, end = 0, len(data)
+                begin = max(0, min(len(data), begin))
+                end = max(begin, min(len(data), end))
+                if end - begin < 1:
+                    continue
+                merged, single, chosen = self._changed_part(
+                    data, begin, end, func)
+                changes.append((track, merged))
+                if single:
+                    single_words = ("left channel" if chosen == [0] else
+                                    "right channel" if chosen == [1] else
+                                    "chosen channels")
         except Exception as exc:
             QApplication.restoreOverrideCursor()
             self._say(f"The sound change did not run: {exc}")
             return
         QApplication.restoreOverrideCursor()
-        self._begin_change()
-        merged = np.concatenate([self.data[:begin], part.astype(np.float32),
-                                 self.data[end:]], axis=0)
-        self._commit(merged, message)
+        if not changes:
+            self._say("There is no sound in the selected part.")
+            return
+        if single_words:
+            message = "%s (%s only)" % (message, single_words)
+        if len(changes) > 1:
+            message = "%s Changed %d highlighted tracks." % (message,
+                                                              len(changes))
+        self._commit_tracks(changes, message)
 
     def undo(self):
         if not self.undo_stack:
             self._say("Nothing to undo in this sound.")
             return
+        entry = self.undo_stack.pop()
+        if isinstance(entry, dict) and "restore" in entry:
+            self._apply_group(entry, undo=True)
+            return
         self.redo_stack.append((self.data, self.sel))
-        self.data, self.sel = self.undo_stack.pop()
+        self.data, self.sel = entry
         self.clamp_sel()
         self.mark_dirty(True)
         self.refresh("Undo.")
@@ -1835,8 +2217,12 @@ class AudioEditor(QWidget):
         if not self.redo_stack:
             self._say("Nothing to redo in this sound.")
             return
+        entry = self.redo_stack.pop()
+        if isinstance(entry, dict) and "restore" in entry:
+            self._apply_group(entry, undo=False)
+            return
         self.undo_stack.append((self.data, self.sel))
-        self.data, self.sel = self.redo_stack.pop()
+        self.data, self.sel = entry
         self.clamp_sel()
         self.mark_dirty(True)
         self.refresh("Redo.")
@@ -1859,6 +2245,24 @@ class AudioEditor(QWidget):
         self.copy()
         self.delete_selection()
 
+    @staticmethod
+    def _fit_clip(clip, channels):
+        clip = np.asarray(clip, dtype=np.float32)
+        if clip.ndim == 1:
+            clip = clip[:, None]
+        if clip.shape[1] != channels:
+            if clip.shape[1] == 1:
+                clip = np.repeat(clip, channels, axis=1)
+            elif channels == 1:
+                clip = clip[:, :1]
+            elif clip.shape[1] < channels:
+                pad = np.zeros((len(clip), channels - clip.shape[1]),
+                               dtype=np.float32)
+                clip = np.concatenate([clip, pad], axis=1)
+            else:
+                clip = clip[:, :channels]
+        return np.ascontiguousarray(clip, dtype=np.float32)
+
     def paste(self):
         clip = _AUDIO_CLIP.get("data")
         if clip is None or self.data is None:
@@ -1867,21 +2271,120 @@ class AudioEditor(QWidget):
         if _AUDIO_CLIP.get("rate") != self.rate:
             self._say("That copy has a different sample rate, so it cannot be pasted here.")
             return
+        clip = np.asarray(clip, dtype=np.float32)
+        if clip.ndim == 1:
+            clip = clip[:, None]
         begin, end = self._insert_span()
-        self._begin_change()
-        merged = np.concatenate([self.data[:begin], clip, self.data[end:]], axis=0)
-        self.sel = (begin, begin + len(clip))
-        self.playhead = begin + len(clip)
         where = ("over the selection" if end > begin
                  else f"at {fmt_clock(begin / self.rate)}")
-        self._commit(merged, f"Pasted {fmt_clock(len(clip) / self.rate)} of sound {where}.")
+        tracks = self.selected_tracks()
+        if len(tracks) > 1:
+            changes = []
+            single_words = ""
+            old_sel = self.sel
+            for track in tracks:
+                data = track.get("data")
+                if data is None or len(data) == 0:
+                    continue
+                tclip = self._fit_clip(clip, data.shape[1])
+                if old_sel[1] > old_sel[0]:
+                    b, e = int(old_sel[0]), int(old_sel[1])
+                else:
+                    b = e = int(self.playhead)
+                b = max(0, min(len(data), b))
+                e = max(b, min(len(data), e))
+                chosen = self.selected_channels_for(data)
+                single = (0 < len(chosen) < data.shape[1] and e > b
+                          and len(tclip) == e - b)
+                if single:
+                    merged = data.copy()
+                    merged[b:e, chosen] = tclip[:, chosen]
+                    single_words = ("left channel" if chosen == [0] else
+                                    "right channel" if chosen == [1] else
+                                    "chosen channels")
+                else:
+                    merged = np.concatenate([data[:b], tclip, data[e:]],
+                                            axis=0)
+                changes.append((track, merged))
+            if not changes:
+                self._say("There is no sound in the selected part.")
+                return
+            message = (f"Pasted {fmt_clock(len(clip) / self.rate)} of sound "
+                       f"{where}.")
+            if single_words:
+                message += " (%s only)" % single_words
+            message += " Changed %d highlighted tracks." % len(changes)
+            self.sel = (begin, begin + len(clip))
+            self.playhead = begin + len(clip)
+            self._commit_tracks(changes, message)
+            return
+        channels = self.data.shape[1]
+        clip = self._fit_clip(clip, channels)
+        chosen = self.selected_channels()
+        single = (0 < len(chosen) < channels and end > begin
+                  and len(clip) == end - begin)
+        self._begin_change()
+        if single:
+            merged = self.data.copy()
+            merged[begin:end, chosen] = clip[:, chosen]
+        else:
+            merged = np.concatenate([self.data[:begin], clip, self.data[end:]], axis=0)
+        self.sel = (begin, begin + len(clip))
+        self.playhead = begin + len(clip)
+        message = f"Pasted {fmt_clock(len(clip) / self.rate)} of sound {where}."
+        if single:
+            message += " (%s only)" % ("left channel" if chosen == [0]
+                                       else "right channel")
+        self._commit(merged, message)
 
     def delete_selection(self):
         if self.data is None:
             return
+        tracks = self.selected_tracks()
+        if len(tracks) > 1:
+            if self.sel[1] <= self.sel[0]:
+                self._say("Select part of the sound to delete.")
+                return
+            changes = []
+            keep_begin = None
+            for track in tracks:
+                data = track.get("data")
+                if data is None or len(data) == 0:
+                    continue
+                b = max(0, min(len(data), int(self.sel[0])))
+                e = max(b, min(len(data), int(self.sel[1])))
+                if e - b < 1 or e - b >= len(data):
+                    continue
+                chosen = self.selected_channels_for(data)
+                if 0 < len(chosen) < data.shape[1]:
+                    merged = data.copy()
+                    merged[b:e, chosen] = 0.0
+                else:
+                    merged = np.concatenate([data[:b], data[e:]], axis=0)
+                if keep_begin is None:
+                    keep_begin = b
+                changes.append((track, merged))
+            if not changes:
+                self._say("Select part of the sound to delete.")
+                return
+            begin = int(keep_begin if keep_begin is not None else self.sel[0])
+            span = max(1, int(self.sel[1]) - int(self.sel[0]))
+            self.sel = (begin, begin)
+            self.playhead = max(0, begin - 1)
+            message = (f"Deleted {fmt_clock(span / self.rate)} of sound "
+                       f"from {len(changes)} highlighted tracks.")
+            self._commit_tracks(changes, message)
+            return
         begin, end = self._target()
         if end <= begin or end - begin >= self._frames():
             self._say("Select part of the sound to delete.")
+            return
+        chosen = self.selected_channels()
+        if 0 < len(chosen) < self.data.shape[1]:
+            # One channel only: clear its part and keep the two channels in
+            # time with each other, so the track keeps its length.
+            self._effect(lambda part: np.zeros_like(part),
+                         f"Deleted {fmt_clock((end - begin) / self.rate)} of sound")
             return
         self._begin_change()
         merged = np.concatenate([self.data[:begin], self.data[end:]], axis=0)
@@ -1894,6 +2397,28 @@ class AudioEditor(QWidget):
             self._say("Select the part you want to keep.")
             return
         begin, end = self.sel
+        tracks = self.selected_tracks()
+        if len(tracks) > 1:
+            changes = []
+            for track in tracks:
+                data = track.get("data")
+                if data is None or len(data) == 0:
+                    continue
+                b = max(0, min(len(data), int(begin)))
+                e = max(b, min(len(data), int(end)))
+                if e - b < 1:
+                    continue
+                changes.append((track, data[b:e].copy()))
+            if not changes:
+                self._say("Select the part you want to keep.")
+                return
+            self.sel = (0, max(len(d) for _t, d in changes))
+            self.playhead = 0
+            self._commit_tracks(
+                changes,
+                "Kept only the selected part on %d highlighted tracks."
+                % len(changes))
+            return
         self._begin_change()
         self.sel = (0, end - begin)
         self.playhead = 0
@@ -1917,8 +2442,30 @@ class AudioEditor(QWidget):
         if self.data is None:
             self._say("Open a sound file first.")
             return
-        gap = np.zeros((max(1, int(self.rate)), self.data.shape[1]), dtype=np.float32)
+        frames = max(1, int(self.rate))
         at = int(self.playhead)
+        tracks = self.selected_tracks()
+        if len(tracks) > 1:
+            changes = []
+            for track in tracks:
+                data = track.get("data")
+                if data is None:
+                    continue
+                b = max(0, min(len(data), at))
+                gap = np.zeros((frames, data.shape[1]), dtype=np.float32)
+                merged = np.concatenate([data[:b], gap, data[b:]], axis=0)
+                changes.append((track, merged))
+            if not changes:
+                self._say("Open a sound file first.")
+                return
+            self.sel = (at, at + frames)
+            self.playhead = at + frames
+            self._commit_tracks(
+                changes,
+                "Put 1 second of silence at the playhead on %d highlighted "
+                "tracks." % len(changes))
+            return
+        gap = np.zeros((frames, self.data.shape[1]), dtype=np.float32)
         self._begin_change()
         merged = np.concatenate([self.data[:at], gap, self.data[at:]], axis=0)
         self.sel = (at, at + len(gap))
@@ -1926,6 +2473,7 @@ class AudioEditor(QWidget):
         self._commit(merged, "Put 1 second of silence at the playhead.")
 
     def downmix_mono(self):
+        self.set_channel_mode("both")
         self._effect(lambda part: part.mean(axis=1, keepdims=True).astype(np.float32),
                      "Downmixed the sound to one channel.")
 
@@ -2256,7 +2804,9 @@ class AudioEditor(QWidget):
                  "playhead": self.playhead, "view_start": self.view_start,
                  "view_span": self.view_span, "undo": list(self.undo_stack),
                  "redo": list(self.redo_stack), "dirty": self.dirty,
-                 "loop": self.loop, "view_gain": self.view_gain}
+                 "loop": self.loop, "view_gain": self.view_gain,
+                 "channel_mode": getattr(self, "channel_mode", "both"),
+                 "sel_tracks": list(self.selected_track_indexes())}
         if len(self.tracks) > 1:
             state["sound"] = self.export_sound()
         return state
@@ -2303,6 +2853,21 @@ class AudioEditor(QWidget):
         self.view_span = int(state.get("view_span") or self.rate * 5)
         self.loop = bool(state.get("loop"))
         self.view_gain = float(state.get("view_gain") or 1.0)
+        saved_channels = (self.data.shape[1]
+                          if self.data is not None and self.data.ndim == 2
+                          else 0)
+        saved_mode = str(state.get("channel_mode") or "both")
+        self.channel_mode = (saved_mode if saved_channels >= 2
+                             and saved_mode in ("left", "right") else "both")
+        saved_tracks = []
+        for value in state.get("sel_tracks") or []:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= number < len(self.tracks) and number not in saved_tracks:
+                saved_tracks.append(number)
+        self.sel_tracks = sorted(saved_tracks) if len(saved_tracks) > 1 else []
         self.chk_loop.blockSignals(True)
         self.chk_loop.setChecked(self.loop)
         self.chk_loop.blockSignals(False)

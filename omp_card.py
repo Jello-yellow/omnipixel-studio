@@ -1,10 +1,13 @@
 """Run the tone, colour and detail steps on a graphics card.
 
 ONNX Runtime with the DirectML provider reaches AMD, Intel and NVIDIA cards on
-Windows 10 and Windows 11. The graph is built once by
+Windows 10 and Windows 11. The graphs are built once by
 tools/build_card_graph.py and shipped in assets/.
 
-When ONNX Runtime or the graph is missing, every function here says "no" and
+The full graph is kept as a fallback. Four compact graphs skip the hue and
+detail steps when a picture does not use them, so the card starts sooner.
+
+When ONNX Runtime or a graph is missing, every function here says "no" and
 the app does the work on the CPU. Nothing here is required for the app to run.
 """
 
@@ -19,16 +22,31 @@ import numpy as np
 
 GRAPH_NAME = "omp_tone_colour.onnx"
 
-# The order of the numbers in the "params" input of the graph.
+# Compact graphs, selected by the steps that are in use.
+GRAPH_VARIANTS = {
+    "light": "omp_tone_colour_light.onnx",
+    "hue": "omp_tone_colour_hue.onnx",
+    "detail": "omp_tone_colour_detail.onnx",
+    "hue_detail": "omp_tone_colour_hue_detail.onnx",
+}
+
+# The order of the numbers in the "params" input of the full graph.
 PARAM_KEYS = ("exposure", "contrast", "highlights", "shadows", "blacks", "whites",
               "gamma", "temperature", "tint", "hue", "hue_on", "saturation",
               "vibrance", "lightness", "clarity", "dehaze", "sharpness",
               "deblur_strength")
 
+# The order of the numbers in the compact graphs.
+BASE_KEYS = ("exposure", "contrast", "highlights", "shadows", "blacks", "whites",
+             "gamma", "temperature", "tint", "saturation", "vibrance",
+             "lightness")
+HUE_KEYS = ("hue", "hue_on")
+DETAIL_CARD_KEYS = ("clarity", "sharpness", "deblur_strength")
+
 # The values that leave a step alone.
 NEUTRAL = {"contrast": 1.0, "gamma": 1.0, "saturation": 1.0}
 
-# The steps the graph does.
+# The steps the full graph does.
 TONE_KEYS = ("exposure", "contrast", "highlights", "shadows", "blacks", "whites",
              "gamma", "temperature", "tint", "hue", "saturation", "vibrance",
              "lightness")
@@ -47,67 +65,109 @@ CARD_PROVIDERS = ("DmlExecutionProvider", "CUDAExecutionProvider",
 _LOCK = threading.RLock()
 _STATE = {"checked": False, "session": None, "provider": "", "reason": "",
           "version": "", "graph": ""}
+_SESSIONS: dict[str, dict[str, Any]] = {}
 
 
-def graph_path() -> str:
-    """Where the shipped graph file is, or "" when it is missing."""
+def _graph_folder_path(name: str) -> str:
+    """Where a shipped graph file is, or "" when it is missing."""
     here = os.path.dirname(os.path.abspath(__file__))
     frozen = getattr(sys, "_MEIPASS", "") or ""
     for folder in (os.path.join(here, "assets"), here,
                    os.path.join(frozen, "assets"), frozen):
         if not folder:
             continue
-        path = os.path.join(folder, GRAPH_NAME)
+        path = os.path.join(folder, name)
         if os.path.isfile(path):
             return path
     return ""
+
+
+def graph_path() -> str:
+    """Where the full graph file is, or "" when it is missing."""
+    return _graph_folder_path(GRAPH_NAME)
+
+
+def variant_graph_path(name: str) -> str:
+    """Where one compact graph file is, or "" when it is missing."""
+    return _graph_folder_path(GRAPH_VARIANTS.get(name, name))
+
+
+def _primary_graph_name() -> str:
+    """The graph used for the status text: the fastest one present."""
+    light = GRAPH_VARIANTS["light"]
+    return light if _graph_folder_path(light) else GRAPH_NAME
 
 
 def status() -> dict[str, Any]:
     """What the card path found. The answer is kept after the first look."""
     with _LOCK:
         if not _STATE["checked"]:
+            state = _open_named_session(_primary_graph_name())
+            _STATE.update(state)
             _STATE["checked"] = True
-            _open_session()
         return dict(_STATE)
 
 
-def _open_session():
-    """Open the graph once, on the best card provider this computer has."""
-    try:
-        import onnxruntime as ort
-    except Exception as exc:
-        _STATE["reason"] = f"ONNX Runtime is not installed ({exc})."
-        return
-    _STATE["version"] = str(getattr(ort, "__version__", ""))
-    path = graph_path()
-    if not path:
-        _STATE["reason"] = f"The card graph file {GRAPH_NAME} is missing."
-        return
-    _STATE["graph"] = path
-    try:
-        have = set(ort.get_available_providers())
-    except Exception:
-        have = set()
-    wanted = [name for name in CARD_PROVIDERS if name in have]
-    if not wanted:
-        _STATE["reason"] = ("ONNX Runtime found no graphics card provider. "
-                            "Update the graphics card driver.")
-        return
-    for name in wanted:
+def _open_named_session(name: str) -> dict[str, Any]:
+    """Open one graph on the best card provider this computer has."""
+    with _LOCK:
+        state = _SESSIONS.get(name)
+        if state is not None:
+            return state
+        state = {"checked": True, "session": None, "provider": "", "reason": "",
+                 "version": "", "graph": ""}
+        _SESSIONS[name] = state
         try:
-            session = ort.InferenceSession(path, providers=[name])
+            import onnxruntime as ort
+        except Exception as exc:
+            state["reason"] = f"ONNX Runtime is not installed ({exc})."
+            return state
+        state["version"] = str(getattr(ort, "__version__", ""))
+        path = _graph_folder_path(name)
+        if not path:
+            state["reason"] = f"The card graph file {name} is missing."
+            return state
+        state["graph"] = path
+        try:
+            have = set(ort.get_available_providers())
         except Exception:
-            continue
-        used = list(session.get_providers() or [])
-        if not used or used[0] == "CPUExecutionProvider":
-            continue
-        _STATE["session"] = session
-        _STATE["provider"] = used[0]
-        _STATE["reason"] = ""
-        return
-    _STATE["reason"] = ("The graphics card driver would not open the card "
-                        "graph. Update the driver.")
+            have = set()
+        wanted = [provider for provider in CARD_PROVIDERS if provider in have]
+        if not wanted:
+            state["reason"] = ("ONNX Runtime found no graphics card provider. "
+                               "Update the graphics card driver.")
+            return state
+        try:
+            options = ort.SessionOptions()
+            options.log_severity_level = 3
+        except Exception:
+            options = None
+        for provider in wanted:
+            try:
+                if options is not None:
+                    session = ort.InferenceSession(
+                        path, sess_options=options, providers=[provider])
+                else:
+                    session = ort.InferenceSession(path, providers=[provider])
+            except Exception:
+                continue
+            used = list(session.get_providers() or [])
+            if not used or used[0] == "CPUExecutionProvider":
+                continue
+            state["session"] = session
+            state["provider"] = used[0]
+            state["reason"] = ""
+            return state
+        state["reason"] = ("The graphics card driver would not open the card "
+                           "graph. Update the driver.")
+        return state
+
+
+def _open_session():
+    """Legacy helper: open the full graph and update the status record."""
+    _STATE.update(_open_named_session(GRAPH_NAME))
+    _STATE["checked"] = True
+    return _STATE
 
 
 def provider_label(name: Any) -> str:
@@ -121,7 +181,7 @@ def provider_label(name: Any) -> str:
 
 
 def handled_keys(p: Mapping[str, Any]) -> tuple[str, ...]:
-    """The steps the graph does for these values. The CPU skips them."""
+    """The steps the full graph does for these values. The CPU skips them."""
     keys = list(TONE_KEYS) + list(DETAIL_KEYS)
     if float(p.get("dehaze", 0.0) or 0.0) > 0.0:
         keys = [key for key in keys if key not in HAZE_TAIL]
@@ -135,42 +195,147 @@ def _param(p, key):
     return float(p.get(key, NEUTRAL.get(key, 0.0)) or 0.0)
 
 
-# The widest blur in the graph reaches 20 pixels. The picture gets a border of
-# real pixels that wide, so the graph never has to invent an edge. The result
-# then matches the CPU, edge included.
+# The widest blur in the detail graphs reaches 20 pixels. The picture gets a
+# border of real pixels that wide, so a graph never has to invent an edge. The
+# result then matches the CPU, edge included. The light and hue graphs do no
+# spatial work, so they need no border.
 PAD = 20
+
+
+def _variant_name(use_hue: bool, use_detail: bool) -> str:
+    if use_hue and use_detail:
+        return "hue_detail"
+    if use_hue:
+        return "hue"
+    if use_detail:
+        return "detail"
+    return "light"
+
+
+def _use_hue(p: Mapping[str, Any]) -> bool:
+    return float(p.get("hue", 0.0) or 0.0) != 0.0
+
+
+def _use_detail(p: Mapping[str, Any]) -> bool:
+    """True when a compact graph can do a detail step that is switched on."""
+    clarity = float(p.get("clarity", 0.0) or 0.0)
+    if clarity > 0.0:
+        return True
+    if float(p.get("dehaze", 0.0) or 0.0) > 0.0:
+        # The CPU does dehaze, sharpness and deblur together after the card.
+        return False
+    return any(float(p.get(key, 0.0) or 0.0) > 0.0
+               for key in ("sharpness", "deblur_strength"))
+
+
+def _variant_params(p: Mapping[str, Any], use_hue: bool,
+                    use_detail: bool) -> np.ndarray:
+    values = [_param(p, key) for key in BASE_KEYS]
+    if use_hue:
+        values.extend(_param(p, key) for key in HUE_KEYS)
+    if use_detail:
+        dehaze = float(p.get("dehaze", 0.0) or 0.0)
+        values.append(_param(p, "clarity"))
+        if dehaze > 0.0:
+            # The CPU does these two steps with dehaze, so the card leaves
+            # them alone here.
+            values.extend((0.0, 0.0))
+        else:
+            values.append(_param(p, "sharpness"))
+            values.append(_param(p, "deblur_strength"))
+    return np.array(values, dtype=np.float32)
+
+
+def _variant_handled(p: Mapping[str, Any], use_hue: bool,
+                     use_detail: bool) -> tuple[str, ...]:
+    keys = list(BASE_KEYS)
+    if use_hue:
+        keys.append("hue")
+    if use_detail:
+        keys.append("clarity")
+        if float(p.get("dehaze", 0.0) or 0.0) <= 0.0:
+            keys.extend(("sharpness", "deblur_strength"))
+    return tuple(keys)
+
+
+def _run_graph(session, rgb: np.ndarray, params: np.ndarray,
+               pad: int) -> Optional[np.ndarray]:
+    height, width = rgb.shape[:2]
+    if pad:
+        if height <= pad or width <= pad:
+            return None
+        work = np.pad(rgb, ((pad, pad), (pad, pad), (0, 0)), mode="reflect")
+    else:
+        work = rgb
+    batch = np.ascontiguousarray(np.transpose(work, (2, 0, 1))[None],
+                                 dtype=np.float32)
+    out = session.run(None, {"image": batch, "params": params})[0]
+    out = np.transpose(out[0], (1, 2, 0))
+    if pad:
+        out = out[pad:pad + height, pad:pad + width]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def _log_card_error(context, exc=None):
+    try:
+        import omp_support
+        omp_support.log_error(context, exc)
+    except Exception:
+        pass
+
+
+def tone_colour_with_keys(img: np.ndarray,
+                          p: Mapping[str, Any]):
+    """Do the tone, colour and detail steps on a card.
+
+    Returns (image, handled). handled names the steps the card did, so the CPU
+    can skip them. Returns (None, ()) when the CPU must do all of them.
+    """
+    rgb = img[:, :, :3]
+    height, width = rgb.shape[:2]
+    if height < 1 or width < 1:
+        return None, ()
+    use_hue = _use_hue(p)
+    use_detail = _use_detail(p)
+    name = _variant_name(use_hue, use_detail)
+    state = _open_named_session(GRAPH_VARIANTS[name])
+    session = state.get("session")
+    if session is not None:
+        try:
+            params = _variant_params(p, use_hue, use_detail)
+            out = _run_graph(session, rgb, params, PAD if use_detail else 0)
+            if out is not None:
+                return out, _variant_handled(p, use_hue, use_detail)
+        except Exception as exc:
+            _log_card_error("Compact card graph %s" % name, exc)
+    # Fall back to the full graph when a compact file is missing or will not
+    # run. It does every step in one pass.
+    state = _open_named_session(GRAPH_NAME)
+    session = state.get("session")
+    if session is not None:
+        try:
+            params = np.array([_param(p, key) for key in PARAM_KEYS],
+                              dtype=np.float32)
+            if float(p.get("dehaze", 0.0) or 0.0) > 0.0:
+                for key in HAZE_TAIL:
+                    params[PARAM_KEYS.index(key)] = 0.0
+            out = _run_graph(session, rgb, params, PAD)
+            if out is not None:
+                return out, handled_keys(p)
+        except Exception as exc:
+            _log_card_error("Full card graph", exc)
+    return None, ()
 
 
 def tone_colour(img: np.ndarray,
                 p: Mapping[str, Any]) -> Optional[np.ndarray]:
     """Do the tone, colour and detail steps on a card.
 
-    img is float32 RGB (H, W, 3). Returns the same shape, or None when the CPU
-    must do the work.
+    img is float32 (H, W, 3 or 4). Returns float32 RGB (H, W, 3), or None
+    when the CPU must do the work.
     """
-    state = status()
-    session = state["session"]
-    if session is None:
-        return None
-    rgb = img[:, :, :3]
-    height, width = rgb.shape[:2]
-    if height <= PAD or width <= PAD:
-        return None
-    try:
-        params = np.array([_param(p, key) for key in PARAM_KEYS], dtype=np.float32)
-        if float(p.get("dehaze", 0.0) or 0.0) > 0.0:
-            # The CPU does the haze reading and the two steps after it.
-            for key in HAZE_TAIL:
-                params[PARAM_KEYS.index(key)] = 0.0
-        padded = np.pad(rgb, ((PAD, PAD), (PAD, PAD), (0, 0)), mode="reflect")
-        batch = np.ascontiguousarray(np.transpose(padded, (2, 0, 1))[None],
-                                     dtype=np.float32)
-        out = session.run(None, {"image": batch, "params": params})[0]
-        out = np.transpose(out[0], (1, 2, 0))
-        return np.ascontiguousarray(out[PAD:PAD + height, PAD:PAD + width],
-                                    dtype=np.float32)
-    except Exception:
-        return None
+    out, _done = tone_colour_with_keys(img, p)
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -206,25 +371,12 @@ _BLEND_SESSIONS = {}
 
 def _blend_graph_path():
     """Where the shipped blend graph file is, or "" when it is missing."""
-    here = os.path.dirname(os.path.abspath(__file__))
-    frozen = getattr(sys, "_MEIPASS", "") or ""
-    for folder in (os.path.join(here, "assets"), here,
-                   os.path.join(frozen, "assets"), frozen):
-        if not folder:
-            continue
-        path = os.path.join(folder, GRAPH_BLEND_NAME)
-        if os.path.isfile(path):
-            return path
-    return ""
+    return _graph_folder_path(GRAPH_BLEND_NAME)
 
 
 def _log_blend_error(context, exc=None):
     """Write a card blend failure to the app log. Never raises."""
-    try:
-        import omp_support
-        omp_support.log_error(context, exc)
-    except Exception:
-        pass
+    _log_card_error(context, exc)
 
 
 def _open_blend_session(allow_cpu=False):

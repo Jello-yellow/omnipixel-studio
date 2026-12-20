@@ -35,24 +35,44 @@ package still gets a working app.
 - **ROCm.** AMD's own stack. Linux only in practice.
 - **OpenVINO.** Intel only.
 
-## The graph
+## The graphs
 
 `assets/omp_tone_colour.onnx` holds the tone, colour and detail steps as one
-graph. It is built by `tools/build_card_graph.py`, which needs PyTorch. Run it
-again after a change to those steps:
+graph. Four smaller graphs next to it are picked for the steps a picture uses:
+
+| File | Steps |
+| --- | --- |
+| `omp_tone_colour_light.onnx` | Tone and colour, without hue or detail. |
+| `omp_tone_colour_hue.onnx` | Tone and colour, with the hue turn. |
+| `omp_tone_colour_detail.onnx` | Tone and colour, with clarity, sharpness and deblur. |
+| `omp_tone_colour_hue_detail.onnx` | All of those steps. |
+
+The full graph stays as the fallback when a compact file is missing or will not
+open. The files are built by `tools/build_card_graph.py`, which needs PyTorch.
+Run it again after a change to those steps:
 
 ```bash
 python tools/build_card_graph.py
 ```
 
-The graph takes the picture and a list of numbers, so one file serves every
-slider position. The hue turn is always worked out and then blended by a 0 or 1
-weight, so the graph needs no branch and a hue of 0 gives the picture back
-exactly.
+Each graph takes the picture and a list of numbers, so one file serves every
+slider position. A compact graph leaves out the blur and hue steps that are off,
+so it starts and finishes on the card sooner. When dehaze is on, the CPU does
+dehaze, sharpness and deblur together after the card, as before.
 
 The steps run in the same order as the CPU steps in `render()`, so the result
 matches. The test suite checks this: the card and the CPU agree to within 1
 step of 255.
+
+Automatic mode sends work to the card only when the active CPU steps cost more
+than the card path. Simple exposure or contrast changes stay on the CPU. The
+CPU and card cost numbers are in `GPU_CPU_COST` and `GPU_BASE_COST` in
+`omnipixel-v5.py`. They fit the test PC. On first use the app measures this
+computer's CPU work and card graphs on a background thread, then scales those
+numbers, so a faster CPU or card gets the routing that fits it. The card test
+uses two picture sizes, so it takes out the fixed start cost and fits large
+pictures on a fast card. The first preview does not wait for the test. If the
+test has the card, that one picture stays on the CPU.
 
 ## The blend graph
 

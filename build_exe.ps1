@@ -22,7 +22,7 @@ Set-Location $PSScriptRoot
 # a build leaves any of them out.
 $splitHiddenImports = @("omp_engine", "omp_tab_3d", "omp_tab_audio",
                         "omp_tab_video", "omp_app", "omp_creator",
-                        "omp_core.runtime")
+                        "omp_create_codes", "omp_core.runtime")
 
 function Repair-SpecHiddenImports([string]$SpecPath) {
     if (-not (Test-Path $SpecPath)) { return }
@@ -156,7 +156,8 @@ python -m PyInstaller --noconfirm --onedir --windowed `
     --add-data "assets/soundfonts;assets/soundfonts" `
     --hidden-import PyQt6.QtMultimedia `
     --hidden-import omp_create_image --hidden-import omp_create_font `
-    --hidden-import omp_create_3d --hidden-import omp_create_audio `
+    --hidden-import omp_create_3d --hidden-import omp_create_codes `
+    --hidden-import omp_create_audio `
     --hidden-import omp_audio_formats --hidden-import omp_audio_dialogs `
     --collect-all imageio_ffmpeg --collect-all sounddevice `
     --hidden-import omp_card --hidden-import omp_blend `
@@ -170,6 +171,10 @@ python -m PyInstaller --noconfirm --onedir --windowed `
     --hidden-import omp_core.model --hidden-import omp_core.lazy `
     --hidden-import omp_core.runtime `
     --add-data "assets/omp_tone_colour.onnx;assets" `
+    --add-data "assets/omp_tone_colour_light.onnx;assets" `
+    --add-data "assets/omp_tone_colour_hue.onnx;assets" `
+    --add-data "assets/omp_tone_colour_detail.onnx;assets" `
+    --add-data "assets/omp_tone_colour_hue_detail.onnx;assets" `
     --add-data "assets/omp_blend.onnx;assets" `
     @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the folder build." }
@@ -179,7 +184,8 @@ Write-Host "Copying the source next to the app..."
 $sourceFolder = Join-Path $PSScriptRoot "dist\OmniPixelStudio\source"
 New-Item -ItemType Directory -Force $sourceFolder | Out-Null
 foreach ($name in @("omnipixel-v5.py", "omp_create_image.py",
-                    "omp_create_font.py", "omp_create_3d.py",
+                    "omp_create_font.py", "omp_create_codes.py",
+                    "omp_create_3d.py",
                     "omp_create_audio.py", "omp_audio_formats.py",
                     "omp_audio_dialogs.py", "omp_card.py", "omp_blend.py",
                     "omp_preview_cache.py", "omp_support.py",
@@ -211,6 +217,15 @@ if (Test-Path "assets\soundfonts") {
     New-Item -ItemType Directory -Force $bankFolder | Out-Null
     Copy-Item -Force "assets\soundfonts\*" $bankFolder
 }
+if (Test-Path "assets") {
+    # Card graphs: the source copy can run with card support too.
+    $onnxFiles = Get-ChildItem -Path "assets" -Filter "*.onnx" -File
+    if ($onnxFiles) {
+        $modelFolder = Join-Path $sourceFolder "assets"
+        New-Item -ItemType Directory -Force $modelFolder | Out-Null
+        $onnxFiles | Copy-Item -Destination $modelFolder -Force
+    }
+}
 if (Test-Path $engineFolder) {
     Write-Host "Copying the engine next to the app..."
     if (Test-Path "dist\OmniPixelStudio\freecad") {
@@ -226,7 +241,8 @@ python -m PyInstaller --noconfirm --onefile --windowed `
     --add-data "assets/soundfonts;assets/soundfonts" `
     --hidden-import PyQt6.QtMultimedia `
     --hidden-import omp_create_image --hidden-import omp_create_font `
-    --hidden-import omp_create_3d --hidden-import omp_create_audio `
+    --hidden-import omp_create_3d --hidden-import omp_create_codes `
+    --hidden-import omp_create_audio `
     --hidden-import omp_audio_formats --hidden-import omp_audio_dialogs `
     --collect-all imageio_ffmpeg --collect-all sounddevice `
     --hidden-import omp_card --hidden-import omp_blend `
@@ -240,6 +256,10 @@ python -m PyInstaller --noconfirm --onefile --windowed `
     --hidden-import omp_core.model --hidden-import omp_core.lazy `
     --hidden-import omp_core.runtime `
     --add-data "assets/omp_tone_colour.onnx;assets" `
+    --add-data "assets/omp_tone_colour_light.onnx;assets" `
+    --add-data "assets/omp_tone_colour_hue.onnx;assets" `
+    --add-data "assets/omp_tone_colour_detail.onnx;assets" `
+    --add-data "assets/omp_tone_colour_hue_detail.onnx;assets" `
     --add-data "assets/omp_blend.onnx;assets" `
     @cardFlags @torchFlags @numbaFlags omnipixel-v5.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed for the one-file build." }
@@ -260,7 +280,7 @@ if ($cmd) {
 }
 
 $versionLine = Select-String -Path "omnipixel-v5.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
-$appVersion = "1.5.1"
+$appVersion = "1.5.2"
 if ($versionLine) { $appVersion = $versionLine.Matches[0].Groups[1].Value }
 
 if ($isccPath -ne "") {

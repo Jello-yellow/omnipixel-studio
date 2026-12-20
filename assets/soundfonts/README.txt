@@ -12,4 +12,8 @@ omp_create_audio.py reads this file with omp_audio_formats.read_soundfont and
 plays its sampled notes for the studio sounds:
 INSTRUMENT_SOUNDFONTS and KIT_SOUNDFONTS in omp_create_audio.py hold the
 mapping from each studio sound to its General MIDI preset. The 106 pitched
-sounds and the 13 drum kits each use a different preset of this bank.
+sounds and the 13 drum kits each map to a preset of this bank. A few related
+sounds share one preset: Sine lead and Sub bass use Sine Wave, and Organ pad
+is Tonewheel Organ with a slow swell. KIT_DRUM_NOTES holds the bank keys for
+the Orchestral and SFX kits, whose GM2 drum notes differ from the standard
+map.
